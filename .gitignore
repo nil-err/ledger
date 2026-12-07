@@ -1,0 +1,47 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+
+# Cloudflare Wrangler real config & local state (keep *.example.* templates tracked)
+wrangler.jsonc
+wrangler.json
+wrangler.toml
+wrangler.local.*
+!wrangler.example.jsonc
+!wrangler.example.toml
+.wrangler/
+
+# Local databases & imported personal bills
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.csv
+*.xlsx
+*.xls
+
+# Build artifacts & dependencies
+node_modules/
+dist/
+build/
+coverage/
+.turbo/
+.vite/
+
+# Temporary files & logs
+tmp/
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+!.vscode/extensions.json
