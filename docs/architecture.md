@@ -723,7 +723,7 @@ CREATE TABLE reimbursement_payouts (
   note TEXT,
   created_by_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
   created_at TEXT NOT NULL CHECK (created_at LIKE '%Z'),
-  UNIQUE (space_id, id),
+  UNIQUE (space_id, id, reimbursement_id),
   FOREIGN KEY (space_id, reimbursement_id, order_item_id) REFERENCES reimbursement_items(space_id, reimbursement_id, order_item_id) ON DELETE RESTRICT,
   FOREIGN KEY (space_id, reimbursed_account_id, reimbursed_account_kind) REFERENCES accounts(space_id, id, account_kind) ON DELETE RESTRICT
 ) STRICT;
@@ -746,22 +746,23 @@ CREATE TABLE reimbursement_adjustments (
     (adjustment_type = 'cash_return' AND status = 'applied' AND offset_target_reimbursement_id IS NULL) OR
     (adjustment_type = 'next_claim_offset' AND offset_target_reimbursement_id IS NOT NULL AND offset_target_reimbursement_id != reimbursement_id)
   ),
-  UNIQUE (space_id, id),
+  UNIQUE (space_id, id, offset_target_reimbursement_id),
   FOREIGN KEY (space_id, reimbursement_id, order_item_id) REFERENCES reimbursement_items(space_id, reimbursement_id, order_item_id) ON DELETE RESTRICT,
   FOREIGN KEY (space_id, offset_target_reimbursement_id) REFERENCES reimbursements(space_id, id) ON DELETE RESTRICT
 ) STRICT;
 
--- 下期冲抵应用明细表：将每笔目标打款中的 offset_applied_base_cents 显式绑定到来源冲抵记录，杜绝同一笔超额被重复消费
+-- 下期冲抵应用明细表：通过 target_reimbursement_id 双复合外键物理锁死来源冲抵的目标报销单与目标打款属于同一报销单
 CREATE TABLE reimbursement_offset_applications (
   id TEXT PRIMARY KEY,
   space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE RESTRICT,
   adjustment_id TEXT NOT NULL,
   payout_id TEXT NOT NULL,
+  target_reimbursement_id TEXT NOT NULL,
   applied_base_cents INTEGER NOT NULL CHECK (applied_base_cents > 0 AND applied_base_cents <= 9007199254740991),
   created_at TEXT NOT NULL CHECK (created_at LIKE '%Z'),
   UNIQUE (space_id, adjustment_id, payout_id),
-  FOREIGN KEY (space_id, adjustment_id) REFERENCES reimbursement_adjustments(space_id, id) ON DELETE RESTRICT,
-  FOREIGN KEY (space_id, payout_id) REFERENCES reimbursement_payouts(space_id, id) ON DELETE RESTRICT
+  FOREIGN KEY (space_id, adjustment_id, target_reimbursement_id) REFERENCES reimbursement_adjustments(space_id, id, offset_target_reimbursement_id) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, payout_id, target_reimbursement_id) REFERENCES reimbursement_payouts(space_id, id, reimbursement_id) ON DELETE RESTRICT
 ) STRICT;
 
 -- [Migration: T10] 附件元数据（支持两阶段持久化定稿）、可恢复租约 GC 队列、四目标 file_links 与统一持久化 upload_tickets
@@ -769,8 +770,8 @@ CREATE TABLE files (
   id TEXT PRIMARY KEY,
   space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE RESTRICT,
   uploaded_by_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
-  staging_r2_key TEXT NOT NULL UNIQUE,                   -- Presigned PUT 暂存键
-  final_r2_key TEXT UNIQUE,                              -- CopyObject 之前即持久化的不可变定稿键
+  staging_r2_key TEXT NOT NULL UNIQUE,                   -- Presigned PUT 暂存键（spaces/{space_id}/staging/{file_id}）
+  final_r2_key TEXT UNIQUE,                              -- CopyObject 之前即持久化的不可变定稿键（spaces/{space_id}/final/{file_id}）
   r2_key TEXT NOT NULL UNIQUE,                           -- 当前生效键（active 前等于 staging_r2_key，active 时等于 final_r2_key）
   filename TEXT NOT NULL,
   mime_type TEXT NOT NULL,
@@ -795,7 +796,7 @@ CREATE TABLE file_gc_jobs (
   space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE RESTRICT,
   file_id TEXT,
   r2_key TEXT NOT NULL,
-  reason TEXT NOT NULL CHECK (reason IN ('pending_expired', 'file_deleted', 'space_dissolved', 'staging_sealed', 'confirm_failed_final')),
+  reason TEXT NOT NULL CHECK (reason IN ('pending_expired', 'file_deleted', 'space_dissolved', 'staging_sealed', 'confirm_failed_final', 'verify_delete')),
   not_before_at TEXT NOT NULL CHECK (not_before_at LIKE '%Z'),
   status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'processing', 'done', 'dead_letter')),
   claim_token TEXT,
@@ -1088,11 +1089,12 @@ stateDiagram-v2
 - **来源复合外键、预留/已应用区分与目标打款显式绑定**：
   - `reimbursement_adjustments` 通过 `FOREIGN KEY (space_id, reimbursement_id, order_item_id) REFERENCES reimbursement_items(space_id, reimbursement_id, order_item_id)` 硬件保证只有真正申报该明细的报销单才能登记冲抵。
   - 严格区分 **预留（`reserved`）** 与 **已应用（`applied`）**：`cash_return` 写入即 `applied`；`next_claim_offset` 在目标报销单仍为 `draft` / `submitted` 阶段登记时状态为 `reserved`，**绝不提前将来源报销单置为 `settled`**，也不计入来源 `total_settled_out`。若目标报销单被取消或撤回，将未应用的 `reserved` 冲抵单置为 `cancelled` 释放来源超额。
-  - **目标过账原子消费绑定（`reimbursement_offset_applications`）**：目标报销单执行 `reimbursement_payouts` 过账（支持跨多明细与分次打款）时，在同一 `db.batch()` 内写入 `reimbursement_offset_applications(adjustment_id, payout_id, applied_base_cents)` 并由 `_batch_guard` 联合断言：
-    1. 每条来源 `adjustment` 的累计已应用额 `SUM(reimbursement_offset_applications.applied_base_cents) <= adjustment.amount_base_cents`（彻底杜绝同一笔 19 元在多个目标明细或分次打款中被重复消费）；
-    2. 每条目标 `payout` 的 `offset_applied_base_cents == SUM(applied_base_cents for payout_id)`；
-    3. 目标明细累计 `reimbursed_base_cents <= claimed_base_cents` 且来源未结超额与目标可抵余额均不越界、无自抵扣/循环抵扣；
-    4. 当某 `adjustment` 全部应用完毕后，同批将其 `status` 置为 `applied` 并重算来源报销单状态（归零转 `settled`）。
+  - **目标过账原子消费绑定（`reimbursement_offset_applications`）**：目标报销单执行 `reimbursement_payouts` 过账（支持跨多明细与分次打款）时，在同一 `db.batch()` 内写入 `reimbursement_offset_applications(adjustment_id, payout_id, target_reimbursement_id, applied_base_cents)`；除由双复合外键（分别引用 `reimbursement_adjustments(space_id, id, offset_target_reimbursement_id)` 与 `reimbursement_payouts(space_id, id, reimbursement_id)`）在数据库层物理锁死目标报销单一致性外，同批 `_batch_guard` 联合断言：
+    1. 每条来源 `adjustment` 必满足 `adjustment_type = 'next_claim_offset' AND status = 'reserved' AND offset_target_reimbursement_id = payout.reimbursement_id`（拒绝把指定给 A 的冲抵应用到 B，也拒绝消费 `cash_return`/`cancelled`/`applied`）；
+    2. 每条来源 `adjustment` 的累计已应用额 `SUM(reimbursement_offset_applications.applied_base_cents) <= adjustment.amount_base_cents`（彻底杜绝同一笔 19 元在多个目标明细或分次打款中被重复消费）；
+    3. 每条目标 `payout` 的 `offset_applied_base_cents == SUM(applied_base_cents for payout_id)`；
+    4. 目标明细累计 `reimbursed_base_cents <= claimed_base_cents` 且来源未结超额与目标可抵余额均不越界、无自抵扣/循环抵扣；
+    5. 当某 `adjustment` 全部应用完毕后，同批将其 `status` 置为 `applied` 并重算来源报销单状态（归零转 `settled`）。
 - **部分打款流水与 LIFO 排序**：每次实付或下期抵扣记入 `reimbursement_payouts`（区分 `cash_payout_base_cents` 银行实收现金与 `offset_applied_base_cents` 冲抵抵扣额，二者之和 `total_settled_base_cents` 累加到 `reimbursement_items.reimbursed_base_cents`）。退款产生超额时，按明细关联的 `reimbursement_payouts` 事件以 `(paid_at DESC, id DESC)` 倒序（LIFO）逐笔归属超额至对应报销单，避免多单重复计债。
 - **两口径明细级有效扣减公式**：
   - `post_refund_base = allocated_base_cents - SUM(refunds.principal_base_cents)`
@@ -1135,11 +1137,13 @@ stateDiagram-v2
   - 系统分摊重算仅递增 `version`，用户手工编辑同步写入 `manually_edited_at`，据此准确区分系统重算与人工改动。
   - 撤销前同批先清理指向本批次且**已过期/未使用**的 `upload_tickets` / `asset_upload_tickets`（及其已过期的 `pending` 预占），再原子核查全部阻塞引用：`manually_edited_at IS NOT NULL`、跨批次 `orders`、无/异批次子 `order_items`、外部批次 `refunds`、`allocation_adjustments`、`reimbursement_items`、`assets`、`consumable_logs`、`file_links`、`asset_file_links` 及未过期 `upload_tickets` / `asset_upload_tickets`；命中任一即整批中止并返回可定位冲突清单。
   - 无冲突时按逆 FK 序删除 `refunds` → `order_items` → `orders` → `payments` → `transfers`，**同批删除关联 `idempotency_records`**，再置 `import_batches.status = 'rolled_back'`。
-- **空间解散与可恢复 GC 队列（含 `finalizing` 排空）**：
+- **空间解散与可恢复 GC 队列（含 `finalizing` 排空与迟到写入复扫）**：
   1. 管理员/`owner` 发起解散 → `spaces.status = 'deleting'`（凭借 §2.5 写入屏障与 §2.2 邀请码空间活跃屏障，立刻拦截所有普通写、附件 confirm 发布及家庭邀请码核销）。
-  2. 计算 `drain_after = MAX(put_url_expires_at, confirm_started_at) + grace` 覆盖所有 `pending` 与 `finalizing` 附件；将全部空间 R2 对象键（包含 `staging_r2_key` 与所有已写入的 `final_r2_key`）入队 `file_gc_jobs`（`uq_file_gc_active_key` 活跃去重）。
-  3. GC Worker 通过 `claim_token` + `leased_until` 租约领取到期任务（处理中崩溃超租约可被安全重领；超 `max_attempts` 进入 `dead_letter` 触发告警并支持管理员手工重试），扫描超期 `finalizing` 原子置 `expired` 后幂等清理暂存键与未发布定稿键，且**绝不删除普通运行期处于 `status = 'active'` 的定稿键**。
-  4. 仅在全部 `pending` / `finalizing` 排空、所有 R2 GC 任务均为 `done` 且超过 `drain_after` 后，按严格逆 FK 序清理数据库（含过期 `upload_tickets`、`file_gc_jobs`、`invite_code_redemptions`、`invite_codes`、`space_members`，并将 `users.default_space_id = :space_id` 的用户安全回退至其 **Personal Space**，最后删除 `spaces`）。
+  2. confirm 阶段 2 的 `CopyObject` 严格绑定短请求超时（`AbortSignal.timeout(15s)` 配合 Workers 请求硬上限）；计算 `drain_after = MAX(put_url_expires_at, confirm_started_at) + grace`（`grace >= 5m`，远大于单次请求超时与重传窗口），并将全部空间 R2 对象键（包含 `staging_r2_key` 与所有已写入的 `final_r2_key`，统一采用 `spaces/{space_id}/` 前缀）入队 `file_gc_jobs`（`uq_file_gc_active_key` 活跃去重）。
+  3. GC Worker 通过 `claim_token` + `leased_until` 租约领取到期任务（处理中崩溃超租约可被安全重领；超 `max_attempts` 进入 `dead_letter` 触发告警并支持管理员手工重试），扫描超期 `finalizing` 原子置 `expired` 后幂等清理暂存键与未发布定稿键，且**绝不删除普通运行期处于 `status = 'active'` 的定稿键**。针对 R2 `CopyObject` 源条件检查与目标提交非原子可能引发的极罕见迟到写入：
+     - **普通超期 `finalizing` 回收**：首次删除完成后不立即丢弃追踪，自动追加一条带延迟 `not_before_at = now + 15m` 的 `reason = 'verify_delete'` 二次确认删除任务，再次对未发布 `final_r2_key`（前提仍为 `files.status != 'active'`）执行幂等 `DELETE`；
+     - **空间解散前缀复扫**：在全部 `pending` / `finalizing` 排空、所有 `file_gc_jobs` 均为 `done` 且超过 `drain_after` 后，**在执行最终 D1 删除前**对 R2 执行一次 `prefix = "spaces/{space_id}/"` 列举复扫；若发现任何迟到对象即继续入队删除并复扫，直至前缀列表为空且超过最大在途窗口。
+  4. 前缀复扫确认全空后，按严格逆 FK 序清理数据库（含过期 `upload_tickets`、`file_gc_jobs`、`invite_code_redemptions`、`invite_codes`、`space_members`，并将 `users.default_space_id = :space_id` 的用户安全回退至其 **Personal Space**，最后删除 `spaces`）。
 
 ---
 
@@ -1227,9 +1231,9 @@ sequenceDiagram
     User->>Worker: POST /api/web/files/{file_id}/confirm (重鉴权，强制使用 ticket 持久绑定目标)
     Worker->>R2: HEAD 取 ETag 与真实字节数 + Range(0-4095) 验魔数/白名单 MIME
     Worker->>D1: 阶段 1 db.batch(): 写入屏障(space active+member) + CAS files(pending -> finalizing, 持久化 final_r2_key & confirm_started_at)
-    Worker->>R2: 阶段 2: CopyObject(CopySourceIfMatch: head_etag) 固化至不可变定稿键 final_r2_key
+    Worker->>R2: 阶段 2: CopyObject(CopySourceIfMatch: head_etag, timeout=15s) 固化至不可变定稿键 spaces/{space_id}/final/{file_id}
     Worker->>D1: 阶段 3 db.batch(): 写入屏障(space active+member) + CAS files(finalizing -> active, r2_key=final_r2_key) + 写复合 FK file_links + 置 ticket.used_at + staging_r2_key 入队 file_gc_jobs
-    Note right of Worker: 阶段 2 前后崩溃或阶段 3 因 space=deleting 失败时，超期 GC 将 finalizing 置 expired 并一并清理 staging 与未发布 final_r2_key（绝不删 active 定稿键）
+    Note right of Worker: 阶段 2 崩溃或阶段 3 因 space=deleting 失败时，超期(grace>=5m) GC 置 expired 清理两键并追加 +15m verify_delete 复删；空间解散删 D1 前执行 spaces/{space_id}/ 前缀列举复扫防迟到写入
     Worker-->>User: 上传确认完成
 
     Note over User,R2: 路径 B：本地 Agent / iOS 快捷指令走 PAT 持久目标直传
@@ -1305,10 +1309,10 @@ sequenceDiagram
 
 9. **T9：垫付报销拆分、部分打款流水、退款超额冲抵状态机与 Web 报销基础页**
    - **Blocked by**：T8
-   - **交付行为**：增量迁移 T9 表（含 `reimbursement_offset_applications`）；实现 `reimbursement_payouts` 流水、按明细 LIFO 超额归属、`reserved`/`applied`/`cancelled` 冲抵生命周期与目标过账显式绑定（验收同一目标跨明细、分次过账、取消、重放与防重复消费）、二次退款重开 `over_reimbursed`、`claim_excess_flagged` 阻塞超额提交、与 `record_refund`/`adjustFrozenAllocation` 跨聚合乐观锁单批联动、`get_spending_summary` 两口径实装、`manage_reimbursement` 与 Web 报销管理页。
+   - **交付行为**：增量迁移 T9 表（含 `reimbursement_offset_applications`）；实现 `reimbursement_payouts` 流水、按明细 LIFO 超额归属、`reserved`/`applied`/`cancelled` 冲抵生命周期与目标过账双复合外键 + `_batch_guard` 显式绑定（验收同一目标跨明细、分次过账、取消、重放、防重复消费以及**金额正确但目标报销单错误被拒绝并回滚**）、二次退款重开 `over_reimbursed`、`claim_excess_flagged` 阻塞超额提交、与 `record_refund`/`adjustFrozenAllocation` 跨聚合乐观锁单批联动、`get_spending_summary` 两口径实装、`manage_reimbursement` 与 Web 报销管理页。
 10. **T10：R2 Presigned 附件直传直下、先写后认领、两阶段定稿与租约 GC 闭环**
     - **Blocked by**：T4, T9
-    - **交付行为**：增量迁移 T10 表（4 目标 `file_links` / `upload_tickets`，不依赖 `assets`）；交付 `ObjectStoragePort` 与真实 R2 契约测试（SigV4 + `Content-Length` + `If-None-Match: *` + ETag `CopySourceIfMatch` + CORS）；实现先写 `pending` 再认领 ticket/PAT 持久目标、confirm 魔数校验与 `pending → finalizing(持久化 final_r2_key) → active` 两阶段定稿、租约式 `file_gc_jobs`（验收复制返回前后崩溃恢复、空间置 `deleting` 时 confirm 进行中及绝不误删 `active` 定稿键）、`request_attachment_upload` 及 Web 报销/订单页增量接入发票直传与预览。
+    - **交付行为**：增量迁移 T10 表（4 目标 `file_links` / `upload_tickets`，不依赖 `assets`）；交付 `ObjectStoragePort` 与真实 R2 契约测试（SigV4 + `Content-Length` + `If-None-Match: *` + ETag `CopySourceIfMatch` + CORS）；实现先写 `pending` 再认领 ticket/PAT 持久目标、confirm 魔数校验与 `pending → finalizing(持久化 final_r2_key) → active` 两阶段定稿（阶段 2 15s 短超时）、租约式 `file_gc_jobs` 与延迟 `verify_delete` 二次复删（验收复制返回前后崩溃恢复、**CopyObject 迟到晚于首次 GC**、空间置 `deleting` 时 confirm 进行中及绝不误删 `active` 定稿键）、`request_attachment_upload` 及 Web 报销/订单页增量接入发票直传与预览。
 11. **T11：待核对队列闭环（MCP 修正工具 + Web 审核页）**
     - **Blocked by**：T9
     - **交付行为**：交付 `resolve_review_item` MCP 工具与 Web「待核对队列」页面，统一处理分摊差额、估算明细补齐、冻结明细审计调整与超额报销提醒。
@@ -1332,4 +1336,4 @@ sequenceDiagram
     - **交付行为**：在已验证的导入批次契约上补齐其余主流渠道 CSV 解析器、去重键映射与合成脱敏夹具回归测试。
 16. **T16：全量数据导出（JSON+CSV）、空间解散 GC 与 D1/R2 备份恢复演练模板**
     - **Blocked by**：T12, T13
-    - **交付行为**：交付 Web 设置页一键导出空间全量 JSON+CSV、空间解散（`deleting` 写入屏障 + 排空所有 `pending`/`finalizing` 与 `file_gc_jobs`、验收解散与 confirm/邀请核销交错并发 + 严格逆序清理与 `default_space_id` 回退个人空间）、脱敏的 D1 定期 SQL 备份 + R2 原件清单同步脚本、定时工作流模板及可执行的本地恢复演练脚本。
+    - **交付行为**：交付 Web 设置页一键导出空间全量 JSON+CSV、空间解散（`deleting` 写入屏障 + 排空所有 `pending`/`finalizing` 与 `file_gc_jobs` + 删 D1 前 `spaces/{space_id}/` 前缀列举复扫防 CopyObject 迟到写入，验收解散与 confirm/邀请核销交错及迟到晚于首次 GC + 严格逆序清理与 `default_space_id` 回退个人空间）、脱敏的 D1 定期 SQL 备份 + R2 原件清单同步脚本、定时工作流模板及可执行的本地恢复演练脚本。
