@@ -15,16 +15,20 @@ A private **Space** provisioned automatically for a **User** to manage individua
 _Avoid_: Private book, personal account
 
 **Household Space**:
-A shared **Space** created on demand so multiple **Members** can jointly record and review shared finances.
+A shared **Space** created on demand so multiple **User** participants with active **Membership** can jointly record and review shared finances.
 _Avoid_: Family group, shared book, team
 
 **User**:
-A registered person who owns a **Personal Space** and may belong to one or more **Household Spaces**.
+A registered person who owns a **Personal Space** and may hold a **Membership** in one or more **Household Space** workspaces.
 _Avoid_: Account, profile, actor
 
-**Member**:
-A **User** with active membership in a **Space**, holding either the Owner or Member role.
-_Avoid_: Collaborator, participant, guest
+**Membership**:
+A **User**'s active association with a **Space**, granting access according to its assigned **Space Role**.
+_Avoid_: Enrollment, seat, link
+
+**Space Role**:
+The permission level carried by a **Membership** in a **Space**—either Owner (administrative and ledger control) or Member (standard ledger participation).
+_Avoid_: Permission group, access tier
 
 **Base Currency**:
 The single reporting currency configured for a **Space** into which foreign-currency amounts are converted for aggregation.
@@ -41,7 +45,7 @@ The underlying source or destination of money—such as a debit card, credit car
 _Avoid_: Payment method, bank channel, wallet
 
 **Transfer**:
-A movement of funds between two **Funding Accounts** in the same **Space**—such as a bank transfer, credit card repayment, or wallet top-up—that is excluded from income and expense totals.
+A movement of funds between two **Funding Account** records in the same **Space**—such as a bank transfer, credit card repayment, or wallet top-up—that is excluded from income and expense totals.
 _Avoid_: Transaction, internal expense, repayment order
 
 **Category**:
@@ -49,65 +53,65 @@ A two-level classification owned by a **Space** that describes the spending purp
 _Avoid_: Tag, bucket, expense group
 
 **Accounting Type**:
-The accounting role of an **Order Item**—such as daily expense, fixed asset purchase, consumable purchase, or reimbursable advance—that governs how it enters reports and whether it links to a **Fixed Asset**, **Consumable**, or **Reimbursement**.
+The accounting role of an **Order Item**—such as daily expense, fixed asset purchase, consumable purchase, or reimbursable advance—that determines how it enters reports and whether it relates to a **Fixed Asset**, **Consumable**, or **Reimbursement**.
 _Avoid_: Record type, ledger kind, category type
 
 ### Purchasing and Reconciliation
 
 **Payment**:
-A single settlement through a **Payment Channel** backed by a **Funding Account**, covering either one **Order** or multiple **Orders** paid together in a combined checkout.
+A single settlement through a **Payment Channel** backed by a **Funding Account**, covering either one **Order** or multiple **Order** records paid together in a combined checkout.
 _Avoid_: Transaction, bill, charge
 
 **Order**:
-A merchant-level purchase linked to a **Payment** (or recorded directly for standalone checkouts) that contains one or more **Order Items**.
+A merchant-level purchase settled by a **Payment** that contains one or more **Order Item** lines.
 _Avoid_: Purchase, receipt, transaction
 
 **Order Item**:
-The atomic accounting line inside an **Order** carrying its **Category**, **Accounting Type**, allocated net amount, and optional link to a **Fixed Asset**, **Consumable**, or **Reimbursement Item**; every **Order** has at least one **Order Item**, and all financial aggregations use this level as the single source of truth.
+The atomic accounting line inside an **Order** carrying its **Category**, **Accounting Type**, allocated net amount, and optional link to a **Fixed Asset**, **Consumable**, or **Reimbursement Item**; every **Order** has at least one **Order Item**.
 _Avoid_: Line item, split, sub-order, entry
 
 **Refund**:
-A full or partial return of money attributed to an **Order Item** that reduces its **Net Expense** and may trigger over-reimbursement adjustment on a linked **Reimbursement**.
+A full or partial return of money attributed to an **Order Item** that reduces its **Net Expense** and may cause one or more linked **Reimbursement** claims to become over-reimbursed.
 _Avoid_: Credit, chargeback, reversal
 
 **Reconciliation Status**:
-The review state indicating whether the allocated **Order Items** and **Orders** agree with their parent **Payment** or whether discrepancies, estimates, or bulk imports require human verification.
+The review state indicating whether allocated **Order Item** and **Order** totals agree with their parent **Payment**, or whether discrepancies, estimates, or staged imports require human verification.
 _Avoid_: Audit flag, sync status, approval status
 
 **Net Expense**:
-The true out-of-pocket cost of an **Order Item**, calculated as its allocated payment amount minus any **Refunds** and minus applicable **Reimbursement** amounts under the selected reporting basis.
+The out-of-pocket cost of an **Order Item**, calculated as its allocated payment amount minus any **Refund** principal and minus applicable **Reimbursement** deductions under the selected reporting basis.
 _Avoid_: Total spend, gross cost, cash outflow
 
 ### Reimbursements and Attachments
 
 **Reimbursement**:
-A claim grouping one or more **Reimbursement Items** for expenses paid in advance on behalf of an employer or third party, moving from draft through submission and payout to settlement if a subsequent **Refund** causes over-reimbursement.
+A claim grouping one or more **Reimbursement Item** lines for expenses paid in advance on behalf of an employer or third party, progressing from draft through submission and payout to settlement whenever a subsequent **Refund** causes over-reimbursement.
 _Avoid_: Expense report, claim ticket, advance
 
 **Reimbursement Item**:
-A link between a **Reimbursement** and an **Order Item** declaring the claimed amount, which never exceeds the **Order Item**'s post-refund net amount.
+A link between a **Reimbursement** and an **Order Item** recording the claimed amount and reimbursed payout; bounded at submission by the **Order Item**'s remaining reimbursable net amount, though a later **Refund** can cause combined payouts across one or more **Reimbursement** claims to exceed it.
 _Avoid_: Claim line, invoice split
 
 **Attachment**:
-A supporting document—such as a receipt image or invoice file—scoped to a **Space** and linked to an **Order**, **Payment**, **Reimbursement**, or **Fixed Asset**.
+A supporting document—such as a receipt image or invoice file—scoped to a **Space** and linked to a **Payment**, **Order**, **Order Item**, **Reimbursement**, or **Fixed Asset**.
 _Avoid_: Upload, media, blob, file object
 
 ### Fixed Assets and Consumables
 
 **Fixed Asset**:
-A durable good tracked within a **Space**—optionally linked to an **Order Item**—for warranty coverage, lifecycle state (in use, idle, sold, or retired), and amortized daily holding cost, excluded from recurring monthly expense totals.
+A durable good tracked within a **Space**—optionally linked to an **Order Item**—for warranty coverage, lifecycle state (in use, idle, sold, retired, or returned), and amortized daily holding cost, excluded from recurring monthly expense totals.
 _Avoid_: Equipment, property, inventory
 
 **Consumable**:
-A replenishable household item tracked for stock quantity, open-to-finish usage cycles, and projected depletion date, counted as daily expense upon purchase rather than upon consumption.
+A replenishable household item tracked for unopened stock quantity, open-to-finish usage cycles, and projected depletion date, counted as daily expense upon purchase rather than upon consumption.
 _Avoid_: Supply, pantry item, asset
 
 **Consumable Log**:
-A dated lifecycle event recorded for a **Consumable**—such as restocking, opening a unit, or finishing a unit—used to derive average consumption cycles.
+A dated lifecycle event recorded for a **Consumable**—such as restocking, opening a unit, finishing a unit, or adjusting stock—used to maintain stock counts and derive average consumption cycles.
 _Avoid_: Usage record, stock adjustment, audit log
 
 ### Historical Imports
 
 **Import Batch**:
-A grouped bulk import of historical billing records into a **Space** that enters a draft or review state and can be rolled back atomically as one unit.
+A grouped batch of historical billing records staged into a **Space** for review before being committed to the active ledger.
 _Avoid_: Upload job, migration run, sync batch
