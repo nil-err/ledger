@@ -59,7 +59,7 @@ _Avoid_: Record type, ledger kind, category type
 ### Purchasing and Reconciliation
 
 **Payment**:
-A single settlement through a **Payment Channel** backed by a **Funding Account**, covering either one **Order** or multiple **Order** records paid together in a combined checkout.
+A single settlement backed by a **Funding Account**—optionally routed through a **Payment Channel** (or settled directly, such as cash or direct bank debit)—covering either one **Order** or multiple **Order** records paid together in a combined checkout.
 _Avoid_: Transaction, bill, charge
 
 **Order**:
