@@ -342,23 +342,57 @@ describe("T6 single purchase on real D1", () => {
     await expectPurchaseCounts(app.db, 2);
   });
 
-  it("deduplicates direct external numbers atomically and scopes them by Payment Channel", async () => {
+  it("reuses existing Payments in-place by external number scoped by Payment Channel and deduplicates external order numbers", async () => {
     const app = await setup();
-    const input = { external_payment_no: "demo_external_01" };
+    const input = { external_payment_no: "demo_external_01", external_order_no: "demo_order_01" };
     const first = await readPurchase(await app.record(input));
     expect((await readPurchase(await app.record(input), 200)).payment.id).toBe(first.payment.id);
-    await expectError(await app.record({ ...input, idempotency_key: "purchase-duplicate" }), 409, "external_payment_already_recorded");
+    await expectError(
+      await app.record({ ...input, idempotency_key: "purchase-duplicate-order" }),
+      409,
+      "external_order_already_recorded",
+    );
     await expectPurchaseCounts(app.db, 1);
 
     const channel = await app.createAccount(app.personal, "payment_channel");
-    await readPurchase(await app.record({ ...input, idempotency_key: "purchase-duplicate", channel_account_id: channel }));
+    const channeled = await readPurchase(await app.record({
+      ...input,
+      idempotency_key: "purchase-channeled",
+      channel_account_id: channel,
+    }));
+    expect(channeled.payment.id).not.toBe(first.payment.id);
+
     const concurrent = await Promise.all([
-      app.record({ external_payment_no: "demo_external_02", idempotency_key: "external-a" }),
-      app.record({ external_payment_no: "demo_external_02", idempotency_key: "external-b" }),
+      app.record({
+        external_payment_no: "demo_external_02",
+        external_order_no: "demo_order_a",
+        idempotency_key: "external-a",
+        amount_cents: 604,
+        items: [{ gross_order_cents: 302 }],
+      }),
+      app.record({
+        external_payment_no: "demo_external_02",
+        external_order_no: "demo_order_b",
+        idempotency_key: "external-b",
+        amount_cents: 604,
+        items: [{ gross_order_cents: 302 }],
+      }),
     ]);
-    expect(concurrent.map((response) => response.status).sort()).toEqual([201, 409]);
-    await expectError(concurrent.find((response) => response.status === 409)!, 409, "external_payment_already_recorded");
-    await expectPurchaseCounts(app.db, 3);
+    expect(concurrent.map((response) => response.status)).toEqual([201, 201]);
+    const [a, b] = await Promise.all([
+      readPurchase(concurrent[0]!, 201),
+      readPurchase(concurrent[1]!, 201),
+    ]);
+    expect(a.payment.id).toBe(b.payment.id);
+    expect(a.order.id).not.toBe(b.order.id);
+    expect(
+      await app.db.prepare("SELECT COUNT(*) AS count FROM payments").first<number>("count"),
+    ).toBe(3);
+    expect(
+      await app.db.prepare("SELECT COUNT(*) AS count FROM orders WHERE payment_id = ?")
+        .bind(a.payment.id)
+        .first<number>("count"),
+    ).toBe(2);
   });
 
   it.each([
