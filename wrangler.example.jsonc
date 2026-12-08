@@ -1,0 +1,43 @@
+// Sanitized Wrangler configuration template for deployment.
+// Copy this file to `wrangler.jsonc` (gitignored) and replace placeholder values
+// with your real Cloudflare D1 database ID, public origin, and optional bindings.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ledger-example",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./dist/client",
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/healthz",
+      "/api/*",
+      "/mcp",
+      "/oauth/*",
+      "/.well-known/*",
+      "/upload"
+    ]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "ledger-db-example",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  // Enable in T10 when configuring direct-to-R2 attachment storage:
+  // "r2_buckets": [
+  //   {
+  //     "binding": "ATTACHMENTS",
+  //     "bucket_name": "ledger-attachments-example"
+  //   }
+  // ],
+  "vars": {
+    "PUBLIC_ORIGIN": "https://ledger.example.com",
+    "OAUTH_GITHUB_ENABLED": "false",
+    "OAUTH_GOOGLE_ENABLED": "false",
+    "OAUTH_DCR_ENABLED": "true",
+    "MAX_DYNAMIC_OAUTH_CLIENTS": "100"
+  }
+}

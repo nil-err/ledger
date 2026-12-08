@@ -1,0 +1,31 @@
+// Sanitized local-only Wrangler configuration for automated tests (workerd/Miniflare)
+// and dry-run bundle checks. Contains zero real Cloudflare IDs, domains, or secrets.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ledger-test",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./dist/client",
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/healthz",
+      "/api/*",
+      "/mcp",
+      "/oauth/*",
+      "/.well-known/*",
+      "/upload"
+    ]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "ledger-test-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    "PUBLIC_ORIGIN": "https://ledger.example.com"
+  }
+}

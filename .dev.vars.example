@@ -1,0 +1,21 @@
+# Sanitized local development secrets template.
+# Copy to `.dev.vars` (gitignored) and fill with your own local/dev secrets.
+# NEVER commit `.dev.vars` or real credentials to this public repository.
+
+# One-time deployer secret for initial admin bootstrap (remove after bootstrap completes)
+BOOTSTRAP_SECRET=replace-with-random-hex-secret
+
+# Signing key for OAuth 2.1 access tokens (T4+)
+JWT_SIGNING_KEY=replace-with-random-base64url-secret
+
+# Optional third-party OAuth providers (T2+)
+GITHUB_OAUTH_CLIENT_ID=replace-with-github-oauth-client-id
+GITHUB_OAUTH_CLIENT_SECRET=replace-with-github-oauth-client-secret
+GOOGLE_OAUTH_CLIENT_ID=replace-with-google-oauth-client-id
+GOOGLE_OAUTH_CLIENT_SECRET=replace-with-google-oauth-client-secret
+
+# Optional R2 S3-compatible presigning credentials (T10+)
+R2_ACCOUNT_ID=00000000000000000000000000000000
+R2_ACCESS_KEY_ID=replace-with-r2-access-key-id
+R2_SECRET_ACCESS_KEY=replace-with-r2-secret-access-key
+R2_BUCKET_NAME=ledger-attachments-example
