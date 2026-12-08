@@ -82,8 +82,17 @@ const TOOL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   invalid_amount: "Amounts must be safe integers within the tool's allowed range.",
   invalid_fx_conversion: "Provide valid integer fx_rate_num and fx_rate_den or base_amount_cents for a cross-currency settlement.",
   invalid_calendar_date: "Date must be a valid Gregorian calendar date in YYYY-MM-DD format.",
-  invalid_date_range: "from_on must be less than or equal to to_on.",
+  invalid_date_range: "Start date must be less than or equal to end date.",
   invalid_limit: "limit must be an integer between 1 and 200.",
+  invalid_offset: "offset must be a non-negative integer.",
+  invalid_accounting_type: "accounting_type must be daily_expense, asset_purchase, consumable_purchase, or reimbursable_advance.",
+  invalid_reconcile_status: "reconcile_status must be reconciled or needs_review.",
+  invalid_reimbursement_basis: "reimbursement_basis must be submitted_and_reimbursed or reimbursed_only.",
+  invalid_exclude_needs_review: "exclude_needs_review must be a boolean.",
+  invalid_search: "search must be a string up to 200 characters.",
+  invalid_funding_account_id: "funding_account_id must be a non-empty string.",
+  invalid_channel_account_id: "channel_account_id must be a non-empty string.",
+  invalid_payer_user_id: "payer_user_id must be a non-empty string.",
   invalid_note: "note must be a string up to 500 characters.",
 };
 

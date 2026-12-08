@@ -7,6 +7,12 @@ import {
   type CategoryTreeItem,
   type TransferItem,
 } from "./dictionaries";
+import {
+  buildOverviewPage,
+  createDefaultOverviewFilters,
+  OVERVIEW_ERRORS,
+  type OverviewFilterState,
+} from "./overview";
 
 interface Space {
   id: string;
@@ -52,6 +58,7 @@ interface Me {
 interface AuthOptions { initialized: boolean; bootstrap_available: boolean; providers: Provider[] }
 
 const content = document.querySelector<HTMLElement>("#content")!;
+const nav = document.querySelector<HTMLElement>("#nav")!;
 const account = document.querySelector<HTMLElement>("#account")!;
 const notice = document.querySelector<HTMLElement>("#notice")!;
 const roleLabel: Record<Role, string> = { owner: "所有者", member: "成员" };
@@ -87,6 +94,7 @@ const errors = new Map(Object.entries({
   pat_not_found: "未找到该个人访问令牌。",
   credential_not_allowed: "此接口仅允许通过网页会话访问。",
   ...DICTIONARY_ERRORS,
+  ...OVERVIEW_ERRORS,
 }));
 const dateTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
 
@@ -96,8 +104,12 @@ class ApiError extends Error {
   }
 }
 
+type ActiveTab = "overview" | "settings";
+
 let me: Me | null = null;
 let selectedId: string | null = null;
+let activeTab: ActiveTab = "overview";
+const overviewFiltersBySpace = new Map<string, OverviewFilterState>();
 
 async function api<T>(path: string, method = "GET", body?: object): Promise<T> {
   const headers = new Headers({ Accept: "application/json" });
@@ -486,6 +498,81 @@ function patPanel(initialTokens: PatToken[]) {
   return panel;
 }
 
+function renderHeaderChrome(view: Me) {
+  nav.replaceChildren(
+    ...([
+      ["overview", "收支总览"],
+      ["settings", "设置"],
+    ] as const).map(([tab, label]) => {
+      const btn = action(label, async () => {
+        if (activeTab === tab) return;
+        activeTab = tab;
+        await reload();
+      }, tab === activeTab ? "nav-tab active" : "nav-tab");
+      btn.setAttribute("aria-current", tab === activeTab ? "page" : "false");
+      return btn;
+    }),
+  );
+
+  account.replaceChildren(node("span", view.user.display_name), action("退出登录", async () => {
+    await api("/api/web/logout", "POST");
+    me = null;
+    selectedId = null;
+    activeTab = "overview";
+    overviewFiltersBySpace.clear();
+    await reload("已退出登录。");
+  }));
+}
+
+async function renderOverview(view: Me) {
+  const selected = view.spaces.find((space) => space.id === selectedId)
+    ?? view.spaces.find((space) => space.id === view.default_space_id) ?? view.spaces[0];
+  selectedId = selected?.id ?? null;
+
+  renderHeaderChrome(view);
+
+  if (!selected) {
+    content.replaceChildren(
+      node("h2", "收支总览与筛选", "page-title"),
+      node("p", "当前账号暂无可用空间。", "muted"),
+    );
+    return;
+  }
+
+  const base = "/api/spaces/" + selected.id;
+  const household = selected.kind === "household";
+  const [membersRes, accountData, categoryData] = await Promise.all([
+    household ? api<{ members: Member[] }>(base + "/members") : null,
+    api<{ accounts: AccountItem[] }>(base + "/accounts?include_archived=true"),
+    api<{ tree: CategoryTreeItem[] }>(base + "/categories?include_archived=true"),
+  ]);
+
+  let filters = overviewFiltersBySpace.get(selected.id);
+  if (!filters) {
+    filters = createDefaultOverviewFilters(selected.timezone);
+    overviewFiltersBySpace.set(selected.id, filters);
+  }
+
+  const page = await buildOverviewPage({
+    spaces: view.spaces,
+    selectedSpace: selected,
+    defaultSpaceId: view.default_space_id,
+    members: membersRes?.members ?? [],
+    accounts: accountData.accounts,
+    categoryTree: categoryData.tree,
+    filters,
+    deps: {
+      api,
+      inform,
+      onSelectSpace: async (spaceId: string) => {
+        selectedId = spaceId;
+        await reload();
+      },
+    },
+  });
+  content.replaceChildren(page);
+}
+
 async function renderSettings(view: Me, join: AuthOptions) {
   const selected = view.spaces.find((space) => space.id === selectedId)
     ?? view.spaces.find((space) => space.id === view.default_space_id) ?? view.spaces[0];
@@ -503,12 +590,7 @@ async function renderSettings(view: Me, join: AuthOptions) {
     selected ? api<{ transfers: TransferItem[] }>(base + "/transfers?limit=20") : null,
   ]);
 
-  account.replaceChildren(node("span", view.user.display_name), action("退出登录", async () => {
-    await api("/api/web/logout", "POST");
-    me = null;
-    selectedId = null;
-    await reload("已退出登录。");
-  }));
+  renderHeaderChrome(view);
 
   const layout = node("div", undefined, "settings");
   const sidebar = section("我的空间", "sidebar");
@@ -575,8 +657,13 @@ async function reload(message?: string) {
     ]);
     me = session;
     if (me) {
-      await renderSettings(me, options);
+      if (activeTab === "overview") {
+        await renderOverview(me);
+      } else {
+        await renderSettings(me, options);
+      }
     } else {
+      nav.replaceChildren();
       account.replaceChildren();
       content.replaceChildren(signIn(options));
     }
