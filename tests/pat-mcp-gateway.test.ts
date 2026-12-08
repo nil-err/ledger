@@ -479,52 +479,62 @@ describe("T3 credential isolation matrix and MCP gateway security", () => {
         })
       ).status,
     ).toBe(406);
-    expect(
-      (
-        await app.mcpRequest({ jsonrpc: "2.0", id: 1, method: "ping" }, {
-          token: rwPat.token,
-          headers: { "MCP-Protocol-Version": "1999-01-01" },
-        })
-      ).status,
-    ).toBe(400);
+    for (const unsupportedVersion of ["1999-01-01", "2025-03-26"]) {
+      expect(
+        (
+          await app.mcpRequest({ jsonrpc: "2.0", id: 1, method: "ping" }, {
+            token: rwPat.token,
+            headers: { "MCP-Protocol-Version": unsupportedVersion },
+          })
+        ).status,
+        `MCP-Protocol-Version=${unsupportedVersion}`,
+      ).toBe(400);
+    }
 
     const parseErr = await app.mcpRequest("{not-json", { token: rwPat.token });
     expect(parseErr.status).toBe(400);
     expect(await parseErr.json()).toMatchObject({ jsonrpc: "2.0", id: null, error: { code: -32700 } });
 
+    // Supported MCP versions (2025-06-18 / 2025-11-25) disallow JSON-RPC batch arrays
     const invalidReq = await app.mcpRequest([{ jsonrpc: "2.0", id: 1, method: "ping" }], { token: rwPat.token });
     expect(invalidReq.status).toBe(400);
     expect(await invalidReq.json()).toMatchObject({ jsonrpc: "2.0", id: null, error: { code: -32600 } });
 
-    // Standard MCP handshake: initialize -> notifications/initialized -> tools/list
-    const initRes = await app.mcpRequest(
-      {
-        jsonrpc: "2.0",
-        id: "init-1",
-        method: "initialize",
-        params: {
-          protocolVersion: "2025-03-26",
-          capabilities: {},
-          clientInfo: { name: "demo-cli", version: "1.0.0" },
+    // Protocol version negotiation: 2025-06-18 and 2025-11-25 echo back; unsupported 2025-03-26 falls back to 2025-11-25
+    for (const [requestedVersion, expectedVersion] of [
+      ["2025-06-18", "2025-06-18"],
+      ["2025-11-25", "2025-11-25"],
+      ["2025-03-26", "2025-11-25"],
+    ] as const) {
+      const initRes = await app.mcpRequest(
+        {
+          jsonrpc: "2.0",
+          id: `init-${requestedVersion}`,
+          method: "initialize",
+          params: {
+            protocolVersion: requestedVersion,
+            capabilities: {},
+            clientInfo: { name: "demo-cli", version: "1.0.0" },
+          },
         },
-      },
-      { token: rwPat.token },
-    );
-    expect(initRes.status).toBe(200);
-    expect(initRes.headers.get("MCP-Protocol-Version")).toBe("2025-03-26");
-    expect(await initRes.json()).toEqual({
-      jsonrpc: "2.0",
-      id: "init-1",
-      result: {
-        protocolVersion: "2025-03-26",
-        capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: "ledger", version: "0.1.0" },
-      },
-    });
+        { token: rwPat.token },
+      );
+      expect(initRes.status, requestedVersion).toBe(200);
+      expect(initRes.headers.get("MCP-Protocol-Version"), requestedVersion).toBe(expectedVersion);
+      expect(await initRes.json(), requestedVersion).toEqual({
+        jsonrpc: "2.0",
+        id: `init-${requestedVersion}`,
+        result: {
+          protocolVersion: expectedVersion,
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: { name: "ledger", version: "0.1.0" },
+        },
+      });
+    }
 
     const notifRes = await app.mcpRequest(
       { jsonrpc: "2.0", method: "notifications/initialized" },
-      { token: rwPat.token, headers: { "MCP-Protocol-Version": "2025-03-26" } },
+      { token: rwPat.token, headers: { "MCP-Protocol-Version": "2025-11-25" } },
     );
     expect(notifRes.status).toBe(202);
     expect(await notifRes.text()).toBe("");

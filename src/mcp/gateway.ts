@@ -12,7 +12,7 @@ import type { AppDeps } from "../env";
 import { McpToolRegistry } from "./types";
 import { registerSpaceTools } from "./tools/spaces";
 
-const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"] as const;
+const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18"] as const;
 const LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
 const MCP_SERVER_INFO = { name: "ledger", version: "0.1.0" } as const;
 const MCP_MAX_BODY_BYTES = 65_536;
