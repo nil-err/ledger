@@ -161,7 +161,7 @@ export const REIMBURSEMENT_ERRORS: Readonly<Record<string, string>> = {
   offset_adjustment_not_reserved: "仅预留中的下期冲抵记录可在打款时应用。",
   offset_exceeds_adjustment_remaining: "累计应用金额超过该冲抵预留额度。",
   offset_applied_mismatch: "冲抵应用明细之和与抵扣总额不一致。",
-  adjustment_not_cancellable: "仅尚未应用的预留冲抵可取消。",
+  adjustment_not_cancellable: "仅存在未应用余额的预留下期冲抵可取消或释放余款。",
   reserved_offset_exceeds_target_balance: "目标报销单剩余未结余额不能低于尚未应用的预留冲抵总额，请先应用冲抵或取消预留。",
   reserved_offset_exceeds_over_reimbursed: "当前存在预留中的下期冲抵，请先取消预留后再调增分摊。",
   invalid_paid_at: "打款时间格式无效，请使用有效 ISO 时间。",
@@ -876,18 +876,40 @@ export async function buildReimbursementsPage(params: {
       });
       actionBar.append(submitBtn);
 
-      if (reimb.incoming_offsets.length === 0 && reimb.adjustments.length === 0) {
-        const delBtn = node("button", "删除草稿", "danger");
-        delBtn.type = "button";
-        delBtn.addEventListener("click", () => {
-          if (!window.confirm(`删除草稿报销单「${reimb.title}」？`)) return;
-          void runAction(
-            delBtn,
-            () => deps.api(`${base}/${reimb.id}?expected_version=${reimb.version}`, "DELETE"),
-            "草稿已删除。",
-          );
-        });
-        actionBar.append(delBtn);
+      if (reimb.payouts.length === 0 && reimb.adjustments.length === 0) {
+        if (reimb.incoming_offsets.length === 0) {
+          const delBtn = node("button", "删除草稿", "danger");
+          delBtn.type = "button";
+          delBtn.addEventListener("click", () => {
+            if (!window.confirm(`删除草稿报销单「${reimb.title}」？`)) return;
+            void runAction(
+              delBtn,
+              () => deps.api(`${base}/${reimb.id}?expected_version=${reimb.version}`, "DELETE"),
+              "草稿已删除。",
+            );
+          });
+          actionBar.append(delBtn);
+        } else if (reimb.incoming_reserved_offset_base_cents > 0 || reimb.items.length > 0) {
+          const cancelBtn = node("button", "取消草稿并释放预留", "danger");
+          cancelBtn.type = "button";
+          cancelBtn.addEventListener("click", () => {
+            if (
+              !window.confirm(
+                `取消草稿「${reimb.title}」将释放全部指向它的预留下期冲抵并清空明细（保留审计引用），确认继续？`,
+              )
+            ) {
+              return;
+            }
+            void runAction(
+              cancelBtn,
+              () => deps.api(`${base}/${reimb.id}/cancel`, "POST", { expected_version: reimb.version }),
+              "草稿已取消，预留下期冲抵已释放。",
+            );
+          });
+          actionBar.append(cancelBtn);
+        } else {
+          actionBar.append(node("span", "已取消（保留审计引用）", "badge badge-muted"));
+        }
       }
     } else if (reimb.status === "submitted" && reimb.payouts.length === 0) {
       const returnBtn = node("button", "退回草稿修改");
@@ -1044,15 +1066,18 @@ export async function buildReimbursementsPage(params: {
         if (
           adj.adjustment_type === "next_claim_offset" &&
           adj.status === "reserved" &&
-          adj.applied_base_cents === 0
+          adj.remaining_base_cents > 0
         ) {
-          const cancelBtn = node("button", "取消预留", "danger");
+          const isPartial = adj.applied_base_cents > 0;
+          const cancelBtn = node("button", isPartial ? "释放余款" : "取消预留", "danger");
           cancelBtn.type = "button";
           cancelBtn.addEventListener("click", () => {
             void runAction(
               cancelBtn,
               () => deps.api(`${base}/${reimb.id}/adjustments/${adj.id}/cancel`, "POST", {}),
-              "预留下期冲抵已取消，来源超额已释放。",
+              isPartial
+                ? "未应用冲抵余款已释放回来源超额，已应用记录已保留。"
+                : "预留下期冲抵已取消，来源超额已释放。",
             );
           });
           li.append(cancelBtn);

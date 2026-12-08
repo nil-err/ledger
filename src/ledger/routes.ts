@@ -21,6 +21,7 @@ import { recordPurchase } from "./purchases";
 import { adjustFrozenAllocation, recordRefund } from "./refunds";
 import { getSpendingSummary, queryLedger } from "./queries";
 import {
+  cancelReimbursement,
   cancelReimbursementAdjustment,
   createReimbursement,
   deleteReimbursement,
@@ -403,13 +404,28 @@ export function registerLedgerRoutes(app: Hono<WebEnv>, { clock }: AppDeps): voi
       c.req.query("expected_version"),
       "invalid_expected_version",
     );
-    await deleteReimbursement(
+    const result = await deleteReimbursement(
       actorOf(c),
       c.req.param("spaceId"),
       c.req.param("reimbursementId"),
       expectedVersion,
     );
+    if (result.audit_retained) {
+      return c.json(result, 200);
+    }
     return c.body(null, 204);
+  });
+
+  app.post("/api/spaces/:spaceId/reimbursements/:reimbursementId/cancel", async (c) => {
+    const body = await parseOptionalJsonObject(c);
+    assertOnlyOptionalKeys(body, ["expected_version"]);
+    const result = await cancelReimbursement(
+      actorOf(c),
+      c.req.param("spaceId"),
+      c.req.param("reimbursementId"),
+      body.expected_version,
+    );
+    return c.json(result);
   });
 
   app.post("/api/spaces/:spaceId/reimbursements/:reimbursementId/submit", async (c) => {

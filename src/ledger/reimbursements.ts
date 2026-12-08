@@ -47,6 +47,7 @@ export const REIMBURSEMENT_ACTIONS = [
   "create",
   "update",
   "delete",
+  "cancel",
   "submit",
   "return_to_draft",
   "record_payout",
@@ -106,7 +107,7 @@ export const manageReimbursementInputSchema = {
     },
     reimbursement_id: {
       ...idField,
-      description: "Target Reimbursement identifier (required for get, update, delete, submit, return_to_draft, record_payout, record_adjustment; optional for cancel_adjustment).",
+      description: "Target Reimbursement identifier (required for get, update, delete, cancel, submit, return_to_draft, record_payout, record_adjustment; optional for cancel_adjustment).",
     },
     title: {
       type: "string",
@@ -434,6 +435,8 @@ export interface CancelAdjustmentResult {
     readonly adjustment_type: ReimbursementAdjustmentType;
     readonly status: ReimbursementAdjustmentStatus;
     readonly amount_base_cents: number;
+    readonly applied_base_cents: number;
+    readonly released_base_cents: number;
     readonly offset_target_reimbursement_id: string | null;
   };
   readonly source_reimbursement: {
@@ -447,6 +450,21 @@ export interface CancelAdjustmentResult {
     readonly status: ReimbursementStatus;
     readonly version: number;
   };
+}
+
+export interface CancelReimbursementResult {
+  readonly space_id: string;
+  readonly audit_retained: true;
+  readonly cancelled_adjustment_ids: readonly string[];
+  readonly reimbursement: ReimbursementRecord;
+}
+
+export interface DeleteReimbursementResult {
+  readonly space_id: string;
+  readonly deleted_reimbursement_id: string;
+  readonly audit_retained: boolean;
+  readonly cancelled_adjustment_ids: readonly string[];
+  readonly reimbursement?: ReimbursementRecord;
 }
 
 export interface OrderItemReimbursementImpactPlan {
@@ -1147,6 +1165,71 @@ function buildNonDraftNetClaimByOrderItem(
   return totals;
 }
 
+interface OrderItemPayoutRow {
+  id: string;
+  reimbursement_id: string;
+  order_item_id: string;
+  paid_at: string;
+  total_settled_base_cents: number;
+}
+
+async function loadPayoutsByOrderItemIds(
+  db: D1Database,
+  spaceId: string,
+  orderItemIds: readonly string[],
+): Promise<OrderItemPayoutRow[]> {
+  const unique = uniqueSorted(orderItemIds);
+  const rows: OrderItemPayoutRow[] = [];
+  for (let i = 0; i < unique.length; i += SQL_IN_CHUNK_SIZE) {
+    const chunk = unique.slice(i, i + SQL_IN_CHUNK_SIZE);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const { results } = await db
+      .prepare(
+        `SELECT id, reimbursement_id, order_item_id, paid_at, total_settled_base_cents
+         FROM reimbursement_payouts
+         WHERE space_id = ? AND order_item_id IN (${placeholders})
+         ORDER BY paid_at DESC, id DESC`,
+      )
+      .bind(spaceId, ...chunk)
+      .all<OrderItemPayoutRow>();
+    rows.push(...results);
+  }
+  return rows;
+}
+
+async function computeSubmittedClaimExcessFlag(
+  db: D1Database,
+  spaceId: string,
+  orderItemIds: readonly string[],
+  extraSettledOutByKey?: ReadonlyMap<string, bigint>,
+): Promise<boolean> {
+  const uniqueOis = uniqueSorted(orderItemIds);
+  if (uniqueOis.length === 0) return false;
+  const [orderItemMap, linkedItems, adjustments] = await Promise.all([
+    loadOrderItemsWithRefunds(db, spaceId, uniqueOis),
+    loadReimbursementItemsByOrderItemIds(db, spaceId, uniqueOis),
+    loadAdjustmentsByOrderItemIds(db, spaceId, uniqueOis),
+  ]);
+  const { settledOutByKey } = summarizeAdjustmentsByItemKey(adjustments);
+  if (extraSettledOutByKey) {
+    for (const [key, delta] of extraSettledOutByKey) {
+      if (delta > 0n) {
+        settledOutByKey.set(key, (settledOutByKey.get(key) ?? 0n) + delta);
+      }
+    }
+  }
+  const nonDraftByOi = buildNonDraftNetClaimByOrderItem(linkedItems, settledOutByKey);
+  for (const oiId of uniqueOis) {
+    const oi = orderItemMap.get(oiId);
+    if (!oi) continue;
+    const postRefund = BigInt(oi.allocated_base_cents) - BigInt(oi.refunded_principal_base_cents);
+    if ((nonDraftByOi.get(oiId) ?? 0n) > postRefund) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function computeDraftClaimExcessFlag(
   db: D1Database,
   spaceId: string,
@@ -1438,12 +1521,14 @@ export async function planOrderItemReimbursementImpact(
       nextClaimExcessFlagged = false;
     } else {
       if (link.status === "over_reimbursed") {
-        if (hasAppliedByReimb.has(reimbId)) {
-          nextStatus = "settled";
-          nextSettledAt = nowIso;
-        } else if (allItemsFullyReimbursed) {
-          nextStatus = "reimbursed";
-          nextSettledAt = null;
+        if (allItemsFullyReimbursed) {
+          if (hasAppliedByReimb.has(reimbId)) {
+            nextStatus = "settled";
+            nextSettledAt = nowIso;
+          } else {
+            nextStatus = "reimbursed";
+            nextSettledAt = null;
+          }
         } else {
           nextStatus = "submitted";
           nextSettledAt = null;
@@ -2350,12 +2435,222 @@ export async function updateReimbursement(
   }
 }
 
+async function loadReimbursementVersions(
+  db: D1Database,
+  spaceId: string,
+  reimbursementIds: readonly string[],
+): Promise<Map<string, number>> {
+  const unique = uniqueSorted(reimbursementIds);
+  const versions = new Map<string, number>();
+  for (let i = 0; i < unique.length; i += SQL_IN_CHUNK_SIZE) {
+    const chunk = unique.slice(i, i + SQL_IN_CHUNK_SIZE);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const { results } = await db
+      .prepare(`SELECT id, version FROM reimbursements WHERE space_id = ? AND id IN (${placeholders})`)
+      .bind(spaceId, ...chunk)
+      .all<{ id: string; version: number }>();
+    for (const row of results) {
+      versions.set(row.id, row.version);
+    }
+  }
+  return versions;
+}
+
+async function executeAuditRetainedCancellation(
+  ctx: ActorContext,
+  params: {
+    readonly spaceId: string;
+    readonly existing: ReimbursementRecord;
+    readonly attemptToken: string;
+    readonly conflictError: AuthError;
+  },
+): Promise<{
+  readonly cancelledAdjustmentIds: readonly string[];
+  readonly reimbursement: ReimbursementRecord;
+}> {
+  const { spaceId, existing, attemptToken, conflictError } = params;
+  const reservedIncoming = existing.incoming_offsets.filter((adj) => adj.status === "reserved");
+  const sourceReimbIds = uniqueSorted(reservedIncoming.map((adj) => adj.reimbursement_id));
+  const sourceVersions = await loadReimbursementVersions(ctx.db, spaceId, sourceReimbIds);
+
+  const nowIso = ctx.clock.nowIso();
+  const nextVersion = existing.version + 1;
+  const orderItemIds = existing.items.map((item) => item.order_item_id);
+
+  // If cancelling a submitted claim, recompute claim_excess_flagged on sibling draft/submitted claims.
+  const siblingPlan =
+    existing.status === "submitted" && orderItemIds.length > 0
+      ? await planSiblingClaimExcessUpdates(ctx.db, {
+          spaceId,
+          orderItemIds,
+          changedReimbursementId: existing.id,
+          changedReimbursementNextStatus: "draft",
+          attemptToken,
+          nowIso,
+        })
+      : { lockStatements: [], guardStatements: [], mutationStatements: [] };
+
+  const sourceLocks: D1PreparedStatement[] = [];
+  const sourceGuards: D1PreparedStatement[] = [];
+  for (const sourceId of sourceReimbIds) {
+    const ver = sourceVersions.get(sourceId);
+    if (ver === undefined) throw conflictError;
+    sourceLocks.push(
+      ctx.db
+        .prepare(
+          `UPDATE reimbursements
+           SET version = version + 1, last_write_token = ?, updated_at = ?
+           WHERE space_id = ? AND id = ? AND version = ?`,
+        )
+        .bind(attemptToken, nowIso, spaceId, sourceId, ver),
+    );
+    sourceGuards.push(
+      batchGuardStatement(
+        ctx.db,
+        `EXISTS (
+           SELECT 1 FROM reimbursements
+           WHERE space_id = ? AND id = ? AND version = ? AND last_write_token = ?
+         )`,
+        [spaceId, sourceId, ver + 1, attemptToken],
+      ),
+    );
+  }
+
+  const statements: D1PreparedStatement[] = [
+    ctx.credentialGuard(),
+    spaceWriteGuard(ctx.db, spaceId, ctx.userId),
+    ctx.db
+      .prepare(
+        `UPDATE reimbursements
+         SET status = 'draft',
+             submitted_at = NULL,
+             claim_excess_flagged = 0,
+             version = version + 1,
+             last_write_token = ?,
+             updated_at = ?
+         WHERE space_id = ? AND id = ? AND version = ? AND status = ?`,
+      )
+      .bind(attemptToken, nowIso, spaceId, existing.id, existing.version, existing.status),
+    ...sourceLocks,
+    ...siblingPlan.lockStatements,
+    batchGuardStatement(
+      ctx.db,
+      `EXISTS (
+         SELECT 1 FROM reimbursements
+         WHERE space_id = ? AND id = ? AND version = ? AND last_write_token = ? AND status = 'draft'
+       )
+       AND NOT EXISTS (SELECT 1 FROM reimbursement_payouts WHERE space_id = ? AND reimbursement_id = ?)
+       AND NOT EXISTS (SELECT 1 FROM reimbursement_adjustments WHERE space_id = ? AND reimbursement_id = ?)
+       AND NOT EXISTS (SELECT 1 FROM reimbursement_offset_applications WHERE space_id = ? AND target_reimbursement_id = ?)
+       AND (
+         SELECT COUNT(*) FROM reimbursement_adjustments
+         WHERE space_id = ? AND offset_target_reimbursement_id = ?
+           AND adjustment_type = 'next_claim_offset' AND status = 'reserved'
+       ) = ?`,
+      [
+        spaceId, existing.id, nextVersion, attemptToken,
+        spaceId, existing.id,
+        spaceId, existing.id,
+        spaceId, existing.id,
+        spaceId, existing.id, reservedIncoming.length,
+      ],
+    ),
+    ...sourceGuards,
+    ...siblingPlan.guardStatements,
+    ...reservedIncoming.map((adj) =>
+      ctx.db
+        .prepare(
+          `UPDATE reimbursement_adjustments
+           SET status = 'cancelled'
+           WHERE space_id = ? AND id = ? AND status = 'reserved'`,
+        )
+        .bind(spaceId, adj.id),
+    ),
+    ...reservedIncoming.map((adj) =>
+      batchGuardStatement(
+        ctx.db,
+        `NOT EXISTS (
+           SELECT 1 FROM reimbursement_offset_applications WHERE space_id = ? AND adjustment_id = ?
+         )`,
+        [spaceId, adj.id],
+      ),
+    ),
+    ctx.db
+      .prepare(`DELETE FROM reimbursement_items WHERE space_id = ? AND reimbursement_id = ?`)
+      .bind(spaceId, existing.id),
+    ...siblingPlan.mutationStatements,
+  ];
+
+  await guardedBatch(ctx.db, statements, conflictError);
+  const updated = await fetchSingleReimbursement(ctx.db, spaceId, existing.id);
+  if (!updated) throw conflictError;
+  return {
+    cancelledAdjustmentIds: reservedIncoming.map((adj) => adj.id),
+    reimbursement: updated,
+  };
+}
+
+export async function cancelReimbursement(
+  ctx: ActorContext,
+  spaceIdInput: unknown,
+  reimbursementIdInput: unknown,
+  expectedVersionInput?: unknown,
+): Promise<CancelReimbursementResult> {
+  const reimbursementId = readRequiredText(reimbursementIdInput, "invalid_reimbursement_id");
+  const expectedVersion = readOptionalVersion(expectedVersionInput);
+  const conflictError = new AuthError(409, "reimbursement_write_conflict");
+
+  try {
+    const { value } = await runWithOptimisticLockRetry(
+      async ({ attemptToken }) => {
+        const space = await resolveActiveSpace(ctx.db, ctx.userId, spaceIdInput);
+        const existing = await fetchSingleReimbursement(ctx.db, space.id, reimbursementId);
+        if (!existing) throw new AuthError(404, "reimbursement_not_found");
+        if (existing.payouts.length > 0) {
+          throw new AuthError(409, "reimbursement_has_payouts");
+        }
+        if (
+          (existing.status !== "draft" && existing.status !== "submitted") ||
+          existing.adjustments.length > 0 ||
+          existing.incoming_offsets.some((adj) => adj.applied_base_cents > 0)
+        ) {
+          throw new AuthError(409, "reimbursement_in_use");
+        }
+        if (expectedVersion !== null && existing.version !== expectedVersion) {
+          throw conflictError;
+        }
+
+        const cancelled = await executeAuditRetainedCancellation(ctx, {
+          spaceId: space.id,
+          existing,
+          attemptToken,
+          conflictError,
+        });
+        return {
+          space_id: space.id,
+          audit_retained: true as const,
+          cancelled_adjustment_ids: cancelled.cancelledAdjustmentIds,
+          reimbursement: cancelled.reimbursement,
+        };
+      },
+      {
+        maxAttempts: expectedVersion !== null ? 1 : 3,
+        isConflictError: (error) => error === conflictError,
+      },
+    );
+    return value;
+  } catch (error) {
+    if (error instanceof OptimisticLockConflictError) throw conflictError;
+    throw error;
+  }
+}
+
 export async function deleteReimbursement(
   ctx: ActorContext,
   spaceIdInput: unknown,
   reimbursementIdInput: unknown,
   expectedVersionInput?: unknown,
-): Promise<{ space_id: string; deleted_reimbursement_id: string }> {
+): Promise<DeleteReimbursementResult> {
   const reimbursementId = readRequiredText(reimbursementIdInput, "invalid_reimbursement_id");
   const expectedVersion = readOptionalVersion(expectedVersionInput);
   const conflictError = new AuthError(409, "reimbursement_write_conflict");
@@ -2373,9 +2668,27 @@ export async function deleteReimbursement(
         if (
           existing.payouts.length > 0 ||
           existing.adjustments.length > 0 ||
-          existing.incoming_offsets.length > 0
+          existing.incoming_offsets.some((adj) => adj.applied_base_cents > 0)
         ) {
           throw new AuthError(409, "reimbursement_in_use");
+        }
+
+        // Preserve FK audit trail when historical/reserved incoming offsets reference this draft:
+        // atomically cancel incoming reserved offsets, clear draft items, and retain the header row.
+        if (existing.incoming_offsets.length > 0) {
+          const cancelled = await executeAuditRetainedCancellation(ctx, {
+            spaceId: space.id,
+            existing,
+            attemptToken,
+            conflictError,
+          });
+          return {
+            space_id: space.id,
+            deleted_reimbursement_id: reimbursementId,
+            audit_retained: true,
+            cancelled_adjustment_ids: cancelled.cancelledAdjustmentIds,
+            reimbursement: cancelled.reimbursement,
+          };
         }
 
         const nowIso = ctx.clock.nowIso();
@@ -2413,7 +2726,12 @@ export async function deleteReimbursement(
         ];
 
         await guardedBatch(ctx.db, statements, conflictError);
-        return { space_id: space.id, deleted_reimbursement_id: reimbursementId };
+        return {
+          space_id: space.id,
+          deleted_reimbursement_id: reimbursementId,
+          audit_retained: false,
+          cancelled_adjustment_ids: [],
+        };
       },
       {
         maxAttempts: expectedVersion !== null ? 1 : 3,
@@ -3193,9 +3511,15 @@ export async function recordReimbursementPayout(
             const nowIso = ctx.clock.nowIso();
             const paidOn = suppliedPaidOn ?? formatDateInTimeZone(paidAt, space.timezone);
 
-            // Compute target reimbursement next totals & status (handle rare case where claim_excess_flagged=1 causes immediate over-reimbursement)
-            const deltaByTargetOi = new Map(lines.map((line) => [line.orderItemId, line.totalSettledBase]));
-            const totalOffsetConsumedInPayout = lines.reduce(
+            // Pre-generate payout IDs so LIFO recomputation includes the new payouts deterministically
+            const plannedLines = lines.map((line) => ({
+              ...line,
+              payoutId: crypto.randomUUID(),
+            }));
+
+            // Compute target reimbursement next totals & unpaid balance
+            const deltaByTargetOi = new Map(plannedLines.map((line) => [line.orderItemId, line.totalSettledBase]));
+            const totalOffsetConsumedInPayout = plannedLines.reduce(
               (sum, line) => sum + line.offsetAppliedBase,
               0n,
             );
@@ -3222,37 +3546,131 @@ export async function recordReimbursementPayout(
               throw new AuthError(409, "reserved_offset_exceeds_target_balance");
             }
 
-            // Check whether any paid target item exceeds post_refund_base (possible only if refund happened while submitted)
-            let targetImmediateOverTotal = 0n;
-            const targetImmediateOverByOi = new Map<string, bigint>();
-            if (target.claim_excess_flagged) {
-              const paidOis = lines.map((l) => l.orderItemId);
-              const [allLinksOnPaid, allAdjOnPaid] = await Promise.all([
-                loadReimbursementItemsByOrderItemIds(ctx.db, space.id, paidOis),
-                loadAdjustmentsByOrderItemIds(ctx.db, space.id, paidOis),
-              ]);
-              const { settledOutByKey } = summarizeAdjustmentsByItemKey(allAdjOnPaid);
-              for (const line of lines) {
-                const targetItem = targetItemByOi.get(line.orderItemId)!;
-                const postRefund = BigInt(targetItem.post_refund_base_cents);
-                let totalNetRetained = 0n;
-                for (const row of allLinksOnPaid) {
-                  if (row.order_item_id !== line.orderItemId) continue;
-                  const baseReimb =
-                    row.reimbursement_id === target.id
-                      ? BigInt(row.reimbursed_base_cents) + line.totalSettledBase
-                      : BigInt(row.reimbursed_base_cents);
-                  const settled = settledOutByKey.get(itemAdjustmentKey(row.reimbursement_id, line.orderItemId)) ?? 0n;
-                  totalNetRetained += baseReimb > settled ? baseReimb - settled : 0n;
-                }
-                if (totalNetRetained > postRefund) {
-                  const newExcess = totalNetRetained - postRefund;
-                  const maxForTarget = BigInt(targetItem.reimbursed_base_cents) + line.totalSettledBase;
-                  const itemOver = newExcess < maxForTarget ? newExcess : maxForTarget;
-                  targetImmediateOverByOi.set(line.orderItemId, itemOver);
-                  targetImmediateOverTotal += itemOver;
+            // Load item-level state for all paid Order Items and recompute LIFO across ALL reimbursements
+            // whenever post-payout net retained exceeds post_refund_base or any linked item already has excess (P1-1).
+            const paidOis = uniqueSorted(plannedLines.map((l) => l.orderItemId));
+            const [paidOiMap, allLinksOnPaid, allAdjOnPaid, existingPayoutsOnPaid] = await Promise.all([
+              loadOrderItemsWithRefunds(ctx.db, space.id, paidOis),
+              loadReimbursementItemsByOrderItemIds(ctx.db, space.id, paidOis),
+              loadAdjustmentsByOrderItemIds(ctx.db, space.id, paidOis),
+              loadPayoutsByOrderItemIds(ctx.db, space.id, paidOis),
+            ]);
+            const {
+              settledOutByKey: paidSettledOutByKey,
+              unappliedReservedByKey: paidUnappliedReservedByKey,
+            } = summarizeAdjustmentsByItemKey(allAdjOnPaid);
+
+            const linksByPaidOi = new Map<string, LinkedReimbItemRow[]>();
+            for (const row of allLinksOnPaid) {
+              const list = linksByPaidOi.get(row.order_item_id) ?? [];
+              list.push(row);
+              linksByPaidOi.set(row.order_item_id, list);
+            }
+            const payoutsByPaidOi = new Map<string, OrderItemPayoutRow[]>();
+            for (const p of existingPayoutsOnPaid) {
+              const list = payoutsByPaidOi.get(p.order_item_id) ?? [];
+              list.push(p);
+              payoutsByPaidOi.set(p.order_item_id, list);
+            }
+
+            const plannedLineByOi = new Map(plannedLines.map((l) => [l.orderItemId, l]));
+            const lifoAffectedOrderItemIds: string[] = [];
+            const lifoOverByKey = new Map<string, bigint>();
+            const lifoSiblingIds = new Set<string>();
+
+            for (const oiId of paidOis) {
+              const oi = paidOiMap.get(oiId);
+              if (!oi) throw new AuthError(404, "order_item_not_found");
+              const postRefund = BigInt(oi.allocated_base_cents) - BigInt(oi.refunded_principal_base_cents);
+              const linksOnOi = linksByPaidOi.get(oiId) ?? [];
+              const targetLine = plannedLineByOi.get(oiId)!;
+
+              let totalNetRetained = 0n;
+              let hasExistingOver = false;
+              for (const row of linksOnOi) {
+                if (row.over_reimbursed_base_cents > 0) hasExistingOver = true;
+                const key = itemAdjustmentKey(row.reimbursement_id, oiId);
+                const postReimb =
+                  row.reimbursement_id === target.id
+                    ? BigInt(row.reimbursed_base_cents) + targetLine.totalSettledBase
+                    : BigInt(row.reimbursed_base_cents);
+                const postSettled =
+                  (paidSettledOutByKey.get(key) ?? 0n) + (appliedBySourceItem.get(key)?.deltaApplied ?? 0n);
+                if (postReimb > postSettled) {
+                  totalNetRetained += postReimb - postSettled;
                 }
               }
+
+              if (totalNetRetained > postRefund || hasExistingOver) {
+                lifoAffectedOrderItemIds.push(oiId);
+                const lifoMap = allocateLifoOverReimbursement({
+                  postRefundBase: postRefund,
+                  items: linksOnOi.map((row) => {
+                    const key = itemAdjustmentKey(row.reimbursement_id, oiId);
+                    const postReimb =
+                      row.reimbursement_id === target.id
+                        ? BigInt(row.reimbursed_base_cents) + targetLine.totalSettledBase
+                        : BigInt(row.reimbursed_base_cents);
+                    const postSettled =
+                      (paidSettledOutByKey.get(key) ?? 0n) + (appliedBySourceItem.get(key)?.deltaApplied ?? 0n);
+                    return {
+                      reimbursementId: row.reimbursement_id,
+                      reimbursedBase: postReimb,
+                      settledOutBase: postSettled,
+                    };
+                  }),
+                  payouts: [
+                    ...(payoutsByPaidOi.get(oiId) ?? []).map((p) => ({
+                      id: p.id,
+                      reimbursementId: p.reimbursement_id,
+                      paidAt: p.paid_at,
+                      totalSettledBase: BigInt(p.total_settled_base_cents),
+                    })),
+                    {
+                      id: targetLine.payoutId,
+                      reimbursementId: target.id,
+                      paidAt,
+                      totalSettledBase: targetLine.totalSettledBase,
+                    },
+                  ],
+                });
+
+                for (const row of linksOnOi) {
+                  const key = itemAdjustmentKey(row.reimbursement_id, oiId);
+                  const nextItemOver = lifoMap.get(row.reimbursement_id) ?? 0n;
+                  const prevUnappliedReserved = paidUnappliedReservedByKey.get(key) ?? 0n;
+                  const consumedNow = appliedBySourceItem.get(key)?.deltaApplied ?? 0n;
+                  const remainingUnappliedReserved =
+                    prevUnappliedReserved > consumedNow ? prevUnappliedReserved - consumedNow : 0n;
+                  if (nextItemOver < remainingUnappliedReserved) {
+                    throw new AuthError(409, "reserved_offset_exceeds_over_reimbursed");
+                  }
+                  lifoOverByKey.set(key, nextItemOver);
+                  if (
+                    row.reimbursement_id !== target.id &&
+                    (row.reimbursed_base_cents > 0 || row.over_reimbursed_base_cents > 0 || nextItemOver > 0n)
+                  ) {
+                    lifoSiblingIds.add(row.reimbursement_id);
+                  }
+                }
+              }
+            }
+
+            const lifoAffectedSet = new Set(lifoAffectedOrderItemIds);
+            const extraSettledOutMap = new Map<string, bigint>();
+            for (const [key, si] of appliedBySourceItem) {
+              extraSettledOutMap.set(key, si.deltaApplied);
+            }
+
+            // Compute target reimbursement post-payout over-reimbursement and next status
+            let targetImmediateOverTotal = 0n;
+            const targetImmediateOverByOi = new Map<string, bigint>();
+            for (const line of plannedLines) {
+              const itemOver = lifoAffectedSet.has(line.orderItemId)
+                ? (lifoOverByKey.get(itemAdjustmentKey(target.id, line.orderItemId)) ?? 0n)
+                : 0n;
+              targetImmediateOverByOi.set(line.orderItemId, itemOver);
+              targetImmediateOverTotal += itemOver;
             }
 
             let nextTargetStatus: ReimbursementStatus = target.status;
@@ -3266,6 +3684,13 @@ export async function recordReimbursementPayout(
               nextTargetStatus = "reimbursed";
               nextTargetReimbursedAt = paidAt;
               nextTargetClaimExcess = false;
+            } else if (target.claim_excess_flagged && extraSettledOutMap.size > 0) {
+              nextTargetClaimExcess = await computeSubmittedClaimExcessFlag(
+                ctx.db,
+                space.id,
+                target.items.map((item) => item.order_item_id),
+                extraSettledOutMap,
+              );
             }
 
             const nextTargetVersion = target.version + 1;
@@ -3275,8 +3700,8 @@ export async function recordReimbursementPayout(
             const updateTargetItemStatements: D1PreparedStatement[] = [];
             const postPayoutGuards: D1PreparedStatement[] = [];
 
-            for (const line of lines) {
-              const payoutId = crypto.randomUUID();
+            for (const line of plannedLines) {
+              const payoutId = line.payoutId;
               const cashNum = safeMinorUnits(line.cashPayoutBase);
               const offsetNum = safeMinorUnits(line.offsetAppliedBase);
               const totalNum = safeMinorUnits(line.totalSettledBase);
@@ -3389,8 +3814,178 @@ export async function recordReimbursementPayout(
               });
             }
 
-            // Lock all involved reimbursements (target + unique sources) in deterministic order
+            // Unify ALL non-target reimbursements (offset sources + LIFO siblings) into one deduplicated lock/update set
             const sourceIdsSorted = uniqueSorted(sourceReimbMap.keys());
+            const otherReimbIds = uniqueSorted([...sourceIdsSorted, ...lifoSiblingIds]);
+            const otherItemsByReimb = new Map<string, LinkedReimbItemRow[]>();
+            const otherHasAppliedByReimb = new Set<string>();
+            if (otherReimbIds.length > 0) {
+              const [otherItemRows, otherAdjRows] = await Promise.all([
+                loadReimbursementItemsByReimbursementIds(ctx.db, space.id, otherReimbIds),
+                loadAdjustmentsByReimbursementIds(ctx.db, space.id, otherReimbIds),
+              ]);
+              for (const row of otherItemRows) {
+                const list = otherItemsByReimb.get(row.reimbursement_id) ?? [];
+                list.push(row);
+                otherItemsByReimb.set(row.reimbursement_id, list);
+              }
+              const { hasAppliedByReimb } = summarizeAdjustmentsByItemKey(otherAdjRows);
+              for (const rid of hasAppliedByReimb) {
+                otherHasAppliedByReimb.add(rid);
+              }
+            }
+
+            const otherLockStatements: D1PreparedStatement[] = [];
+            const otherPreGuards: D1PreparedStatement[] = [];
+            const updateOtherStatements: D1PreparedStatement[] = [];
+            const updatedSourceReimbursements: {
+              id: string;
+              status: ReimbursementStatus;
+              version: number;
+              over_reimbursed_base_cents: number;
+              settled_at: UtcTimestamp | null;
+            }[] = [];
+
+            for (const otherId of otherReimbIds) {
+              const otherItems = otherItemsByReimb.get(otherId);
+              if (!otherItems || otherItems.length === 0) throw conflictError;
+              const otherHead = otherItems[0]!;
+              const src = sourceReimbMap.get(otherId);
+              if (src && (otherHead.version !== src.version || otherHead.status !== "over_reimbursed")) {
+                throw conflictError;
+              }
+              const expectedStatus = src ? "over_reimbursed" : otherHead.status;
+              const nextOtherVersion = otherHead.version + 1;
+
+              otherLockStatements.push(
+                ctx.db
+                  .prepare(
+                    `UPDATE reimbursements
+                     SET version = version + 1,
+                         last_write_token = ?,
+                         updated_at = ?
+                     WHERE space_id = ? AND id = ? AND version = ? AND status = ?`,
+                  )
+                  .bind(attemptToken, nowIso, space.id, otherId, otherHead.version, expectedStatus),
+              );
+              otherPreGuards.push(
+                batchGuardStatement(
+                  ctx.db,
+                  `EXISTS (
+                     SELECT 1 FROM reimbursements
+                     WHERE space_id = ? AND id = ? AND version = ? AND last_write_token = ? AND status = ?
+                   )`,
+                  [space.id, otherId, nextOtherVersion, attemptToken, expectedStatus],
+                ),
+              );
+
+              let nextTotalOver = 0n;
+              let allOtherItemsFullyReimbursed = true;
+              for (const ri of otherItems) {
+                if (ri.reimbursed_base_cents < ri.claimed_base_cents) {
+                  allOtherItemsFullyReimbursed = false;
+                }
+                const key = itemAdjustmentKey(otherId, ri.order_item_id);
+                let nextItemOver: bigint;
+                if (lifoAffectedSet.has(ri.order_item_id)) {
+                  nextItemOver = lifoOverByKey.get(key) ?? 0n;
+                } else if (appliedBySourceItem.has(key)) {
+                  nextItemOver = BigInt(ri.over_reimbursed_base_cents) - appliedBySourceItem.get(key)!.deltaApplied;
+                } else {
+                  nextItemOver = BigInt(ri.over_reimbursed_base_cents);
+                }
+                if (nextItemOver < 0n) {
+                  throw new AuthError(409, "adjustment_exceeds_over_reimbursed");
+                }
+                nextTotalOver += nextItemOver;
+                const nextItemOverNum = safeMinorUnits(nextItemOver);
+                if (nextItemOverNum !== ri.over_reimbursed_base_cents) {
+                  updateOtherStatements.push(
+                    ctx.db
+                      .prepare(
+                        `UPDATE reimbursement_items
+                         SET over_reimbursed_base_cents = ?, updated_at = ?
+                         WHERE space_id = ? AND id = ?`,
+                      )
+                      .bind(nextItemOverNum, nowIso, space.id, ri.reimbursement_item_id),
+                  );
+                }
+              }
+
+              const nextTotalOverNum = safeMinorUnits(nextTotalOver);
+              let nextOtherStatus: ReimbursementStatus = otherHead.status;
+              let nextOtherSettledAt: UtcTimestamp | null = otherHead.settled_at;
+              let nextOtherClaimExcess = otherHead.claim_excess_flagged === 1;
+
+              if (nextTotalOver > 0n) {
+                nextOtherStatus = "over_reimbursed";
+                nextOtherSettledAt = null;
+                nextOtherClaimExcess = false;
+              } else if (otherHead.status === "over_reimbursed") {
+                if (allOtherItemsFullyReimbursed) {
+                  if (src || otherHasAppliedByReimb.has(otherId)) {
+                    nextOtherStatus = "settled";
+                    nextOtherSettledAt = nowIso;
+                  } else {
+                    nextOtherStatus = "reimbursed";
+                    nextOtherSettledAt = null;
+                  }
+                  nextOtherClaimExcess = false;
+                } else {
+                  // P1-2A: partially-paid reimbursement clearing excess returns to submitted, not settled
+                  nextOtherStatus = "submitted";
+                  nextOtherSettledAt = null;
+                  nextOtherClaimExcess = await computeSubmittedClaimExcessFlag(
+                    ctx.db,
+                    space.id,
+                    otherItems.map((ri) => ri.order_item_id),
+                    extraSettledOutMap,
+                  );
+                }
+              }
+
+              const nextOtherClaimExcessInt = nextOtherClaimExcess ? 1 : 0;
+              if (
+                nextTotalOverNum !== otherHead.reimb_over_reimbursed_base_cents ||
+                nextOtherStatus !== otherHead.status ||
+                nextOtherSettledAt !== otherHead.settled_at ||
+                nextOtherClaimExcessInt !== otherHead.claim_excess_flagged
+              ) {
+                updateOtherStatements.push(
+                  ctx.db
+                    .prepare(
+                      `UPDATE reimbursements
+                       SET over_reimbursed_base_cents = ?,
+                           status = ?,
+                           settled_at = ?,
+                           claim_excess_flagged = ?,
+                           updated_at = ?
+                       WHERE space_id = ? AND id = ?`,
+                    )
+                    .bind(
+                      nextTotalOverNum,
+                      nextOtherStatus,
+                      nextOtherSettledAt,
+                      nextOtherClaimExcessInt,
+                      nowIso,
+                      space.id,
+                      otherId,
+                    ),
+                );
+              }
+
+              if (src) {
+                updatedSourceReimbursements.push({
+                  id: otherId,
+                  status: nextOtherStatus,
+                  version: nextOtherVersion,
+                  over_reimbursed_base_cents: nextTotalOverNum,
+                  settled_at: nextOtherSettledAt,
+                });
+              }
+            }
+
+            // Lock all involved reimbursements (target + unique sources/LIFO siblings) in deterministic order
             const lockStatements: D1PreparedStatement[] = [
               ctx.db
                 .prepare(
@@ -3401,18 +3996,7 @@ export async function recordReimbursementPayout(
                    WHERE space_id = ? AND id = ? AND version = ? AND status = 'submitted'`,
                 )
                 .bind(attemptToken, nowIso, space.id, target.id, target.version),
-              ...sourceIdsSorted.map((srcId) => {
-                const src = sourceReimbMap.get(srcId)!;
-                return ctx.db
-                  .prepare(
-                    `UPDATE reimbursements
-                     SET version = version + 1,
-                         last_write_token = ?,
-                         updated_at = ?
-                     WHERE space_id = ? AND id = ? AND version = ? AND status = 'over_reimbursed'`,
-                  )
-                  .bind(attemptToken, nowIso, space.id, srcId, src.version);
-              }),
+              ...otherLockStatements,
             ];
 
             const preGuards: D1PreparedStatement[] = [
@@ -3424,15 +4008,38 @@ export async function recordReimbursementPayout(
                  )`,
                 [space.id, target.id, nextTargetVersion, attemptToken],
               ),
-              ...sourceIdsSorted.map((srcId) => {
-                const src = sourceReimbMap.get(srcId)!;
+              ...otherPreGuards,
+              // Guard payout snapshot on every paid Order Item so concurrent sibling payouts trigger retry
+              ...paidOis.map((oiId) =>
+                batchGuardStatement(
+                  ctx.db,
+                  `(SELECT COUNT(*) FROM reimbursement_payouts WHERE space_id = ? AND order_item_id = ?) = ?`,
+                  [space.id, oiId, (payoutsByPaidOi.get(oiId) ?? []).length],
+                ),
+              ),
+              // Guard Order Item allocation, refunds, and reimbursement links on every LIFO-recomputed item
+              ...lifoAffectedOrderItemIds.map((oiId) => {
+                const oi = paidOiMap.get(oiId)!;
+                const linksOnOi = linksByPaidOi.get(oiId) ?? [];
                 return batchGuardStatement(
                   ctx.db,
                   `EXISTS (
-                     SELECT 1 FROM reimbursements
-                     WHERE space_id = ? AND id = ? AND version = ? AND last_write_token = ? AND status = 'over_reimbursed'
-                   )`,
-                  [space.id, srcId, src.version + 1, attemptToken],
+                     SELECT 1 FROM order_items
+                     WHERE space_id = ? AND id = ? AND allocated_base_cents = ?
+                   )
+                   AND COALESCE((
+                     SELECT SUM(principal_base_cents) FROM refunds
+                     WHERE space_id = ? AND order_item_id = ?
+                   ), 0) = ?
+                   AND (
+                     SELECT COUNT(*) FROM reimbursement_items
+                     WHERE space_id = ? AND order_item_id = ?
+                   ) = ?`,
+                  [
+                    space.id, oiId, oi.allocated_base_cents,
+                    space.id, oiId, oi.refunded_principal_base_cents,
+                    space.id, oiId, linksOnOi.length,
+                  ],
                 );
               }),
               // Assertion 1 (§4.4): every source adjustment is next_claim_offset + reserved + exact target_reimbursement_id
@@ -3507,57 +4114,7 @@ export async function recordReimbursementPayout(
               });
             }
 
-            // Update source reimbursement_items & source reimbursements (Assertion 5: 0 -> settled)
-            const updateSourceStatements: D1PreparedStatement[] = [];
-            for (const si of appliedBySourceItem.values()) {
-              const nextItemOver = safeMinorUnits(si.currentItemOver - si.deltaApplied);
-              updateSourceStatements.push(
-                ctx.db
-                  .prepare(
-                    `UPDATE reimbursement_items
-                     SET over_reimbursed_base_cents = ?, updated_at = ?
-                     WHERE space_id = ? AND reimbursement_id = ? AND order_item_id = ?`,
-                  )
-                  .bind(nextItemOver, nowIso, space.id, si.sourceReimbId, si.sourceOrderItemId),
-              );
-            }
-
-            const updatedSourceReimbursements: {
-              id: string;
-              status: ReimbursementStatus;
-              version: number;
-              over_reimbursed_base_cents: number;
-              settled_at: UtcTimestamp | null;
-            }[] = [];
-
-            for (const srcId of sourceIdsSorted) {
-              const src = sourceReimbMap.get(srcId)!;
-              const nextOver = src.currentTotalOver - src.deltaApplied;
-              const nextOverNum = safeMinorUnits(nextOver);
-              const nextSrcStatus: ReimbursementStatus = nextOver === 0n ? "settled" : "over_reimbursed";
-              const nextSrcSettledAt: UtcTimestamp | null = nextOver === 0n ? nowIso : null;
-
-              updateSourceStatements.push(
-                ctx.db
-                  .prepare(
-                    `UPDATE reimbursements
-                     SET over_reimbursed_base_cents = ?,
-                         status = ?,
-                         settled_at = ?,
-                         updated_at = ?
-                     WHERE space_id = ? AND id = ?`,
-                  )
-                  .bind(nextOverNum, nextSrcStatus, nextSrcSettledAt, nowIso, space.id, srcId),
-              );
-
-              updatedSourceReimbursements.push({
-                id: srcId,
-                status: nextSrcStatus,
-                version: src.version + 1,
-                over_reimbursed_base_cents: nextOverNum,
-                settled_at: nextSrcSettledAt,
-              });
-            }
+            const updateSourceStatements = updateOtherStatements;
 
             const updateTargetHeadStatement = ctx.db
               .prepare(
@@ -3739,9 +4296,28 @@ export async function recordReimbursementAdjustment(
           const nextItemOver = safeMinorUnits(BigInt(sourceItem.over_reimbursed_base_cents) - amountBase);
           const nextTotalOver = BigInt(source.over_reimbursed_base_cents) - amountBase;
           const nextTotalOverNum = safeMinorUnits(nextTotalOver);
-          const nextSourceStatus: ReimbursementStatus =
-            nextTotalOver === 0n ? "settled" : "over_reimbursed";
-          const nextSettledAt: UtcTimestamp | null = nextTotalOver === 0n ? nowIso : null;
+          const allSourceItemsFullyReimbursed = source.items.every(
+            (item) => item.reimbursed_base_cents >= item.claimed_base_cents,
+          );
+          let nextSourceStatus: ReimbursementStatus = "over_reimbursed";
+          let nextSettledAt: UtcTimestamp | null = null;
+          let nextClaimExcessFlagged = false;
+          if (nextTotalOver === 0n) {
+            if (allSourceItemsFullyReimbursed) {
+              nextSourceStatus = "settled";
+              nextSettledAt = nowIso;
+            } else {
+              // P1-2A: partially-paid reimbursement clearing excess returns to submitted so remaining payouts/offsets can proceed
+              nextSourceStatus = "submitted";
+              nextSettledAt = null;
+              nextClaimExcessFlagged = await computeSubmittedClaimExcessFlag(
+                ctx.db,
+                space.id,
+                source.items.map((item) => item.order_item_id),
+                new Map([[itemAdjustmentKey(source.id, orderItemId), amountBase]]),
+              );
+            }
+          }
 
           const statements: D1PreparedStatement[] = [
             ctx.credentialGuard(),
@@ -3757,6 +4333,7 @@ export async function recordReimbursementAdjustment(
                  SET over_reimbursed_base_cents = ?,
                      status = ?,
                      settled_at = ?,
+                     claim_excess_flagged = ?,
                      version = version + 1,
                      last_write_token = ?,
                      updated_at = ?
@@ -3766,6 +4343,7 @@ export async function recordReimbursementAdjustment(
                 nextTotalOverNum,
                 nextSourceStatus,
                 nextSettledAt,
+                nextClaimExcessFlagged ? 1 : 0,
                 attemptToken,
                 nowIso,
                 space.id,
@@ -4064,7 +4642,7 @@ export async function cancelReimbursementAdjustment(
         if (
           adj.adjustment_type !== "next_claim_offset" ||
           adj.status !== "reserved" ||
-          adj.applied_base_cents > 0 ||
+          adj.applied_base_cents >= adj.amount_base_cents ||
           adj.offset_target_reimbursement_id === null ||
           adj.target_status === null ||
           adj.target_version === null
@@ -4079,6 +4657,10 @@ export async function cancelReimbursementAdjustment(
         const nextSourceVersion = adj.source_version + 1;
         const nextTargetVersion = adj.target_version + 1;
         const targetId = adj.offset_target_reimbursement_id;
+        const isPartialRelease = adj.applied_base_cents > 0;
+        const nextStatus: ReimbursementAdjustmentStatus = isPartialRelease ? "applied" : "cancelled";
+        const nextAmountBase = isPartialRelease ? adj.applied_base_cents : adj.amount_base_cents;
+        const releasedBase = adj.amount_base_cents - adj.applied_base_cents;
 
         const statements: D1PreparedStatement[] = [
           ctx.credentialGuard(),
@@ -4097,38 +4679,75 @@ export async function cancelReimbursementAdjustment(
                WHERE space_id = ? AND id = ? AND version = ?`,
             )
             .bind(attemptToken, nowIso, space.id, targetId, adj.target_version),
-          batchGuardStatement(
-            ctx.db,
-            `EXISTS (
-               SELECT 1 FROM reimbursements
-               WHERE space_id = ? AND id = ? AND version = ? AND last_write_token = ?
-             )
-             AND EXISTS (
-               SELECT 1 FROM reimbursements
-               WHERE space_id = ? AND id = ? AND version = ? AND last_write_token = ?
-             )
-             AND EXISTS (
-               SELECT 1 FROM reimbursement_adjustments
-               WHERE space_id = ? AND id = ? AND adjustment_type = 'next_claim_offset' AND status = 'reserved'
-             )
-             AND NOT EXISTS (
-               SELECT 1 FROM reimbursement_offset_applications
-               WHERE space_id = ? AND adjustment_id = ?
-             )`,
-            [
-              space.id, adj.reimbursement_id, nextSourceVersion, attemptToken,
-              space.id, targetId, nextTargetVersion, attemptToken,
-              space.id, adj.id,
-              space.id, adj.id,
-            ],
-          ),
-          ctx.db
-            .prepare(
-              `UPDATE reimbursement_adjustments
-               SET status = 'cancelled'
-               WHERE space_id = ? AND id = ? AND status = 'reserved'`,
-            )
-            .bind(space.id, adj.id),
+          isPartialRelease
+            ? batchGuardStatement(
+                ctx.db,
+                `EXISTS (
+                   SELECT 1 FROM reimbursements
+                   WHERE space_id = ? AND id = ? AND version = ? AND last_write_token = ?
+                 )
+                 AND EXISTS (
+                   SELECT 1 FROM reimbursements
+                   WHERE space_id = ? AND id = ? AND version = ? AND last_write_token = ?
+                 )
+                 AND EXISTS (
+                   SELECT 1 FROM reimbursement_adjustments
+                   WHERE space_id = ? AND id = ?
+                     AND adjustment_type = 'next_claim_offset'
+                     AND status = 'reserved'
+                     AND amount_base_cents = ?
+                 )
+                 AND COALESCE((
+                   SELECT SUM(applied_base_cents) FROM reimbursement_offset_applications
+                   WHERE space_id = ? AND adjustment_id = ?
+                 ), 0) = ?`,
+                [
+                  space.id, adj.reimbursement_id, nextSourceVersion, attemptToken,
+                  space.id, targetId, nextTargetVersion, attemptToken,
+                  space.id, adj.id, adj.amount_base_cents,
+                  space.id, adj.id, adj.applied_base_cents,
+                ],
+              )
+            : batchGuardStatement(
+                ctx.db,
+                `EXISTS (
+                   SELECT 1 FROM reimbursements
+                   WHERE space_id = ? AND id = ? AND version = ? AND last_write_token = ?
+                 )
+                 AND EXISTS (
+                   SELECT 1 FROM reimbursements
+                   WHERE space_id = ? AND id = ? AND version = ? AND last_write_token = ?
+                 )
+                 AND EXISTS (
+                   SELECT 1 FROM reimbursement_adjustments
+                   WHERE space_id = ? AND id = ? AND adjustment_type = 'next_claim_offset' AND status = 'reserved'
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM reimbursement_offset_applications
+                   WHERE space_id = ? AND adjustment_id = ?
+                 )`,
+                [
+                  space.id, adj.reimbursement_id, nextSourceVersion, attemptToken,
+                  space.id, targetId, nextTargetVersion, attemptToken,
+                  space.id, adj.id,
+                  space.id, adj.id,
+                ],
+              ),
+          isPartialRelease
+            ? ctx.db
+                .prepare(
+                  `UPDATE reimbursement_adjustments
+                   SET amount_base_cents = ?, status = 'applied'
+                   WHERE space_id = ? AND id = ? AND status = 'reserved'`,
+                )
+                .bind(adj.applied_base_cents, space.id, adj.id)
+            : ctx.db
+                .prepare(
+                  `UPDATE reimbursement_adjustments
+                   SET status = 'cancelled'
+                   WHERE space_id = ? AND id = ? AND status = 'reserved'`,
+                )
+                .bind(space.id, adj.id),
         ];
 
         await guardedBatch(ctx.db, statements, conflictError);
@@ -4139,8 +4758,10 @@ export async function cancelReimbursementAdjustment(
             reimbursement_id: adj.reimbursement_id,
             order_item_id: adj.order_item_id,
             adjustment_type: adj.adjustment_type,
-            status: "cancelled" as const,
-            amount_base_cents: adj.amount_base_cents,
+            status: nextStatus,
+            amount_base_cents: nextAmountBase,
+            applied_base_cents: adj.applied_base_cents,
+            released_base_cents: releasedBase,
             offset_target_reimbursement_id: targetId,
           },
           source_reimbursement: {
@@ -4196,6 +4817,15 @@ export async function manageReimbursement(
     case "delete": {
       validateAllowedFields(payload, ["space_id", "reimbursement_id", "expected_version"]);
       return (await deleteReimbursement(
+        ctx,
+        payload.space_id,
+        payload.reimbursement_id,
+        payload.expected_version,
+      )) as unknown as Record<string, unknown>;
+    }
+    case "cancel": {
+      validateAllowedFields(payload, ["space_id", "reimbursement_id", "expected_version"]);
+      return (await cancelReimbursement(
         ctx,
         payload.space_id,
         payload.reimbursement_id,

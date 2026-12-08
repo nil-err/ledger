@@ -1289,13 +1289,6 @@ describe("T9 reimbursements, partial payouts, LIFO over-reimbursement, next_clai
       "idempotency_conflict",
     );
 
-    // Partially applied reserved adjustment cannot be cancelled
-    await expectError(
-      await app.post(`${app.personal}/reimbursements/${rSrcId}/adjustments/${adj3.adjustment.id}/cancel`, {}, app.owner),
-      409,
-      "adjustment_not_cancellable",
-    );
-
     // Anti-double-spend: trying to apply 1000 more from adj3 (only 900 left!) is rejected
     await expectError(
       await app.post(
@@ -1342,6 +1335,13 @@ describe("T9 reimbursements, partial payouts, LIFO over-reimbursement, next_clai
       over_reimbursed_base_cents: 0,
     });
     expect(pay2.updated_source_reimbursements[0]!.settled_at).toBeTruthy();
+
+    // Fully applied adjustment cannot be cancelled
+    await expectError(
+      await app.post(`${app.personal}/reimbursements/${rSrcId}/adjustments/${adj3.adjustment.id}/cancel`, {}, app.owner),
+      409,
+      "adjustment_not_cancellable",
+    );
 
     // Consumed adjustment cannot be applied again on R_wrong
     await expectError(
@@ -1996,6 +1996,490 @@ describe("T9 reimbursements, partial payouts, LIFO over-reimbursement, next_clai
       .bind(raceItem)
       .first<{ total: number }>();
     expect(submittedSumRow?.total).toBe(800);
+    expect(await app.db.prepare("PRAGMA foreign_key_check").all()).toMatchObject({ results: [] });
+  });
+
+  it("P1-1 regression: post-refund follow-up payout recomputes item LIFO across all reimbursements without double-counting excess", async () => {
+    const app = await setup("2026-07-01T08:00:00.000Z");
+
+    const buy = await app.recordPurchase({ idempotency_key: "p1-1-buy", amount_cents: 10000, title: "共享明细" });
+    const itemId = buy.items[0]!.id;
+
+    // R1 claims 6000, R2 claims 4000
+    const r1Id = (
+      await expectJson<{ reimbursement: ReimbursementRecord }>(
+        await app.post(`${app.personal}/reimbursements`, { title: "P1-1 R1", items: [{ order_item_id: itemId, claimed_base_cents: 6000 }] }, app.owner),
+        201,
+      )
+    ).reimbursement.id;
+    const r2Id = (
+      await expectJson<{ reimbursement: ReimbursementRecord }>(
+        await app.post(`${app.personal}/reimbursements`, { title: "P1-1 R2", items: [{ order_item_id: itemId, claimed_base_cents: 4000 }] }, app.owner),
+        201,
+      )
+    ).reimbursement.id;
+
+    await expectJson(await app.post(`${app.personal}/reimbursements/${r1Id}/submit`, {}, app.owner), 200);
+    await expectJson(await app.post(`${app.personal}/reimbursements/${r2Id}/submit`, {}, app.owner), 200);
+
+    // T1: pay R2 1000; T2: pay R1 6000
+    await expectJson(
+      await app.post(
+        `${app.personal}/reimbursements/${r2Id}/payouts`,
+        { idempotency_key: "p1-1-t1", order_item_id: itemId, cash_payout_base_cents: 1000, paid_at: "2026-07-02T01:00:00.000Z" },
+        app.owner,
+      ),
+      201,
+    );
+    await expectJson(
+      await app.post(
+        `${app.personal}/reimbursements/${r1Id}/payouts`,
+        { idempotency_key: "p1-1-t2", order_item_id: itemId, cash_payout_base_cents: 6000, paid_at: "2026-07-03T01:00:00.000Z" },
+        app.owner,
+      ),
+      201,
+    );
+
+    // Refund 4000 -> post_refund = 6000; R1 gets LIFO excess = 1000, R2 stays submitted with claim_excess_flagged = true
+    const ref = await expectJson<RefundResponse>(
+      await app.post(`${app.personal}/refunds`, { idempotency_key: "p1-1-ref", order_item_id: itemId, amount_cents: 4000 }, app.owner),
+      201,
+    );
+    expect(ref.affected_reimbursements.find((r) => r.id === r1Id)).toMatchObject({
+      status: "over_reimbursed",
+      over_reimbursed_base_cents: 1000,
+    });
+    expect(ref.affected_reimbursements.find((r) => r.id === r2Id)).toMatchObject({
+      status: "submitted",
+      claim_excess_flagged: true,
+      over_reimbursed_base_cents: 0,
+    });
+
+    // T3: pay R2 another 1000 -> total reimbursed = 8000, post_refund = 6000, total excess MUST be 2000 (LIFO: R2=1000, R1=1000)
+    const p3 = await expectJson<PayoutResponse>(
+      await app.post(
+        `${app.personal}/reimbursements/${r2Id}/payouts`,
+        { idempotency_key: "p1-1-t3", order_item_id: itemId, cash_payout_base_cents: 1000, paid_at: "2026-07-04T01:00:00.000Z" },
+        app.owner,
+      ),
+      201,
+    );
+    expect(p3.reimbursement).toMatchObject({
+      id: r2Id,
+      status: "over_reimbursed",
+      over_reimbursed_base_cents: 1000,
+    });
+
+    const [r1After, r2After] = await Promise.all([
+      expectJson<{ reimbursement: ReimbursementRecord }>(await app.get(`${app.personal}/reimbursements/${r1Id}`, app.owner), 200),
+      expectJson<{ reimbursement: ReimbursementRecord }>(await app.get(`${app.personal}/reimbursements/${r2Id}`, app.owner), 200),
+    ]);
+    expect(r1After.reimbursement.over_reimbursed_base_cents).toBe(1000);
+    expect(r2After.reimbursement.over_reimbursed_base_cents).toBe(1000);
+    expect(r1After.reimbursement.over_reimbursed_base_cents + r2After.reimbursement.over_reimbursed_base_cents).toBe(2000);
+
+    // Also verify backdated follow-up payout shifts LIFO excess onto sibling R1 cleanly without double-counting
+    const buy2 = await app.recordPurchase({ idempotency_key: "p1-1-buy-2", amount_cents: 10000, title: "回溯LIFO明细" });
+    const item2 = buy2.items[0]!.id;
+    const b1Id = (
+      await expectJson<{ reimbursement: ReimbursementRecord }>(
+        await app.post(`${app.personal}/reimbursements`, { title: "P1-1 回溯 R1", items: [{ order_item_id: item2, claimed_base_cents: 6000 }] }, app.owner),
+        201,
+      )
+    ).reimbursement.id;
+    const b2Id = (
+      await expectJson<{ reimbursement: ReimbursementRecord }>(
+        await app.post(`${app.personal}/reimbursements`, { title: "P1-1 回溯 R2", items: [{ order_item_id: item2, claimed_base_cents: 4000 }] }, app.owner),
+        201,
+      )
+    ).reimbursement.id;
+    await expectJson(await app.post(`${app.personal}/reimbursements/${b1Id}/submit`, {}, app.owner), 200);
+    await expectJson(await app.post(`${app.personal}/reimbursements/${b2Id}/submit`, {}, app.owner), 200);
+    await expectJson(
+      await app.post(
+        `${app.personal}/reimbursements/${b2Id}/payouts`,
+        { idempotency_key: "p1-1-b-t1", order_item_id: item2, cash_payout_base_cents: 1000, paid_at: "2026-07-02T01:00:00.000Z" },
+        app.owner,
+      ),
+      201,
+    );
+    await expectJson(
+      await app.post(
+        `${app.personal}/reimbursements/${b1Id}/payouts`,
+        { idempotency_key: "p1-1-b-t2", order_item_id: item2, cash_payout_base_cents: 6000, paid_at: "2026-07-03T01:00:00.000Z" },
+        app.owner,
+      ),
+      201,
+    );
+    await expectJson(
+      await app.post(`${app.personal}/refunds`, { idempotency_key: "p1-1-b-ref", order_item_id: item2, amount_cents: 4000 }, app.owner),
+      201,
+    );
+    // Backdated payout on B2 at T0 < T1 < T2: total reimbursed = 8000, excess = 2000 MUST all land on B1 (T2), B2 stays submitted with over=0
+    const pb3 = await expectJson<PayoutResponse>(
+      await app.post(
+        `${app.personal}/reimbursements/${b2Id}/payouts`,
+        { idempotency_key: "p1-1-b-t0", order_item_id: item2, cash_payout_base_cents: 1000, paid_at: "2026-07-01T12:00:00.000Z" },
+        app.owner,
+      ),
+      201,
+    );
+    expect(pb3.reimbursement).toMatchObject({ id: b2Id, status: "submitted", over_reimbursed_base_cents: 0 });
+    const b1After = await expectJson<{ reimbursement: ReimbursementRecord }>(
+      await app.get(`${app.personal}/reimbursements/${b1Id}`, app.owner),
+      200,
+    );
+    expect(b1After.reimbursement).toMatchObject({ status: "over_reimbursed", over_reimbursed_base_cents: 2000 });
+    expect(await app.db.prepare("PRAGMA foreign_key_check").all()).toMatchObject({ results: [] });
+  });
+
+  it("P1-2 regression: refund during partial payout does not deadlock remaining reserved offset (both continuation payout and releasing unapplied remainder work)", async () => {
+    const app = await setup("2026-07-10T08:00:00.000Z");
+
+    // Source R_src has over_reimbursed = 2000
+    const buySrc = await app.recordPurchase({ idempotency_key: "p1-2-src-buy", amount_cents: 5000, title: "来源明细" });
+    const srcItem = buySrc.items[0]!.id;
+    const rSrcId = (
+      await expectJson<{ reimbursement: ReimbursementRecord }>(
+        await app.post(`${app.personal}/reimbursements`, { title: "P1-2 来源单", items: [{ order_item_id: srcItem, claimed_base_cents: 5000 }] }, app.owner),
+        201,
+      )
+    ).reimbursement.id;
+    await expectJson(await app.post(`${app.personal}/reimbursements/${rSrcId}/submit`, {}, app.owner), 200);
+    await expectJson(
+      await app.post(`${app.personal}/reimbursements/${rSrcId}/payouts`, { idempotency_key: "p1-2-src-pay", order_item_id: srcItem, cash_payout_base_cents: 5000 }, app.owner),
+      201,
+    );
+    await expectJson(
+      await app.post(`${app.personal}/refunds`, { idempotency_key: "p1-2-src-ref", order_item_id: srcItem, amount_cents: 2000 }, app.owner),
+      201,
+    );
+
+    // Target R_target claims 10000 on Item B; reserve 2000 offset from R_src -> R_target
+    const buyTgt = await app.recordPurchase({ idempotency_key: "p1-2-tgt-buy", amount_cents: 10000, title: "目标明细" });
+    const tgtItem = buyTgt.items[0]!.id;
+    const rTargetId = (
+      await expectJson<{ reimbursement: ReimbursementRecord }>(
+        await app.post(`${app.personal}/reimbursements`, { title: "P1-2 目标单", items: [{ order_item_id: tgtItem, claimed_base_cents: 10000 }] }, app.owner),
+        201,
+      )
+    ).reimbursement.id;
+    await expectJson(await app.post(`${app.personal}/reimbursements/${rTargetId}/submit`, {}, app.owner), 200);
+
+    const adj = await expectJson<RecordAdjustmentResult>(
+      await app.post(
+        `${app.personal}/reimbursements/${rSrcId}/adjustments`,
+        {
+          order_item_id: srcItem,
+          adjustment_type: "next_claim_offset",
+          amount_base_cents: 2000,
+          offset_target_reimbursement_id: rTargetId,
+        },
+        app.owner,
+      ),
+      201,
+    );
+
+    // Payout #1 on R_target: cash 3000 + offset 1000 (adj now applied=1000, remaining=1000; R_target reimbursed=4000/10000)
+    await expectJson<PayoutResponse>(
+      await app.post(
+        `${app.personal}/reimbursements/${rTargetId}/payouts`,
+        {
+          idempotency_key: "p1-2-tgt-p1",
+          order_item_id: tgtItem,
+          cash_payout_base_cents: 3000,
+          offset_applied_base_cents: 1000,
+          offset_applications: [{ adjustment_id: adj.adjustment.id, applied_base_cents: 1000 }],
+        },
+        app.owner,
+      ),
+      201,
+    );
+
+    // Refund 7000 on Item B -> post_refund = 3000 -> R_target over_reimbursed = 1000
+    await expectJson<RefundResponse>(
+      await app.post(`${app.personal}/refunds`, { idempotency_key: "p1-2-tgt-ref", order_item_id: tgtItem, amount_cents: 7000 }, app.owner),
+      201,
+    );
+
+    // R_target resolves its 1000 excess via cash_return -> MUST NOT permanently lock into 'settled' while unpaid 6000 remains!
+    const ret = await expectJson<RecordAdjustmentResult>(
+      await app.post(
+        `${app.personal}/reimbursements/${rTargetId}/adjustments`,
+        { order_item_id: tgtItem, adjustment_type: "cash_return", amount_base_cents: 1000 },
+        app.owner,
+      ),
+      201,
+    );
+    expect(ret.source_reimbursement.status).toBe("submitted");
+    expect(ret.source_reimbursement.settled_at).toBeNull();
+
+    // Path A: Release the unapplied 1000 remainder of adj from R_src while preserving the 1000 already-applied record!
+    const released = await expectJson<CancelAdjustmentResult>(
+      await app.post(`${app.personal}/reimbursements/${rSrcId}/adjustments/${adj.adjustment.id}/cancel`, {}, app.owner),
+      200,
+    );
+    expect(released.adjustment.status).toBe("applied");
+    expect(released.adjustment.amount_base_cents).toBe(1000);
+    expect(released.adjustment.applied_base_cents).toBe(1000);
+    expect(released.adjustment.released_base_cents).toBe(1000);
+
+    // Repeating cancel after remainder is released rejects with 409 adjustment_not_cancellable
+    await expectError(
+      await app.post(`${app.personal}/reimbursements/${rSrcId}/adjustments/${adj.adjustment.id}/cancel`, {}, app.owner),
+      409,
+      "adjustment_not_cancellable",
+    );
+
+    // Existing offset application row (1000) is preserved, and R_src now has 1000 available_over_reimbursed to settle cleanly!
+    const appRows = await app.db
+      .prepare(`SELECT applied_base_cents FROM reimbursement_offset_applications WHERE adjustment_id = ?`)
+      .bind(adj.adjustment.id)
+      .all<{ applied_base_cents: number }>();
+    expect(appRows.results).toEqual([{ applied_base_cents: 1000 }]);
+
+    const srcAfterRelease = await expectJson<{ reimbursement: ReimbursementRecord }>(
+      await app.get(`${app.personal}/reimbursements/${rSrcId}`, app.owner),
+      200,
+    );
+    expect(srcAfterRelease.reimbursement.over_reimbursed_base_cents).toBe(1000);
+    expect(srcAfterRelease.reimbursement.items[0]!.available_over_reimbursed_base_cents).toBe(1000);
+
+    const srcFinish = await expectJson<RecordAdjustmentResult>(
+      await app.post(
+        `${app.personal}/reimbursements/${rSrcId}/adjustments`,
+        { order_item_id: srcItem, adjustment_type: "cash_return", amount_base_cents: 1000 },
+        app.owner,
+      ),
+      201,
+    );
+    expect(srcFinish.source_reimbursement).toMatchObject({ status: "settled", over_reimbursed_base_cents: 0 });
+
+    // Path B: Also verify multi-item partially-paid target returning to 'submitted' can continue posting remaining reserved offset on Item 2!
+    const buySrc2 = await app.recordPurchase({ idempotency_key: "p1-2b-src", amount_cents: 3000, title: "来源2" });
+    const srcItem2 = buySrc2.items[0]!.id;
+    const rSrc2Id = (
+      await expectJson<{ reimbursement: ReimbursementRecord }>(
+        await app.post(`${app.personal}/reimbursements`, { title: "来源单2", items: [{ order_item_id: srcItem2, claimed_base_cents: 3000 }] }, app.owner),
+        201,
+      )
+    ).reimbursement.id;
+    await expectJson(await app.post(`${app.personal}/reimbursements/${rSrc2Id}/submit`, {}, app.owner), 200);
+    await expectJson(
+      await app.post(`${app.personal}/reimbursements/${rSrc2Id}/payouts`, { idempotency_key: "p1-2b-src-p", order_item_id: srcItem2, cash_payout_base_cents: 3000 }, app.owner),
+      201,
+    );
+    await expectJson(
+      await app.post(`${app.personal}/refunds`, { idempotency_key: "p1-2b-src-ref", order_item_id: srcItem2, amount_cents: 2000 }, app.owner),
+      201,
+    );
+
+    const buyTgt2 = await app.recordPurchase({
+      idempotency_key: "p1-2b-tgt",
+      subtotal_cents: 10000,
+      amount_cents: 10000,
+      items: [
+        { title: "目标2-明细1", gross_order_cents: 4000 },
+        { title: "目标2-明细2", gross_order_cents: 6000 },
+      ],
+    });
+    const t2Item1 = buyTgt2.items[0]!.id;
+    const t2Item2 = buyTgt2.items[1]!.id;
+    const rTgt2Id = (
+      await expectJson<{ reimbursement: ReimbursementRecord }>(
+        await app.post(
+          `${app.personal}/reimbursements`,
+          {
+            title: "目标单2",
+            items: [
+              { order_item_id: t2Item1, claimed_base_cents: 4000 },
+              { order_item_id: t2Item2, claimed_base_cents: 6000 },
+            ],
+          },
+          app.owner,
+        ),
+        201,
+      )
+    ).reimbursement.id;
+    await expectJson(await app.post(`${app.personal}/reimbursements/${rTgt2Id}/submit`, {}, app.owner), 200);
+    const adj2 = await expectJson<RecordAdjustmentResult>(
+      await app.post(
+        `${app.personal}/reimbursements/${rSrc2Id}/adjustments`,
+        { order_item_id: srcItem2, adjustment_type: "next_claim_offset", amount_base_cents: 2000, offset_target_reimbursement_id: rTgt2Id },
+        app.owner,
+      ),
+      201,
+    );
+    await expectJson(
+      await app.post(
+        `${app.personal}/reimbursements/${rTgt2Id}/payouts`,
+        {
+          idempotency_key: "p1-2b-p1",
+          order_item_id: t2Item1,
+          cash_payout_base_cents: 3000,
+          offset_applied_base_cents: 1000,
+          offset_applications: [{ adjustment_id: adj2.adjustment.id, applied_base_cents: 1000 }],
+        },
+        app.owner,
+      ),
+      201,
+    );
+    await expectJson(
+      await app.post(`${app.personal}/refunds`, { idempotency_key: "p1-2b-ref1", order_item_id: t2Item1, amount_cents: 1000 }, app.owner),
+      201,
+    );
+    await expectJson(
+      await app.post(`${app.personal}/reimbursements/${rTgt2Id}/adjustments`, { order_item_id: t2Item1, adjustment_type: "cash_return", amount_base_cents: 1000 }, app.owner),
+      201,
+    );
+    // Continue paying t2Item2 applying the remaining 1000 of adj2 -> succeeds cleanly!
+    const p2 = await expectJson<PayoutResponse>(
+      await app.post(
+        `${app.personal}/reimbursements/${rTgt2Id}/payouts`,
+        {
+          idempotency_key: "p1-2b-p2",
+          order_item_id: t2Item2,
+          cash_payout_base_cents: 5000,
+          offset_applied_base_cents: 1000,
+          offset_applications: [{ adjustment_id: adj2.adjustment.id, applied_base_cents: 1000 }],
+        },
+        app.owner,
+      ),
+      201,
+    );
+    expect(p2.reimbursement.status).toBe("reimbursed");
+    expect(p2.updated_source_reimbursements[0]).toMatchObject({ id: rSrc2Id, status: "settled", over_reimbursed_base_cents: 0 });
+    expect(await app.db.prepare("PRAGMA foreign_key_check").all()).toMatchObject({ results: [] });
+  });
+
+  it("P1-3 regression: cancelling or deleting a target draft with reserved offsets atomically cancels reservations, releases source excess, and retains FK audit trail", async () => {
+    const app = await setup("2026-07-20T08:00:00.000Z");
+
+    // Source R_src has over_reimbursed = 2000
+    const buySrc = await app.recordPurchase({ idempotency_key: "p1-3-src-buy", amount_cents: 5000, title: "P1-3来源" });
+    const srcItem = buySrc.items[0]!.id;
+    const rSrcId = (
+      await expectJson<{ reimbursement: ReimbursementRecord }>(
+        await app.post(`${app.personal}/reimbursements`, { title: "P1-3 来源单", items: [{ order_item_id: srcItem, claimed_base_cents: 5000 }] }, app.owner),
+        201,
+      )
+    ).reimbursement.id;
+    await expectJson(await app.post(`${app.personal}/reimbursements/${rSrcId}/submit`, {}, app.owner), 200);
+    await expectJson(
+      await app.post(`${app.personal}/reimbursements/${rSrcId}/payouts`, { idempotency_key: "p1-3-src-p", order_item_id: srcItem, cash_payout_base_cents: 5000 }, app.owner),
+      201,
+    );
+    await expectJson(
+      await app.post(`${app.personal}/refunds`, { idempotency_key: "p1-3-src-ref", order_item_id: srcItem, amount_cents: 2000 }, app.owner),
+      201,
+    );
+
+    // Target Draft D1 claims 5000; reserve 2000 from R_src -> Draft D1
+    const buyTgt = await app.recordPurchase({ idempotency_key: "p1-3-tgt-buy", amount_cents: 5000, title: "P1-3草稿明细" });
+    const tgtItem = buyTgt.items[0]!.id;
+    const d1Id = (
+      await expectJson<{ reimbursement: ReimbursementRecord }>(
+        await app.post(`${app.personal}/reimbursements`, { title: "P1-3 目标草稿1", items: [{ order_item_id: tgtItem, claimed_base_cents: 5000 }] }, app.owner),
+        201,
+      )
+    ).reimbursement.id;
+    const adj1 = await expectJson<RecordAdjustmentResult>(
+      await app.post(
+        `${app.personal}/reimbursements/${rSrcId}/adjustments`,
+        { order_item_id: srcItem, adjustment_type: "next_claim_offset", amount_base_cents: 2000, offset_target_reimbursement_id: d1Id },
+        app.owner,
+      ),
+      201,
+    );
+
+    // Verify source available over_reimbursed is currently 0
+    const srcBefore = await expectJson<{ reimbursement: ReimbursementRecord }>(
+      await app.get(`${app.personal}/reimbursements/${rSrcId}`, app.owner),
+      200,
+    );
+    expect(srcBefore.reimbursement.items[0]!.available_over_reimbursed_base_cents).toBe(0);
+
+    // Calling DELETE on draft D1 with reserved offset atomically cancels adj1, clears D1 items, retains FK audit row!
+    const delRes = await expectJson<{
+      audit_retained: boolean;
+      cancelled_adjustment_ids: string[];
+      reimbursement: ReimbursementRecord;
+    }>(await app.del(`${app.personal}/reimbursements/${d1Id}`, app.owner), 200);
+    expect(delRes.audit_retained).toBe(true);
+    expect(delRes.cancelled_adjustment_ids).toEqual([adj1.adjustment.id]);
+    expect(delRes.reimbursement.items).toEqual([]);
+    expect(delRes.reimbursement.total_claimed_base_cents).toBe(0);
+
+    // Source adj1 is now 'cancelled' and available_over_reimbursed is restored to 2000!
+    const srcAfter = await expectJson<{ reimbursement: ReimbursementRecord }>(
+      await app.get(`${app.personal}/reimbursements/${rSrcId}`, app.owner),
+      200,
+    );
+    expect(srcAfter.reimbursement.items[0]!.available_over_reimbursed_base_cents).toBe(2000);
+    expect(srcAfter.reimbursement.adjustments.find((a) => a.id === adj1.adjustment.id)?.status).toBe("cancelled");
+
+    // Also verify POST .../cancel (and MCP action='cancel') on a second target draft D2
+    const d2Id = (
+      await expectJson<{ reimbursement: ReimbursementRecord }>(
+        await app.post(`${app.personal}/reimbursements`, { title: "P1-3 目标草稿2", items: [{ order_item_id: tgtItem, claimed_base_cents: 5000 }] }, app.owner),
+        201,
+      )
+    ).reimbursement.id;
+    const adj2 = await expectJson<RecordAdjustmentResult>(
+      await app.post(
+        `${app.personal}/reimbursements/${rSrcId}/adjustments`,
+        { order_item_id: srcItem, adjustment_type: "next_claim_offset", amount_base_cents: 2000, offset_target_reimbursement_id: d2Id },
+        app.owner,
+      ),
+      201,
+    );
+    const cancelRes = await expectJson<{
+      audit_retained: boolean;
+      cancelled_adjustment_ids: string[];
+      reimbursement: ReimbursementRecord;
+    }>(await app.post(`${app.personal}/reimbursements/${d2Id}/cancel`, {}, app.owner), 200);
+    expect(cancelRes.audit_retained).toBe(true);
+    expect(cancelRes.cancelled_adjustment_ids).toEqual([adj2.adjustment.id]);
+    expect(cancelRes.reimbursement.items).toEqual([]);
+
+    // Also verify MCP manage_reimbursement(action='cancel') releases reserved offsets on a target draft
+    const d3Id = (
+      await expectJson<{ reimbursement: ReimbursementRecord }>(
+        await app.post(`${app.personal}/reimbursements`, { title: "P1-3 MCP目标草稿3", items: [{ order_item_id: tgtItem, claimed_base_cents: 5000 }] }, app.owner),
+        201,
+      )
+    ).reimbursement.id;
+    const adj3 = await expectJson<RecordAdjustmentResult>(
+      await app.post(
+        `${app.personal}/reimbursements/${rSrcId}/adjustments`,
+        { order_item_id: srcItem, adjustment_type: "next_claim_offset", amount_base_cents: 2000, offset_target_reimbursement_id: d3Id },
+        app.owner,
+      ),
+      201,
+    );
+    const mcpCancel = await app.mcpCall<{
+      audit_retained: boolean;
+      cancelled_adjustment_ids: string[];
+      reimbursement: ReimbursementRecord;
+    }>(app.pat, "manage_reimbursement", {
+      action: "cancel",
+      reimbursement_id: d3Id,
+    });
+    expect(mcpCancel.result.isError).toBe(false);
+    expect(mcpCancel.result.structuredContent.audit_retained).toBe(true);
+    expect(mcpCancel.result.structuredContent.cancelled_adjustment_ids).toEqual([adj3.adjustment.id]);
+    expect(mcpCancel.result.structuredContent.reimbursement.items).toEqual([]);
+
+    // Source can immediately settle via cash_return now that all reservations are released
+    const srcSettled = await expectJson<RecordAdjustmentResult>(
+      await app.post(
+        `${app.personal}/reimbursements/${rSrcId}/adjustments`,
+        { order_item_id: srcItem, adjustment_type: "cash_return", amount_base_cents: 2000 },
+        app.owner,
+      ),
+      201,
+    );
+    expect(srcSettled.source_reimbursement).toMatchObject({ status: "settled", over_reimbursed_base_cents: 0 });
     expect(await app.db.prepare("PRAGMA foreign_key_check").all()).toMatchObject({ results: [] });
   });
 });

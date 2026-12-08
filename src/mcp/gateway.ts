@@ -133,7 +133,7 @@ const TOOL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   offset_target_mismatch: "The referenced offset adjustment is reserved for a different target Reimbursement.",
   offset_adjustment_not_reserved: "Only reserved next_claim_offset adjustments can be applied during payout.",
   offset_exceeds_adjustment_remaining: "Cumulative applied amount exceeds the reserved offset adjustment amount.",
-  adjustment_not_cancellable: "Only unapplied reserved next_claim_offset adjustments can be cancelled.",
+  adjustment_not_cancellable: "Only reserved next_claim_offset adjustments with remaining unapplied balance can be cancelled or released.",
   reserved_offset_exceeds_target_balance: "Target Reimbursement unpaid balance cannot fall below remaining incoming reserved next_claim_offset totals.",
   reserved_offset_exceeds_over_reimbursed: "Allocation increase would drop over-reimbursed balance below existing reserved next_claim_offset amounts; cancel the reserved offset first.",
 };
