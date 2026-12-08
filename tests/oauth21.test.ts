@@ -521,18 +521,22 @@ describe("T4 DCR and administrator recovery", () => {
     expect(await emptyPage.text()).toContain("权限为 ledger:read");
     const emptyCode = await emptyAuth.approve(admin.headers);
 
-    const invalidCodeScope = await app.exchange(client, emptyCode, emptyAuth.verifier, { scope: "admin" });
-    expect(invalidCodeScope.status).toBe(400);
-    expect(await invalidCodeScope.json()).toEqual({ error: "invalid_scope" });
+    for (const invalidScope of ["admin", " ledger:read ", " ledger:read", "ledger:read "]) {
+      const invalidCodeScope = await app.exchange(client, emptyCode, emptyAuth.verifier, { scope: invalidScope });
+      expect(invalidCodeScope.status, invalidScope).toBe(400);
+      expect(await invalidCodeScope.json()).toEqual({ error: "invalid_scope" });
+    }
 
     const exchanged = await app.tokenResult(await app.exchange(client, emptyCode, emptyAuth.verifier, { scope: "" }));
     expect(exchanged.scope).toBe("ledger:read");
     expect((await app.mcp(exchanged.access_token, "list_spaces")).status).toBe(200);
     expect((await app.mcp(exchanged.access_token, "set_default_space", { space_id: admin.default_space_id })).status).toBe(403);
 
-    const invalidRefreshScope = await app.rotate(client, exchanged.refresh_token, { scope: "admin" });
-    expect(invalidRefreshScope.status).toBe(400);
-    expect(await invalidRefreshScope.json()).toEqual({ error: "invalid_scope" });
+    for (const invalidScope of ["admin", " ledger:read ", " ledger:read", "ledger:read "]) {
+      const invalidRefreshScope = await app.rotate(client, exchanged.refresh_token, { scope: invalidScope });
+      expect(invalidRefreshScope.status, invalidScope).toBe(400);
+      expect(await invalidRefreshScope.json()).toEqual({ error: "invalid_scope" });
+    }
 
     const rotated = await app.tokenResult(await app.rotate(client, exchanged.refresh_token, { scope: "   " }));
     expect(rotated.scope).toBe("ledger:read");
@@ -545,7 +549,7 @@ describe("T4 DCR and administrator recovery", () => {
     const whitespaceTokens = await app.tokenResult(await app.exchange(client, whitespaceCode, whitespaceAuth.verifier));
     expect(whitespaceTokens.scope).toBe("ledger:read");
 
-    for (const invalidScope of ["admin", "ledger:admin", "ledger:read admin"]) {
+    for (const invalidScope of ["admin", "ledger:admin", "ledger:read admin", " ledger:read ", " ledger:read", "ledger:read "]) {
       const invalidAuth = await app.authorize(client, invalidScope);
       const response = await app.fetch(invalidAuth.url, { headers: admin.headers });
       expect(response.status, invalidScope).toBe(400);
