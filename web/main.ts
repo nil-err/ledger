@@ -19,6 +19,7 @@ import {
   REIMBURSEMENT_ERRORS,
   type OrderItemCandidate,
 } from "./reimbursements";
+import { buildReviewPage, REVIEW_ERRORS, type ReviewQueueResponse } from "./review";
 
 interface Space {
   id: string;
@@ -103,6 +104,7 @@ const errors = new Map(Object.entries({
   ...OVERVIEW_ERRORS,
   ...REIMBURSEMENT_ERRORS,
   ...ATTACHMENT_ERRORS,
+  ...REVIEW_ERRORS,
 }));
 const dateTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
 
@@ -112,11 +114,13 @@ class ApiError extends Error {
   }
 }
 
-type ActiveTab = "overview" | "reimbursements" | "settings";
+type ActiveTab = "overview" | "review" | "reimbursements" | "settings";
 
 let me: Me | null = null;
 let selectedId: string | null = null;
 let activeTab: ActiveTab = "overview";
+let reviewBadgeCount: number | null = null;
+let reviewBadgeSeq = 0;
 const overviewFiltersBySpace = new Map<string, OverviewFilterState>();
 
 async function api<T>(path: string, method = "GET", body?: object): Promise<T> {
@@ -510,6 +514,7 @@ function renderHeaderChrome(view: Me) {
   nav.replaceChildren(
     ...([
       ["overview", "收支总览"],
+      ["review", "待核对队列"],
       ["reimbursements", "报销管理"],
       ["settings", "设置"],
     ] as const).map(([tab, label]) => {
@@ -518,6 +523,11 @@ function renderHeaderChrome(view: Me) {
         activeTab = tab;
         await reload();
       }, tab === activeTab ? "nav-tab active" : "nav-tab");
+      if (tab === "review" && reviewBadgeCount !== null && reviewBadgeCount > 0) {
+        const badge = node("span", String(reviewBadgeCount), "nav-badge");
+        badge.setAttribute("aria-label", `${reviewBadgeCount} 项待处理`);
+        btn.append(badge);
+      }
       btn.setAttribute("aria-current", tab === activeTab ? "page" : "false");
       return btn;
     }),
@@ -528,9 +538,28 @@ function renderHeaderChrome(view: Me) {
     me = null;
     selectedId = null;
     activeTab = "overview";
+    reviewBadgeCount = null;
     overviewFiltersBySpace.clear();
     await reload("已退出登录。");
   }));
+}
+
+function syncReviewBadge(view: Me, spaceId: string | null) {
+  const seq = ++reviewBadgeSeq;
+  if (!spaceId) {
+    reviewBadgeCount = null;
+    renderHeaderChrome(view);
+    return;
+  }
+  void api<ReviewQueueResponse>(`/api/spaces/${spaceId}/review-queue`)
+    .then((data) => {
+      if (seq !== reviewBadgeSeq || !me || selectedId !== spaceId) return;
+      reviewBadgeCount = data.total_count;
+      renderHeaderChrome(me);
+    })
+    .catch(() => {
+      // Keep the current badge state if the background count refresh fails.
+    });
 }
 
 async function renderOverview(view: Me) {
@@ -539,6 +568,7 @@ async function renderOverview(view: Me) {
   selectedId = selected?.id ?? null;
 
   renderHeaderChrome(view);
+  syncReviewBadge(view, selected?.id ?? null);
 
   if (!selected) {
     content.replaceChildren(
@@ -577,6 +607,54 @@ async function renderOverview(view: Me) {
         selectedId = spaceId;
         await reload();
       },
+      onOpenReviewQueue: async () => {
+        activeTab = "review";
+        await reload();
+      },
+    },
+  });
+  content.replaceChildren(page);
+}
+
+async function renderReview(view: Me) {
+  const selected = view.spaces.find((space) => space.id === selectedId)
+    ?? view.spaces.find((space) => space.id === view.default_space_id) ?? view.spaces[0];
+  selectedId = selected?.id ?? null;
+
+  renderHeaderChrome(view);
+
+  if (!selected) {
+    content.replaceChildren(
+      node("h2", "待核对队列", "page-title"),
+      node("p", "当前账号暂无可用空间。", "muted"),
+    );
+    return;
+  }
+
+  const base = "/api/spaces/" + selected.id;
+  const categoryData = await api<{ tree: CategoryTreeItem[] }>(base + "/categories?include_archived=true");
+
+  const page = await buildReviewPage({
+    spaces: view.spaces,
+    selectedSpace: selected,
+    defaultSpaceId: view.default_space_id,
+    categoryTree: categoryData.tree,
+    deps: {
+      api,
+      inform,
+      onSelectSpace: async (spaceId: string) => {
+        selectedId = spaceId;
+        await reload();
+      },
+      onOpenReimbursements: async () => {
+        activeTab = "reimbursements";
+        await reload();
+      },
+      onReviewCountChange: (totalCount: number) => {
+        reviewBadgeSeq += 1;
+        reviewBadgeCount = totalCount;
+        if (me) renderHeaderChrome(me);
+      },
     },
   });
   content.replaceChildren(page);
@@ -588,6 +666,7 @@ async function renderReimbursements(view: Me) {
   selectedId = selected?.id ?? null;
 
   renderHeaderChrome(view);
+  syncReviewBadge(view, selected?.id ?? null);
 
   if (!selected) {
     content.replaceChildren(
@@ -643,6 +722,7 @@ async function renderSettings(view: Me, join: AuthOptions) {
   ]);
 
   renderHeaderChrome(view);
+  syncReviewBadge(view, selected?.id ?? null);
 
   const layout = node("div", undefined, "settings");
   const sidebar = section("我的空间", "sidebar");
@@ -711,6 +791,8 @@ async function reload(message?: string) {
     if (me) {
       if (activeTab === "overview") {
         await renderOverview(me);
+      } else if (activeTab === "review") {
+        await renderReview(me);
       } else if (activeTab === "reimbursements") {
         await renderReimbursements(me);
       } else {

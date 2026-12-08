@@ -32,6 +32,10 @@ import {
   listAttachments,
   requestAttachmentUploadInputSchema,
 } from "../../ledger/attachments";
+import {
+  executeReviewQueueCommand,
+  resolveReviewItemInputSchema,
+} from "../../ledger/review-queue";
 import type { McpToolContext, McpToolDefinition, McpToolRegistry } from "../types";
 
 const DICTIONARY_ACTIONS = [
@@ -578,5 +582,20 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
       }
       throw new AuthError(400, "invalid_action");
     },
+  });
+  registry.register({
+    name: "resolve_review_item",
+    title: "Resolve Review Queue Item",
+    description:
+      "List the aggregated review queue (action='list', requires ledger:read; excludes draft_import) or resolve pending review items (requires ledger:write): confirm/edit estimated or needs_review Order Items ('resolve_item'), perform explicit audited allocation adjustments on frozen Order Items ('adjust_frozen_allocation'), confirm combined-Payment discrepancies with a note ('confirm_payment_reconciled'), or update/guide excess Reimbursements ('resolve_reimbursement_excess_hint').",
+    requiredScope: (args) => (args.action === "list" ? "ledger:read" : "ledger:write"),
+    inputSchema: resolveReviewItemInputSchema,
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    execute: (args, ctx) => executeReviewQueueCommand(toActorContext(ctx), args),
   });
 }
