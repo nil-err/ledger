@@ -212,6 +212,9 @@ function planPurchase(input: Record<string, unknown>, space: ActiveSpace, userId
   // Actual settlement takes precedence even when the caller supplies an indicative rate.
   const appliedRatio = actualBase === null ? paymentRatio : null;
   const base = appliedRatio ? roundHalfUp(payment, appliedRatio) : actualBase ?? payment;
+  if (payment === 0n && base > 0n) {
+    throw new AuthError(400, "invalid_fx_conversion");
+  }
   const fxSource: "same_currency" | "actual_settlement" | "explicit_rate" =
     sameCurrency ? "same_currency" : actualBase !== null ? "actual_settlement" : "explicit_rate";
 
@@ -222,7 +225,7 @@ function planPurchase(input: Record<string, unknown>, space: ActiveSpace, userId
     ? allocateMinorUnits(roundHalfUp(payment, reverseOrderRatio), paymentShares)
     : paymentShares;
   safeMinorUnits(orderShares.reduce((sum, share) => sum + share, 0n));
-  const baseShares = allocateMinorUnits(base, weights);
+  const baseShares = sameCurrency ? paymentShares : allocateMinorUnits(base, paymentShares);
 
   return {
     funding,

@@ -181,7 +181,7 @@ describe("T6 single purchase on real D1", () => {
     await expectPurchaseCounts(app.db, 1);
   });
 
-  it("allocates discounts, shipping, and Base Currency by gross weights with stable ties", async () => {
+  it("allocates discounts and shipping by gross weight and Base Currency by paid amounts with stable ties", async () => {
     const app = await setup();
     const result = await readPurchase(await app.record({
       payment_currency: "USD", base_amount_cents: 1000, fx_rate_num: 2, fx_rate_den: 1,
@@ -202,7 +202,7 @@ describe("T6 single purchase on real D1", () => {
     expect(result.items.map((item) => [
       item.allocated_discount_cents, item.allocated_shipping_cents, item.allocated_order_cents,
       item.allocated_payment_cents, item.allocated_base_cents,
-    ])).toEqual([[1, 1, 101, 101, 334], [1, 0, 100, 100, 333], [0, 0, 101, 101, 333]]);
+    ])).toEqual([[1, 1, 101, 101, 335], [1, 0, 100, 100, 331], [0, 0, 101, 101, 334]]);
     const { results } = await app.db.prepare(
       `SELECT SUM(gross_order_cents) AS gross, SUM(allocated_discount_cents) AS discount,
               SUM(allocated_shipping_cents) AS shipping, SUM(allocated_order_cents) AS order_net,
@@ -210,6 +210,43 @@ describe("T6 single purchase on real D1", () => {
        FROM order_items WHERE space_id = ? AND order_id = ?`,
     ).bind(result.space_id, result.order.id).all();
     expect(results).toEqual([{ gross: 303, discount: 2, shipping: 1, order_net: 302, payment: 302, base: 1000 }]);
+  });
+
+  it("uses each Order Item's paid amount to allocate Base Currency and leaves fully discounted items at zero", async () => {
+    const app = await setup();
+    const input = {
+      amount_cents: undefined,
+      order_discount_cents: 101,
+      shipping_cents: 1,
+      items: [
+        { gross_order_cents: 100 },
+        { gross_order_cents: 100 },
+        { title: "示例赠品", gross_order_cents: 1 },
+      ],
+    };
+    const allocation = (result: PurchaseResult) => result.items.map((item) => [
+      item.allocated_payment_cents, item.allocated_base_cents,
+    ]);
+    const sameCurrency = await readPurchase(await app.record(input));
+    expect(allocation(sameCurrency)).toEqual([[51, 51], [50, 50], [0, 0]]);
+
+    const crossCurrency = await readPurchase(await app.record({
+      ...input,
+      idempotency_key: "purchase-demo-cross-currency",
+      payment_currency: "USD",
+      base_amount_cents: 700,
+    }));
+    expect(allocation(crossCurrency)).toEqual([[51, 353], [50, 347], [0, 0]]);
+    expect(crossCurrency.items.reduce((sum, item) => sum + item.allocated_base_cents, 0))
+      .toBe(crossCurrency.payment.base_amount_cents);
+
+    await expectError(await app.record({
+      ...input,
+      idempotency_key: "purchase-demo-inconsistent-settlement",
+      amount_cents: 0,
+      payment_currency: "USD",
+      base_amount_cents: 1,
+    }), 400, "invalid_fx_conversion");
   });
 
   it("converts JPY to USD to CNY by minor-unit ratios and rounds huge products exactly", async () => {
