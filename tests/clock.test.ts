@@ -64,7 +64,7 @@ describe("ClockPort, timezone dates, and strict Gregorian validation", () => {
     expect(isValidIanaTimeZone("UTC")).toBe(true);
     expect(assertValidIanaTimeZone("America/Los_Angeles")).toBe("America/Los_Angeles");
 
-    for (const badTz of ["", " Asia/Shanghai", "Mars/Olympus", "Invalid/Zone"]) {
+    for (const badTz of ["", " Asia/Shanghai", "Mars/Olympus", "Invalid/Zone", "+08:00", "UTC+8"]) {
       expect(isValidIanaTimeZone(badTz)).toBe(false);
       expect(() => assertValidIanaTimeZone(badTz)).toThrow(RangeError);
       expect(() => formatDateInTimeZone("2026-06-15T00:00:00.000Z", badTz)).toThrow(RangeError);

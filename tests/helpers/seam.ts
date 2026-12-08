@@ -1,4 +1,5 @@
 import { env } from "cloudflare:workers";
+import type { ExternalOAuthPort } from "../../src/auth/external-oauth";
 import { createApp } from "../../src/app";
 import type { LedgerEnv } from "../../src/env";
 import { FakeClock } from "../../src/platform/clock";
@@ -17,6 +18,7 @@ export interface CreateTestSeamOptions {
   readonly initialTime?: Date | number | string;
   readonly applyMigrations?: boolean;
   readonly upToPrefix?: string;
+  readonly externalOAuth?: ExternalOAuthPort;
   readonly envOverrides?: Partial<LedgerEnv>;
 }
 
@@ -46,7 +48,7 @@ export async function createTestSeam(options: CreateTestSeamOptions = {}): Promi
     );
   }
 
-  const app = createApp({ clock });
+  const app = createApp({ clock, ...(options.externalOAuth ? { externalOAuth: options.externalOAuth } : {}) });
 
   return {
     db: testEnv.DB,
