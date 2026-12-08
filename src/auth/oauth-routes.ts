@@ -65,7 +65,7 @@ async function authorizationRequest(c: WebContext) {
   return {
     client, clientId, redirectUri, challenge,
     resource: resourceFor(c, params),
-    scope: requestedScope(params.get("scope") ?? "ledger:read"),
+    scope: requestedScope(params.get("scope")?.trim() || "ledger:read"),
     state: params.get("state"),
   };
 }
@@ -189,8 +189,8 @@ export function registerOAuthRoutes(app: Hono<WebEnv>, { clock }: AppDeps) {
     const client = await findOAuthClient(c.env.DB, clientId);
     if (!client) throw new AuthError(400, "invalid_client");
     if (!client.grant_types.includes(grant)) throw new AuthError(400, "unauthorized_client");
-    const requested = params.get("scope");
-    const scope = requested === null ? null : requestedScope(requested);
+    const rawScope = params.get("scope");
+    const scope = rawScope === null || rawScope.trim() === "" ? null : requestedScope(rawScope.trim());
 
     if (grant === "authorization_code") {
       const redirectUri = required(params, "redirect_uri");
