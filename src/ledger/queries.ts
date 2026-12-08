@@ -10,6 +10,10 @@ import {
   type FundingSubtype,
 } from "./dictionaries";
 import { roundHalfUp, safeMinorUnits, safeSignedMinorUnits } from "./purchase-amounts";
+import {
+  computeEffectiveReimbursementDeduction,
+  hasReimbursementsTable,
+} from "./reimbursements";
 
 export const ACCOUNTING_TYPES = [
   "daily_expense",
@@ -78,6 +82,11 @@ export const queryLedgerInputSchema = {
       type: "boolean",
       description: "When true, excludes Order Items in needs_review status (default false).",
     },
+    reimbursement_basis: {
+      type: "string",
+      enum: [...REIMBURSEMENT_BASES],
+      description: "Reimbursement deduction reporting basis for per-item net_base_cents (defaults to 'submitted_and_reimbursed').",
+    },
     search: {
       type: "string",
       minLength: 1,
@@ -143,7 +152,7 @@ export const spendingSummaryInputSchema = {
     reimbursement_basis: {
       type: "string",
       enum: [...REIMBURSEMENT_BASES],
-      description: "Reimbursement deduction reporting basis (defaults to 'submitted_and_reimbursed'; deduction is fixed at 0 in Phase 1 prior to T9).",
+      description: "Reimbursement deduction reporting basis: 'submitted_and_reimbursed' (default) or 'reimbursed_only'.",
     },
   },
   additionalProperties: false,
@@ -800,6 +809,91 @@ async function loadRefundsByOrderItemIds(
   return byItem;
 }
 
+interface ReimbursementItemAggregateRow {
+  order_item_id: string;
+  total_reimbursed_base_cents: number;
+  submitted_unpaid_claimed_base_cents: number;
+}
+
+interface ReimbursementSettledOutRow {
+  order_item_id: string;
+  total_settled_out_base_cents: number;
+}
+
+interface OrderItemReimbursementStats {
+  readonly submittedUnpaidClaimedBase: bigint;
+  readonly totalReimbursedBase: bigint;
+  readonly totalSettledOutBase: bigint;
+}
+
+async function loadReimbursementStatsByOrderItemIds(
+  db: D1Database,
+  spaceId: string,
+  orderItemIds: readonly string[],
+): Promise<Map<string, OrderItemReimbursementStats>> {
+  const byItem = new Map<string, OrderItemReimbursementStats>();
+  if (orderItemIds.length === 0) return byItem;
+  if (!(await hasReimbursementsTable(db))) return byItem;
+
+  const uniqueIds = [...new Set(orderItemIds)];
+  const chunkSize = 40;
+  for (let start = 0; start < uniqueIds.length; start += chunkSize) {
+    const chunk = uniqueIds.slice(start, start + chunkSize);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const [reimbRes, settledRes] = await Promise.all([
+      db
+        .prepare(
+          `SELECT
+             ri.order_item_id,
+             COALESCE(SUM(ri.reimbursed_base_cents), 0) AS total_reimbursed_base_cents,
+             COALESCE(
+               SUM(CASE WHEN r.status = 'submitted' THEN ri.claimed_base_cents - ri.reimbursed_base_cents ELSE 0 END),
+               0
+             ) AS submitted_unpaid_claimed_base_cents
+           FROM reimbursement_items ri
+           JOIN reimbursements r ON r.space_id = ri.space_id AND r.id = ri.reimbursement_id
+           WHERE ri.space_id = ? AND ri.order_item_id IN (${placeholders})
+           GROUP BY ri.order_item_id`,
+        )
+        .bind(spaceId, ...chunk)
+        .all<ReimbursementItemAggregateRow>(),
+      db
+        .prepare(
+          `SELECT
+             ra.order_item_id,
+             COALESCE(
+               SUM(CASE WHEN ra.adjustment_type = 'cash_return' AND ra.status = 'applied' THEN ra.amount_base_cents ELSE 0 END),
+               0
+             ) + COALESCE(SUM(roa_sum.applied_base_cents), 0) AS total_settled_out_base_cents
+           FROM reimbursement_adjustments ra
+           LEFT JOIN (
+             SELECT adjustment_id, SUM(applied_base_cents) AS applied_base_cents
+             FROM reimbursement_offset_applications
+             WHERE space_id = ?
+             GROUP BY adjustment_id
+           ) roa_sum ON roa_sum.adjustment_id = ra.id
+           WHERE ra.space_id = ? AND ra.order_item_id IN (${placeholders})
+           GROUP BY ra.order_item_id`,
+        )
+        .bind(spaceId, spaceId, ...chunk)
+        .all<ReimbursementSettledOutRow>(),
+    ]);
+
+    const settledMap = new Map(
+      settledRes.results.map((row) => [row.order_item_id, BigInt(row.total_settled_out_base_cents)]),
+    );
+    for (const row of reimbRes.results) {
+      byItem.set(row.order_item_id, {
+        submittedUnpaidClaimedBase: BigInt(row.submitted_unpaid_claimed_base_cents),
+        totalReimbursedBase: BigInt(row.total_reimbursed_base_cents),
+        totalSettledOutBase: settledMap.get(row.order_item_id) ?? 0n,
+      });
+    }
+  }
+
+  return byItem;
+}
+
 export async function queryLedger(
   ctx: ActorContext,
   input: Record<string, unknown>,
@@ -812,6 +906,7 @@ export async function queryLedger(
   if (dateFrom !== null && dateTo !== null && dateFrom > dateTo) {
     throw new AuthError(400, "invalid_date_range");
   }
+  const reimbursementBasis = parseOptionalReimbursementBasis(input.reimbursement_basis);
 
   const filters: FilterConditions = {
     dateFrom,
@@ -925,11 +1020,11 @@ export async function queryLedger(
   ]);
 
   const totalCount = countRow?.total_count ?? 0;
-  const refundsByItem = await loadRefundsByOrderItemIds(
-    ctx.db,
-    space.id,
-    itemRows.results.map((row) => row.id),
-  );
+  const pageItemIds = itemRows.results.map((row) => row.id);
+  const [refundsByItem, reimbByItem] = await Promise.all([
+    loadRefundsByOrderItemIds(ctx.db, space.id, pageItemIds),
+    loadReimbursementStatsByOrderItemIds(ctx.db, space.id, pageItemIds),
+  ]);
 
   const items: LedgerItemRecord[] = itemRows.results.map((row) => {
     const refunds = refundsByItem.get(row.id) ?? [];
@@ -944,7 +1039,18 @@ export async function queryLedger(
       refundFxGainLossBase += BigInt(refund.fx_gain_loss_base_cents);
     }
 
-    const netBase = BigInt(row.allocated_base_cents) - refundedPrincipalBase;
+    const postRefundBase = BigInt(row.allocated_base_cents) - refundedPrincipalBase;
+    const reimbStats = reimbByItem.get(row.id);
+    const effectiveReimb = reimbStats
+      ? computeEffectiveReimbursementDeduction({
+          postRefundBase,
+          submittedUnpaidClaimedBase: reimbStats.submittedUnpaidClaimedBase,
+          totalReimbursedBase: reimbStats.totalReimbursedBase,
+          totalSettledOutBase: reimbStats.totalSettledOutBase,
+          basis: reimbursementBasis,
+        })
+      : 0n;
+    const netBase = postRefundBase - effectiveReimb;
     const effectiveReconcileStatus: QueryReconcileStatus =
       row.item_reconcile_status === "needs_review" ||
       row.order_reconcile_status === "needs_review" ||
@@ -989,7 +1095,7 @@ export async function queryLedger(
       refunded_principal_base_cents: safeMinorUnits(refundedPrincipalBase),
       refunded_base_cents: safeMinorUnits(refundedBase),
       refund_fx_gain_loss_base_cents: safeSignedMinorUnits(refundFxGainLossBase),
-      reimbursement_deduction_base_cents: 0,
+      reimbursement_deduction_base_cents: safeMinorUnits(effectiveReimb),
       net_base_cents: safeSignedMinorUnits(netBase),
       allocation_frozen: row.allocation_frozen === 1,
       is_estimated: row.is_estimated === 1,
@@ -1182,10 +1288,17 @@ export async function getSpendingSummary(
       .all<CreditCardAccountRow>(),
   ]);
 
+  const reimbByItem = await loadReimbursementStatsByOrderItemIds(
+    ctx.db,
+    space.id,
+    itemRows.results.map((row) => row.id),
+  );
+
   let dailyGross = 0n;
   let dailyRefundedPrincipal = 0n;
   let dailyNet = 0n;
   let dailyItemCount = 0;
+  let totalReimbursementDeduction = 0n;
 
   let assetNet = 0n;
   let assetCount = 0;
@@ -1197,13 +1310,14 @@ export async function getSpendingSummary(
 
   const accountingBuckets = new Map<
     AccountingType,
-    { itemCount: number; allocated: bigint; refundedPrincipal: bigint; net: bigint }
+    { itemCount: number; allocated: bigint; refundedPrincipal: bigint; reimbursementDeduction: bigint; net: bigint }
   >();
   for (const type of CANONICAL_ACCOUNTING_ORDER) {
     accountingBuckets.set(type, {
       itemCount: 0,
       allocated: 0n,
       refundedPrincipal: 0n,
+      reimbursementDeduction: 0n,
       net: 0n,
     });
   }
@@ -1262,7 +1376,18 @@ export async function getSpendingSummary(
   for (const row of itemRows.results) {
     const allocated = BigInt(row.allocated_base_cents);
     const refundedPrincipal = BigInt(row.refunded_principal_base_cents);
-    const net = allocated - refundedPrincipal;
+    const postRefundBase = allocated - refundedPrincipal;
+    const reimbStats = reimbByItem.get(row.id);
+    const effectiveReimb = reimbStats
+      ? computeEffectiveReimbursementDeduction({
+          postRefundBase,
+          submittedUnpaidClaimedBase: reimbStats.submittedUnpaidClaimedBase,
+          totalReimbursedBase: reimbStats.totalReimbursedBase,
+          totalSettledOutBase: reimbStats.totalSettledOutBase,
+          basis: reimbursementBasis,
+        })
+      : 0n;
+    const net = postRefundBase - effectiveReimb;
     const isAsset = row.accounting_type === "asset_purchase";
     const isNeedsReview = row.effective_reconcile_status === "needs_review";
 
@@ -1278,10 +1403,12 @@ export async function getSpendingSummary(
     }
 
     includedItemCount += 1;
+    totalReimbursementDeduction += effectiveReimb;
     const accBucket = accountingBuckets.get(row.accounting_type)!;
     accBucket.itemCount += 1;
     accBucket.allocated += allocated;
     accBucket.refundedPrincipal += refundedPrincipal;
+    accBucket.reimbursementDeduction += effectiveReimb;
     accBucket.net += net;
 
     if (isAsset) {
@@ -1404,7 +1531,7 @@ export async function getSpendingSummary(
       item_count: bucket.itemCount,
       allocated_base_cents: safeMinorUnits(bucket.allocated),
       refunded_principal_base_cents: safeMinorUnits(bucket.refundedPrincipal),
-      reimbursement_deduction_base_cents: 0,
+      reimbursement_deduction_base_cents: safeMinorUnits(bucket.reimbursementDeduction),
       net_base_cents: safeSignedMinorUnits(bucket.net),
     };
   });
@@ -1505,7 +1632,7 @@ export async function getSpendingSummary(
       exclude_needs_review: excludeNeedsReview,
     },
     reimbursement_basis: reimbursementBasis,
-    reimbursement_deduction_base_cents: 0,
+    reimbursement_deduction_base_cents: safeMinorUnits(totalReimbursementDeduction),
     daily_expense_gross_base_cents: safeMinorUnits(dailyGross),
     daily_expense_refunded_principal_base_cents: safeMinorUnits(dailyRefundedPrincipal),
     daily_expense_net_base_cents: safeSignedMinorUnits(dailyNet),

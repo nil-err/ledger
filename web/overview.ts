@@ -387,14 +387,13 @@ function buildQueryParams(filters: OverviewFilterState, includeLedgerOnly: boole
   if (filters.payer_user_id) params.set("payer_user_id", filters.payer_user_id);
   if (filters.accounting_type) params.set("accounting_type", filters.accounting_type);
   if (filters.exclude_needs_review) params.set("exclude_needs_review", "true");
+  params.set("reimbursement_basis", filters.reimbursement_basis);
 
   if (includeLedgerOnly) {
     if (filters.reconcile_status) params.set("reconcile_status", filters.reconcile_status);
     if (filters.search.trim()) params.set("search", filters.search.trim());
     params.set("limit", String(filters.limit));
     params.set("offset", String(filters.offset));
-  } else {
-    params.set("reimbursement_basis", filters.reimbursement_basis);
   }
   const qs = params.toString();
   return qs ? `?${qs}` : "";
@@ -433,8 +432,10 @@ function renderMetricsCards(summary: SpendingSummaryResponse): HTMLElement {
   const cur = summary.base_currency;
 
   const dailyCard = node("article", undefined, "panel metric-card metric-primary");
+  const basisCaption =
+    summary.reimbursement_basis === "reimbursed_only" ? "仅已打款口径" : "已提交+已打款口径";
   dailyCard.append(
-    node("p", "日常净支出（本位币）", "metric-label"),
+    node("p", `日常净支出（本位币 · ${basisCaption}）`, "metric-label"),
     node("p", formatMoney(summary.daily_expense_net_base_cents, cur), "metric-value"),
     node(
       "p",
@@ -523,10 +524,15 @@ function renderCategoryAndTypePanel(summary: SpendingSummaryResponse): HTMLEleme
   const typeBar = node("div", undefined, "type-chips");
   for (const row of summary.by_accounting_type) {
     const chip = node("div", undefined, row.included_in_daily_total ? "type-chip" : "type-chip chip-muted");
+    const chipDetails = [`${row.item_count} 笔`];
+    if (row.reimbursement_deduction_base_cents > 0) {
+      chipDetails.push(`报销扣减 ${formatMoney(row.reimbursement_deduction_base_cents, cur)}`);
+    }
+    if (!row.included_in_daily_total) chipDetails.push("单列");
     chip.append(
       node("span", ACCOUNTING_TYPE_LABEL[row.accounting_type], "chip-title"),
       node("strong", formatMoney(row.net_base_cents, cur)),
-      node("span", `${row.item_count} 笔${row.included_in_daily_total ? "" : " · 单列"}`, "muted detail"),
+      node("span", chipDetails.join(" · "), "muted detail"),
     );
     typeBar.append(chip);
   }
@@ -764,14 +770,15 @@ function renderLedgerList(
         node("span", `原币 ${formatMoney(item.allocated_order_cents, item.order_currency)}`, "muted detail"),
       );
     }
-    if (item.refunded_principal_base_cents > 0) {
-      amountCol.append(
-        node(
-          "span",
-          `原分摊 ${formatMoney(item.allocated_base_cents, item.base_currency)} · 退本金 ${formatMoney(item.refunded_principal_base_cents, item.base_currency)}`,
-          "muted detail",
-        ),
-      );
+    if (item.refunded_principal_base_cents > 0 || item.reimbursement_deduction_base_cents > 0) {
+      const subParts = [`原分摊 ${formatMoney(item.allocated_base_cents, item.base_currency)}`];
+      if (item.refunded_principal_base_cents > 0) {
+        subParts.push(`退本金 ${formatMoney(item.refunded_principal_base_cents, item.base_currency)}`);
+      }
+      if (item.reimbursement_deduction_base_cents > 0) {
+        subParts.push(`报销扣减 ${formatMoney(item.reimbursement_deduction_base_cents, item.base_currency)}`);
+      }
+      amountCol.append(node("span", subParts.join(" · "), "muted detail"));
     }
 
     summaryEl.append(mainCol, amountCol);
@@ -790,6 +797,7 @@ function renderLedgerList(
       detailRow("支付币分摊", formatMoney(item.allocated_payment_cents, item.payment_currency)),
       detailRow("本位币分摊", formatMoney(item.allocated_base_cents, item.base_currency)),
       detailRow("累计退款本金", formatMoney(item.refunded_principal_base_cents, item.base_currency)),
+      detailRow("有效报销扣减", formatMoney(item.reimbursement_deduction_base_cents, item.base_currency)),
       detailRow("净支出（本位币）", formatMoney(item.net_base_cents, item.base_currency)),
     );
     if (item.note) itemCard.append(detailRow("明细备注", item.note));
@@ -1049,11 +1057,15 @@ export async function buildOverviewPage(params: {
   const basisSelect = makeSelect(
     "reimbursement_basis",
     [
-      { value: "submitted_and_reimbursed", label: "已提交+已打款（T9启用）" },
-      { value: "reimbursed_only", label: "仅已打款（T9启用）" },
+      { value: "submitted_and_reimbursed", label: "已提交+已打款（默认）" },
+      { value: "reimbursed_only", label: "仅已打款" },
     ],
     filters.reimbursement_basis,
   );
+  basisSelect.addEventListener("change", () => {
+    filters.reimbursement_basis = basisSelect.value as ReimbursementBasis;
+    void refreshData();
+  });
 
   const searchInput = node("input");
   searchInput.type = "search";

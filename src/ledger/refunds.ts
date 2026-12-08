@@ -5,6 +5,11 @@ import { batchGuardStatement, OptimisticLockConflictError, runWithOptimisticLock
 import { parseCurrency, resolveActiveSpace, type ActorContext } from "./dictionaries";
 import { executeIdempotentCommand, parseIdempotencyKey } from "./idempotency";
 import {
+  hasReimbursementsTable,
+  planOrderItemReimbursementImpact,
+  type AffectedReimbursementSummary,
+} from "./reimbursements";
+import {
   calculateRefundPrincipalBase,
   computePaymentReconcileStatus,
   roundHalfUp,
@@ -246,6 +251,7 @@ export type RefundResult = {
     refunded_on: string;
     created_at: string;
   };
+  affected_reimbursements: readonly AffectedReimbursementSummary[];
 };
 
 export async function recordRefund(ctx: ActorContext, input: Record<string, unknown>) {
@@ -358,6 +364,16 @@ export async function recordRefund(ctx: ActorContext, input: Record<string, unkn
             const refundId = crypto.randomUUID();
             const nextPaymentVersion = target.payment_version + 1;
             const pCurr = pPrev + principalBase;
+            const nextPostRefundBase = allocatedBase - pCurr;
+            const reimbPlan = (await hasReimbursementsTable(db))
+              ? await planOrderItemReimbursementImpact(db, {
+                  spaceId: space.id,
+                  orderItemId: target.item_id,
+                  nextPostRefundBase,
+                  attemptToken,
+                  nowIso,
+                })
+              : null;
 
             // Only sanitized stable business fields are persisted in idempotency_records.
             const result: RefundResult = {
@@ -391,6 +407,7 @@ export async function recordRefund(ctx: ActorContext, input: Record<string, unkn
                 refunded_on: refundedOn,
                 created_at: nowIso,
               },
+              affected_reimbursements: reimbPlan ? reimbPlan.affectedReimbursements : [],
             };
 
             return {
@@ -412,6 +429,7 @@ export async function recordRefund(ctx: ActorContext, input: Record<string, unkn
                        updated_at = ?
                    WHERE space_id = ? AND id = ? AND version = ? AND reconcile_status != 'draft_import'`,
                 ).bind(attemptToken, nowIso, space.id, target.payment_id, target.payment_version),
+                ...(reimbPlan ? reimbPlan.lockStatements : []),
                 batchGuardStatement(
                   db,
                   `EXISTS (
@@ -438,6 +456,7 @@ export async function recordRefund(ctx: ActorContext, input: Record<string, unkn
                     space.id, target.item_id, safeMinorUnits(pPrev),
                   ],
                 ),
+                ...(reimbPlan ? reimbPlan.guardStatements : []),
                 pruneExpiredIdempotencyStatement,
                 insertIdempotencyStatement(refundId, result),
                 db.prepare(
@@ -460,6 +479,7 @@ export async function recordRefund(ctx: ActorContext, input: Record<string, unkn
                        updated_at = ?
                    WHERE space_id = ? AND id = ?`,
                 ).bind(nowIso, space.id, target.item_id),
+                ...(reimbPlan ? reimbPlan.mutationStatements : []),
               ],
             };
           },
@@ -521,6 +541,7 @@ export type AdjustAllocationResult = {
     adjusted_by_user_id: string;
     created_at: string;
   };
+  affected_reimbursements: readonly AffectedReimbursementSummary[];
 };
 
 export async function adjustFrozenAllocation(
@@ -665,6 +686,17 @@ export async function adjustFrozenAllocation(
         const nowIso = normalizeUtcTimestamp(clock.now());
         const adjustmentId = crypto.randomUUID();
         const nextPaymentVersion = target.payment_version + 1;
+        const nextPostRefundBase = newBase - refundedPrincipalBase;
+        const reimbPlan = (await hasReimbursementsTable(db))
+          ? await planOrderItemReimbursementImpact(db, {
+              spaceId: space.id,
+              orderItemId: target.item_id,
+              nextPostRefundBase,
+              attemptToken,
+              nowIso,
+              rejectIfBelowReservedOffset: true,
+            })
+          : null;
 
         const siblingOrderUpdates: D1PreparedStatement[] = [];
         for (const order of siblingOrders) {
@@ -725,6 +757,7 @@ export async function adjustFrozenAllocation(
                  updated_at = ?
              WHERE space_id = ? AND id = ? AND version = ? AND reconcile_status != 'draft_import'`,
           ).bind(attemptToken, nextReconcileStatus, nowIso, space.id, target.payment_id, target.payment_version),
+          ...(reimbPlan ? reimbPlan.lockStatements : []),
           batchGuardStatement(
             db,
             `EXISTS (
@@ -759,6 +792,7 @@ export async function adjustFrozenAllocation(
               newBaseNum, space.id, target.item_id,
             ],
           ),
+          ...(reimbPlan ? reimbPlan.guardStatements : []),
           db.prepare(
             `UPDATE order_items
              SET allocated_order_cents = ?,
@@ -797,6 +831,7 @@ export async function adjustFrozenAllocation(
           ),
           ...siblingOrderUpdates,
           ...siblingItemStatusUpdates,
+          ...(reimbPlan ? reimbPlan.mutationStatements : []),
         ];
 
         await guardedBatch(db, statements, conflictError);
@@ -840,6 +875,7 @@ export async function adjustFrozenAllocation(
             adjusted_by_user_id: userId,
             created_at: nowIso,
           },
+          affected_reimbursements: reimbPlan ? reimbPlan.affectedReimbursements : [],
         };
       },
       {

@@ -6,6 +6,7 @@ export type IdempotencyScope =
   | "record_purchase"
   | "record_refund"
   | "record_transfer"
+  | "record_reimbursement_payout"
   | "log_consumable_event"
   | "import_batch_draft";
 
