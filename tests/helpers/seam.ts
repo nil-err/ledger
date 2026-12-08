@@ -4,6 +4,7 @@ import { createApp } from "../../src/app";
 import type { LedgerEnv } from "../../src/env";
 import { FakeClock } from "../../src/platform/clock";
 import { applyMigrations, type ApplyMigrationsResult, type MigrationFile } from "../../src/platform/d1";
+import type { ObjectStoragePort } from "../../src/platform/object-storage";
 
 export interface TestSeam {
   readonly db: D1Database;
@@ -19,6 +20,7 @@ export interface CreateTestSeamOptions {
   readonly applyMigrations?: boolean;
   readonly upToPrefix?: string;
   readonly externalOAuth?: ExternalOAuthPort;
+  readonly objectStorage?: ObjectStoragePort;
   readonly envOverrides?: Partial<LedgerEnv>;
 }
 
@@ -48,7 +50,11 @@ export async function createTestSeam(options: CreateTestSeamOptions = {}): Promi
     );
   }
 
-  const app = createApp({ clock, ...(options.externalOAuth ? { externalOAuth: options.externalOAuth } : {}) });
+  const app = createApp({
+    clock,
+    ...(options.externalOAuth ? { externalOAuth: options.externalOAuth } : {}),
+    ...(options.objectStorage ? { objectStorage: options.objectStorage } : {}),
+  });
 
   return {
     db: testEnv.DB,

@@ -1,4 +1,5 @@
 import { centsToDecimalString, parseDecimalToCents } from "./account-payload";
+import { createAttachmentSection } from "./attachments";
 import type { AccountItem } from "./dictionaries";
 import type { OverviewMember, OverviewSpace } from "./overview";
 
@@ -1110,6 +1111,23 @@ export async function buildReimbursementsPage(params: {
       }
       inBox.append(ul);
       body.append(inBox);
+    }
+
+    // Direct-to-R2 invoice/receipt attachments for this Reimbursement
+    const attachmentsSection = createAttachmentSection({
+      spaceId: selectedSpace.id,
+      targets: [{ targetType: "reimbursement", targetId: reimb.id, label: "报销单附件" }],
+      title: "发票与报销附件",
+      deps,
+    });
+    body.append(attachmentsSection.element);
+    details.addEventListener("toggle", () => {
+      if (details.open) {
+        void attachmentsSection.ensureLoaded();
+      }
+    });
+    if (details.open) {
+      void attachmentsSection.ensureLoaded();
     }
 
     details.append(summaryEl, body);

@@ -4,6 +4,7 @@ import { AuthError } from "./auth/identity";
 import { ProviderOAuth } from "./auth/external-oauth";
 import { registerIdentityRoutes, type WebEnv } from "./auth/routes";
 import { registerOAuthRoutes } from "./auth/oauth-routes";
+import { registerAttachmentRoutes } from "./ledger/attachment-routes";
 import { registerLedgerRoutes } from "./ledger/routes";
 import { registerMcpRoutes } from "./mcp/gateway";
 import { SystemClock } from "./platform/clock";
@@ -42,6 +43,7 @@ export function createApp(partialDeps: Partial<AppDeps> = {}): Hono<WebEnv> {
   const deps: AppDeps = {
     clock,
     externalOAuth: partialDeps.externalOAuth ?? new ProviderOAuth(clock),
+    ...(partialDeps.objectStorage ? { objectStorage: partialDeps.objectStorage } : {}),
   };
 
   const app = new Hono<WebEnv>();
@@ -97,6 +99,7 @@ export function createApp(partialDeps: Partial<AppDeps> = {}): Hono<WebEnv> {
   registerIdentityRoutes(app, deps);
   registerOAuthRoutes(app, deps);
   registerLedgerRoutes(app, deps);
+  registerAttachmentRoutes(app, deps);
   registerMcpRoutes(app, deps);
 
   app.all("*", async (c) => {

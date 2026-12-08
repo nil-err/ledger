@@ -5,7 +5,10 @@ import { hashToken, randomToken, secretsMatch } from "./crypto";
 import type { ExternalIdentity, OAuthProvider } from "./external-oauth";
 
 export class AuthError extends Error {
-  constructor(readonly status: 400 | 401 | 403 | 404 | 409 | 502, readonly code: string) {
+  constructor(
+    readonly status: 400 | 401 | 403 | 404 | 409 | 410 | 412 | 413 | 415 | 422 | 502 | 503 | 504,
+    readonly code: string,
+  ) {
     super(code);
   }
 }

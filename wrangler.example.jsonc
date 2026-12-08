@@ -34,18 +34,20 @@
   //     "simple": { "limit": 20, "period": 60 }
   //   }
   // ],
-  // Enable in T10 when configuring direct-to-R2 attachment storage:
-  // "r2_buckets": [
-  //   {
-  //     "binding": "ATTACHMENTS",
-  //     "bucket_name": "ledger-attachments-example"
-  //   }
-  // ],
+  // Periodic file GC trigger for cleaning expired staging/finalizing objects and delayed verify_delete jobs:
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  // Configure R2 S3-compatible credentials via `wrangler secret put` (R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY)
+  // and set your sanitized non-secret bucket/endpoint placeholders below:
   "vars": {
     "PUBLIC_ORIGIN": "https://ledger.example.com",
     "OAUTH_GITHUB_ENABLED": "false",
     "OAUTH_GOOGLE_ENABLED": "false",
     "OAUTH_DCR_ENABLED": "true",
-    "MAX_DYNAMIC_OAUTH_CLIENTS": "100"
+    "MAX_DYNAMIC_OAUTH_CLIENTS": "100",
+    "R2_S3_ENDPOINT": "https://00000000000000000000000000000000.r2.cloudflarestorage.com",
+    "R2_BUCKET_NAME": "ledger-attachments-example",
+    "SPACE_STORAGE_QUOTA_BYTES": "536870912"
   }
 }

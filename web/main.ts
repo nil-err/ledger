@@ -1,3 +1,4 @@
+import { ATTACHMENT_ERRORS } from "./attachments";
 import {
   accountsPanel,
   categoriesPanel,
@@ -101,6 +102,7 @@ const errors = new Map(Object.entries({
   ...DICTIONARY_ERRORS,
   ...OVERVIEW_ERRORS,
   ...REIMBURSEMENT_ERRORS,
+  ...ATTACHMENT_ERRORS,
 }));
 const dateTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
 

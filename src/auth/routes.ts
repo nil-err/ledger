@@ -7,10 +7,10 @@ import { OAUTH_PROVIDERS } from "./external-oauth";
 import type { OAuthProvider } from "./external-oauth";
 import { AuthError, Identity, LOGIN_LIFETIME, SESSION_LIFETIME } from "./identity";
 import type { WebSession } from "./identity";
-import { PersonalAccessTokens } from "./pat";
+import { PersonalAccessTokens, type Principal } from "./pat";
 import { Spaces } from "./spaces";
 
-export type WebEnv = { Bindings: LedgerEnv; Variables: { session: WebSession } };
+export type WebEnv = { Bindings: LedgerEnv; Variables: { session: WebSession; patPrincipal?: Principal } };
 export type WebContext = Context<WebEnv>;
 
 export function verifyRequestOrigin(c: WebContext) {

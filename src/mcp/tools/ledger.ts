@@ -27,6 +27,11 @@ import {
   manageReimbursement,
   manageReimbursementInputSchema,
 } from "../../ledger/reimbursements";
+import {
+  createUploadTicket,
+  listAttachments,
+  requestAttachmentUploadInputSchema,
+} from "../../ledger/attachments";
 import type { McpToolContext, McpToolDefinition, McpToolRegistry } from "../types";
 
 const DICTIONARY_ACTIONS = [
@@ -546,5 +551,32 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
       openWorldHint: false,
     },
     execute: (args, ctx) => manageReimbursement(toActorContext(ctx), args),
+  });
+  registry.register({
+    name: "request_attachment_upload",
+    title: "Request Attachment Upload",
+    description:
+      "Issue a short-lived single-use Web upload link (/upload?ticket=...) for attaching a receipt or invoice to a Payment, Order, Order Item, or Reimbursement in an active Space (action='create_ticket', default), or list active Attachments linked to that target (action='list'). Binary payloads never traverse MCP, and tickets are never cached in idempotency records.",
+    requiredScope: (args) => (args.action === "list" ? "ledger:read" : "ledger:write"),
+    inputSchema: requestAttachmentUploadInputSchema,
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    async execute(args, ctx) {
+      assertNoExtraKeys(args, ["action", "space_id", "target_type", "target_id"]);
+      const action = args.action ?? "create_ticket";
+      if (action === "list") {
+        const res = await listAttachments(toActorContext(ctx), args);
+        return { ...res };
+      }
+      if (action === "create_ticket") {
+        const res = await createUploadTicket(toActorContext(ctx), ctx.publicOrigin, args);
+        return { ...res };
+      }
+      throw new AuthError(400, "invalid_action");
+    },
   });
 }

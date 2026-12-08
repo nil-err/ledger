@@ -1,4 +1,5 @@
 import { centsToDecimalString, type FundingSubtype } from "./account-payload";
+import { createAttachmentSection } from "./attachments";
 import type { AccountItem, CategoryTreeItem } from "./dictionaries";
 
 export type AccountingType =
@@ -693,7 +694,9 @@ function renderCardsAndDimensionsPanel(
 
 function renderLedgerList(
   ledger: QueryLedgerResponse,
+  spaceId: string,
   isHousehold: boolean,
+  deps: OverviewUiDeps,
   onPageChange: (nextOffset: number) => void,
 ): HTMLElement {
   const panel = node("section", undefined, "panel");
@@ -876,6 +879,23 @@ function renderLedgerList(
       refundBox.append(rList);
     }
     body.append(refundBox);
+
+    const attachmentsSection = createAttachmentSection({
+      spaceId,
+      targets: [
+        { targetType: "order", targetId: item.order_id, label: "订单附件" },
+        { targetType: "order_item", targetId: item.id, label: "明细附件" },
+        { targetType: "payment", targetId: item.payment_id, label: "支付凭证" },
+      ],
+      title: "小票与发票附件",
+      deps,
+    });
+    body.append(attachmentsSection.element);
+    details.addEventListener("toggle", () => {
+      if (details.open) {
+        void attachmentsSection.ensureLoaded();
+      }
+    });
 
     details.append(summaryEl, body);
     list.append(details);
@@ -1191,7 +1211,7 @@ export async function buildOverviewPage(params: {
       nodes.push(split);
 
       nodes.push(
-        renderLedgerList(ledger, isHousehold, (nextOffset) => {
+        renderLedgerList(ledger, selectedSpace.id, isHousehold, deps, (nextOffset) => {
           filters.offset = nextOffset;
           void refreshData();
         }),
