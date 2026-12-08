@@ -26,6 +26,14 @@
       "migrations_dir": "migrations"
     }
   ],
+  // Optional edge limiter for public DCR. Choose a namespace ID unique to your account.
+  // "ratelimits": [
+  //   {
+  //     "name": "OAUTH_DCR_RATE_LIMITER",
+  //     "namespace_id": "1001",
+  //     "simple": { "limit": 20, "period": 60 }
+  //   }
+  // ],
   // Enable in T10 when configuring direct-to-R2 attachment storage:
   // "r2_buckets": [
   //   {

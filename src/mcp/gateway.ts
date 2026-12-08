@@ -1,6 +1,7 @@
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { AuthError } from "../auth/identity";
+import { authenticateOAuthAccess } from "../auth/oauth-access";
 import {
   authenticatePat,
   patWriteGuard,
@@ -189,14 +190,19 @@ export function registerMcpRoutes(
       return c.json({ error: "unauthorized" }, 401);
     }
 
-    const auth = bearer.token ? await authenticatePat(c.env.DB, clock, bearer.token) : null;
+    const pat = bearer.token ? await authenticatePat(c.env.DB, clock, bearer.token) : null;
+    const auth = pat ? {
+      principal: pat.principal,
+      credentialGuard: () =>
+        patWriteGuard(c.env.DB, pat.principal.credentialId, pat.principal.userId, clock.nowIso()),
+    } : bearer.token ? await authenticateOAuthAccess(c.env, clock, bearer.token, c.req.url) : null;
     if (!auth) {
       c.header("WWW-Authenticate", buildWwwAuthenticate(publicOrigin, { error: "invalid_token" }));
       return c.json({ error: "invalid_token" }, 401);
     }
 
-    if (auth.shouldTouchLastUsed) {
-      await recordLastUsed(c, c.env.DB, auth.principal.credentialId, clock.nowIso());
+    if (pat?.shouldTouchLastUsed) {
+      await recordLastUsed(c, c.env.DB, pat.principal.credentialId, clock.nowIso());
     }
 
     const protocolHeader = c.req.header("MCP-Protocol-Version");
@@ -316,8 +322,7 @@ export function registerMcpRoutes(
           db: c.env.DB,
           clock,
           principal: auth.principal,
-          credentialGuard: () =>
-            patWriteGuard(c.env.DB, auth.principal.credentialId, auth.principal.userId, clock.nowIso()),
+          credentialGuard: auth.credentialGuard,
         });
         return c.json(
           jsonRpcResult(id, {

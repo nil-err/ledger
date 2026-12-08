@@ -11,21 +11,21 @@ import { PersonalAccessTokens } from "./pat";
 import { Spaces } from "./spaces";
 
 export type WebEnv = { Bindings: LedgerEnv; Variables: { session: WebSession } };
-type WebContext = Context<WebEnv>;
+export type WebContext = Context<WebEnv>;
 
-function verifyRequestOrigin(c: WebContext) {
+export function verifyRequestOrigin(c: WebContext) {
   if (!c.env.PUBLIC_ORIGIN || c.env.PUBLIC_ORIGIN !== new URL(c.req.url).origin) {
     throw new AuthError(403, "invalid_origin");
   }
 }
 
-function verifySameOriginWrite(c: WebContext) {
+export function verifySameOriginWrite(c: WebContext) {
   verifyRequestOrigin(c);
   if (c.req.header("Origin") !== c.env.PUBLIC_ORIGIN) throw new AuthError(403, "invalid_origin");
   if (c.req.header("Sec-Fetch-Site") !== "same-origin") throw new AuthError(403, "invalid_fetch_site");
 }
 
-async function verifyCsrf(c: WebContext, session: WebSession) {
+export async function verifyCsrf(c: WebContext, session: WebSession) {
   const token = c.req.header("X-CSRF-Token");
   if (!token || !TOKEN_PATTERN.test(token) || !await secretsMatch(session.csrfHash, await hashToken(token))) {
     throw new AuthError(403, "invalid_csrf_token");
@@ -42,6 +42,11 @@ function readCookie(c: WebContext, kind: "login" | "session"): string | undefine
   return value && TOKEN_PATTERN.test(value) ? value : undefined;
 }
 
+export async function readWebSession(c: WebContext, identity: Identity): Promise<WebSession | null> {
+  const token = readCookie(c, "session");
+  return token ? identity.session(token) : null;
+}
+
 function writeCookie(c: WebContext, kind: "login" | "session", value: string, maxAge: number) {
   setCookie(c, cookieName(c, kind), value, {
     httpOnly: true,
@@ -52,7 +57,7 @@ function writeCookie(c: WebContext, kind: "login" | "session", value: string, ma
   });
 }
 
-async function input(c: WebContext): Promise<Record<string, unknown>> {
+export async function input(c: WebContext): Promise<Record<string, unknown>> {
   if (c.req.header("Content-Type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
     throw new AuthError(400, "invalid_json");
   }
@@ -95,8 +100,7 @@ export function registerIdentityRoutes(app: Hono<WebEnv>, { clock, externalOAuth
       if (c.req.header("Authorization")) throw new AuthError(403, "credential_not_allowed");
       const writes = !["GET", "HEAD", "OPTIONS"].includes(c.req.method);
       if (writes) verifySameOriginWrite(c);
-      const token = readCookie(c, "session");
-      const session = token ? await identity(c).session(token) : null;
+      const session = await readWebSession(c, identity(c));
       if (!session) throw new AuthError(401, "session_required");
       if (writes) await verifyCsrf(c, session);
       c.set("session", session);

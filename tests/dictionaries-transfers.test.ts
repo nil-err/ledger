@@ -245,6 +245,7 @@ describe("T5 cumulative migration prefix (0001..0003 + 0005) and schema invarian
       "0001_t1_foundation.sql",
       "0002_t2_identity_spaces.sql",
       "0003_t3_pat.sql",
+      "0004_t4_oauth21.sql",
       "0005_t5_dictionaries_transfers.sql",
     ]);
     expect(await isForeignKeysEnabled(app.db)).toBe(true);
