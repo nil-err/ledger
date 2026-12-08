@@ -7,6 +7,7 @@ import { OAUTH_PROVIDERS } from "./external-oauth";
 import type { OAuthProvider } from "./external-oauth";
 import { AuthError, Identity, LOGIN_LIFETIME, SESSION_LIFETIME } from "./identity";
 import type { WebSession } from "./identity";
+import { PersonalAccessTokens } from "./pat";
 import { Spaces } from "./spaces";
 
 export type WebEnv = { Bindings: LedgerEnv; Variables: { session: WebSession } };
@@ -72,6 +73,7 @@ function callbackUri(origin: string, provider: OAuthProvider): string {
 export function registerIdentityRoutes(app: Hono<WebEnv>, { clock, externalOAuth }: AppDeps) {
   const identity = (c: WebContext) => new Identity(c.env.DB, clock);
   const spaces = (c: WebContext) => new Spaces(c.env.DB, clock, c.get("session"));
+  const tokens = (c: WebContext) => new PersonalAccessTokens(c.env.DB, clock, c.get("session"));
 
   app.use("/api/*", async (c, next) => {
     c.header("Cache-Control", "no-store");
@@ -87,9 +89,10 @@ export function registerIdentityRoutes(app: Hono<WebEnv>, { clock, externalOAuth
     onError: (c) => c.json({ error: "request_too_large" }, 413),
   }));
 
-  for (const path of ["/api/web/*", "/api/admin/*", "/api/spaces/*"]) {
+  for (const path of ["/api/web/*", "/api/admin/*", "/api/spaces/*", "/api/tokens/*"]) {
     app.use(path, async (c, next) => {
       verifyRequestOrigin(c);
+      if (c.req.header("Authorization")) throw new AuthError(403, "credential_not_allowed");
       const writes = !["GET", "HEAD", "OPTIONS"].includes(c.req.method);
       if (writes) verifySameOriginWrite(c);
       const token = readCookie(c, "session");
@@ -116,6 +119,7 @@ export function registerIdentityRoutes(app: Hono<WebEnv>, { clock, externalOAuth
   });
 
   const start = (bootstrap: boolean) => async (c: WebContext) => {
+    if (c.req.header("Authorization")) throw new AuthError(403, "credential_not_allowed");
     verifySameOriginWrite(c);
     const auth = identity(c);
     const sessionToken = readCookie(c, "session");
@@ -226,6 +230,13 @@ export function registerIdentityRoutes(app: Hono<WebEnv>, { clock, externalOAuth
   });
   app.post("/api/spaces/:spaceId/leave", async (c) => {
     await spaces(c).editMember(c.req.param("spaceId"), c.get("session").user.id, null, true);
+    return c.body(null, 204);
+  });
+
+  app.get("/api/tokens", async (c) => c.json({ tokens: await tokens(c).list() }));
+  app.post("/api/tokens", async (c) => c.json(await tokens(c).create(await input(c)), 201));
+  app.delete("/api/tokens/:tokenId", async (c) => {
+    await tokens(c).revoke(c.req.param("tokenId"));
     return c.body(null, 204);
   });
 

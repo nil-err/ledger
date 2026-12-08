@@ -5,6 +5,7 @@ export interface LedgerEnv {
   DB: D1Database;
   ASSETS?: Fetcher;
   PUBLIC_ORIGIN?: string;
+  MCP_ALLOWED_ORIGINS?: string;
   BOOTSTRAP_SECRET?: string;
   OAUTH_GITHUB_ENABLED?: string;
   GITHUB_OAUTH_CLIENT_ID?: string;

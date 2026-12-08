@@ -10,6 +10,7 @@ interface Space {
 
 type Role = "owner" | "member";
 type Provider = "github" | "google";
+type Scope = "ledger:read" | "ledger:write";
 interface Member { user_id: string; display_name: string; role: Role }
 interface Invite {
   id: string;
@@ -18,6 +19,19 @@ interface Invite {
   used_count: number;
   expires_at: string;
   revoked_at: string | null;
+}
+interface PatToken {
+  id: string;
+  name: string;
+  token_prefix: string;
+  scopes: Scope[];
+  expires_at: string | null;
+  last_used_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+}
+interface CreatedPatToken extends PatToken {
+  token: string;
 }
 interface Me {
   user: { id: string; display_name: string; is_admin: boolean };
@@ -57,6 +71,11 @@ const errors = new Map(Object.entries({
   space_changed_or_last_owner: "无法修改此成员。家庭空间必须保留至少一位所有者。",
   space_changed_or_currency_locked: "空间状态已变化或本位币已锁定。请刷新后重试。",
   invite_or_access_changed: "邀请码或成员权限已变化。请刷新后重试。",
+  invalid_pat_name: "请输入 1–120 个字符的令牌名称。",
+  invalid_pat_scopes: "请选择有效的令牌权限范围。",
+  invalid_pat_expiration: "令牌过期时间无效或早于当前时间。",
+  pat_not_found: "未找到该个人访问令牌。",
+  credential_not_allowed: "此接口仅允许通过网页会话访问。",
 }));
 const dateTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
 
@@ -333,6 +352,129 @@ function invitePanel(title: string, path: string, invites: Invite[], household: 
   return panel;
 }
 
+function patPanel(initialTokens: PatToken[]) {
+  const panel = section("个人访问令牌（PAT）", "panel");
+  panel.append(node("p", "用于本地 CLI、脚本或快捷指令通过 Bearer Token 访问无状态 MCP 网关（POST /mcp）。令牌仅绑定当前用户身份，每次调用实时校验空间成员资格。", "muted"));
+
+  const tokenList = node("ul", undefined, "record-list");
+  const generated = node("div", undefined, "generated");
+  generated.hidden = true;
+  generated.setAttribute("role", "status");
+  let revealedTokenId: string | null = null;
+
+  const nameInput = textInput("name", "");
+  nameInput.required = true;
+  nameInput.maxLength = 120;
+  nameInput.placeholder = "例如：本地 CLI / 快捷指令";
+
+  const scopeSelect = node("select");
+  scopeSelect.name = "scope_mode";
+  for (const [value, label] of [
+    ["read_write", "读写（ledger:read, ledger:write）"],
+    ["read_only", "仅读取（ledger:read）"],
+  ] as const) {
+    const option = node("option", label);
+    option.value = value;
+    scopeSelect.append(option);
+  }
+
+  const expirySelect = node("select");
+  expirySelect.name = "expires_in_days";
+  for (const [value, label] of [
+    ["", "长期有效（不过期）"],
+    ["7", "7 天"],
+    ["30", "30 天"],
+    ["90", "90 天"],
+    ["365", "365 天"],
+  ] as const) {
+    const option = node("option", label);
+    option.value = value;
+    expirySelect.append(option);
+  }
+
+  function clearRevealed() {
+    revealedTokenId = null;
+    generated.replaceChildren();
+    generated.hidden = true;
+  }
+
+  function renderList(rows: PatToken[]) {
+    tokenList.replaceChildren();
+    if (!rows.length) tokenList.append(node("li", "暂无个人访问令牌", "muted"));
+    for (const pat of rows) {
+      const row = node("li");
+      const summary = node("div");
+      const status = pat.revoked_at
+        ? "已吊销"
+        : pat.expires_at && Date.parse(pat.expires_at) <= Date.now()
+          ? "已过期"
+          : "生效中";
+      const expiryText = pat.expires_at ? `到期 ${dateTime.format(new Date(pat.expires_at))}` : "长期有效";
+      const lastUsedText = pat.last_used_at ? `最近使用 ${dateTime.format(new Date(pat.last_used_at))}` : "尚未使用";
+      summary.append(
+        node("strong", `${pat.name} · ${status}`),
+        node("span", `${pat.token_prefix}… · ${pat.scopes.join(" / ")} · ${expiryText} · ${lastUsedText}`, "muted detail"),
+      );
+      row.append(summary);
+      if (!pat.revoked_at) {
+        row.append(action("吊销", async () => {
+          if (!window.confirm(`吊销个人访问令牌「${pat.name}」？吊销后下一次请求将立即失效。`)) return;
+          await api("/api/tokens/" + pat.id, "DELETE");
+          if (revealedTokenId === pat.id) clearRevealed();
+          await refreshList();
+          inform("个人访问令牌已吊销。");
+        }, "danger"));
+      }
+      tokenList.append(row);
+    }
+  }
+
+  async function refreshList() {
+    renderList((await api<{ tokens: PatToken[] }>("/api/tokens")).tokens);
+  }
+
+  panel.append(form("创建令牌", [
+    field("令牌名称", nameInput),
+    field("权限范围", scopeSelect),
+    field("有效期", expirySelect),
+  ], async (data) => {
+    const scopeMode = String(data.get("scope_mode"));
+    const scopes: Scope[] = scopeMode === "read_only" ? ["ledger:read"] : ["ledger:read", "ledger:write"];
+    const daysRaw = String(data.get("expires_in_days") ?? "").trim();
+    const payload: Record<string, unknown> = {
+      name: String(data.get("name") ?? "").trim(),
+      scopes,
+      ...(daysRaw ? { expires_in_days: Number(daysRaw) } : {}),
+    };
+    const created = await api<CreatedPatToken>("/api/tokens", "POST", payload);
+    nameInput.value = "";
+    revealedTokenId = created.id;
+    const value = textInput("new_pat", created.token);
+    value.readOnly = true;
+    generated.replaceChildren(
+      field("新个人访问令牌（仅展示一次，离开此页后无法查看）", value),
+      action("复制", async () => {
+        value.select();
+        if (navigator.clipboard) {
+          await navigator.clipboard.writeText(created.token);
+          inform("个人访问令牌已复制。");
+        }
+      }),
+      action("隐藏", async () => {
+        clearRevealed();
+      }),
+    );
+    generated.hidden = false;
+    value.focus();
+    value.select();
+    await refreshList();
+    inform("个人访问令牌已创建。请立即保存明文。");
+  }), generated, tokenList);
+
+  renderList(initialTokens);
+  return panel;
+}
+
 async function renderSettings(view: Me, join: AuthOptions) {
   const selected = view.spaces.find((space) => space.id === selectedId)
     ?? view.spaces.find((space) => space.id === view.default_space_id) ?? view.spaces[0];
@@ -340,10 +482,11 @@ async function renderSettings(view: Me, join: AuthOptions) {
   const base = selected ? "/api/spaces/" + selected.id : "";
   const household = selected?.kind === "household";
   const owner = selected?.role === "owner";
-  const [members, householdInvites, signupInvites] = await Promise.all([
+  const [members, householdInvites, signupInvites, pats] = await Promise.all([
     household ? api<{ members: Member[] }>(base + "/members") : null,
     household && owner ? api<{ invites: Invite[] }>(base + "/invites") : null,
     view.user.is_admin ? api<{ invites: Invite[] }>("/api/admin/invites") : null,
+    api<{ tokens: PatToken[] }>("/api/tokens"),
   ]);
 
   account.replaceChildren(node("span", view.user.display_name), action("退出登录", async () => {
@@ -390,6 +533,7 @@ async function renderSettings(view: Me, join: AuthOptions) {
     if (householdInvites) column.append(invitePanel("家庭空间邀请码", base + "/invites", householdInvites.invites, true));
   }
   if (signupInvites) column.append(invitePanel("注册邀请码", "/api/admin/invites", signupInvites.invites, false));
+  column.append(patPanel(pats.tokens));
   layout.append(sidebar, column);
   content.replaceChildren(node("h2", "空间与成员设置", "page-title"), layout);
 }
