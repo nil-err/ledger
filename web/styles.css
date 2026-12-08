@@ -216,6 +216,15 @@ button.danger { color: var(--error); }
 .refund-list li:first-child { border-top: 0; padding-top: 0; }
 .pager { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .5rem; margin-top: .95rem; padding-top: .75rem; border-top: 1px solid var(--line); }
 
+/* Reimbursements page */
+.reimb-form { display: grid; gap: .75rem; align-items: start; margin-top: .6rem; }
+.reimb-form-row { display: flex; flex-wrap: wrap; align-items: end; gap: .65rem .75rem; }
+.reimb-item-picker { display: grid; gap: .55rem; justify-items: start; }
+.reimb-picker-rows { display: grid; gap: .55rem; width: 100%; }
+.reimb-picker-row { display: flex; flex-wrap: wrap; align-items: end; gap: .55rem .7rem; width: 100%; }
+.reimb-picker-row label:first-child { flex: 1 1 18rem; }
+.reimb-subbox { display: grid; gap: .5rem; padding: .7rem .8rem; border: 1px solid var(--line); border-radius: .3rem; background: var(--bg); width: 100%; }
+
 @media (max-width: 54rem) {
   .overview-grid { grid-template-columns: minmax(0, 1fr); }
 }

@@ -13,6 +13,11 @@ import {
   OVERVIEW_ERRORS,
   type OverviewFilterState,
 } from "./overview";
+import {
+  buildReimbursementsPage,
+  REIMBURSEMENT_ERRORS,
+  type OrderItemCandidate,
+} from "./reimbursements";
 
 interface Space {
   id: string;
@@ -95,6 +100,7 @@ const errors = new Map(Object.entries({
   credential_not_allowed: "此接口仅允许通过网页会话访问。",
   ...DICTIONARY_ERRORS,
   ...OVERVIEW_ERRORS,
+  ...REIMBURSEMENT_ERRORS,
 }));
 const dateTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
 
@@ -104,7 +110,7 @@ class ApiError extends Error {
   }
 }
 
-type ActiveTab = "overview" | "settings";
+type ActiveTab = "overview" | "reimbursements" | "settings";
 
 let me: Me | null = null;
 let selectedId: string | null = null;
@@ -502,6 +508,7 @@ function renderHeaderChrome(view: Me) {
   nav.replaceChildren(
     ...([
       ["overview", "收支总览"],
+      ["reimbursements", "报销管理"],
       ["settings", "设置"],
     ] as const).map(([tab, label]) => {
       const btn = action(label, async () => {
@@ -561,6 +568,49 @@ async function renderOverview(view: Me) {
     accounts: accountData.accounts,
     categoryTree: categoryData.tree,
     filters,
+    deps: {
+      api,
+      inform,
+      onSelectSpace: async (spaceId: string) => {
+        selectedId = spaceId;
+        await reload();
+      },
+    },
+  });
+  content.replaceChildren(page);
+}
+
+async function renderReimbursements(view: Me) {
+  const selected = view.spaces.find((space) => space.id === selectedId)
+    ?? view.spaces.find((space) => space.id === view.default_space_id) ?? view.spaces[0];
+  selectedId = selected?.id ?? null;
+
+  renderHeaderChrome(view);
+
+  if (!selected) {
+    content.replaceChildren(
+      node("h2", "报销单管理", "page-title"),
+      node("p", "当前账号暂无可用空间。", "muted"),
+    );
+    return;
+  }
+
+  const base = "/api/spaces/" + selected.id;
+  const household = selected.kind === "household";
+  const [membersRes, accountData, ledgerData] = await Promise.all([
+    household ? api<{ members: Member[] }>(base + "/members") : null,
+    api<{ accounts: AccountItem[] }>(base + "/accounts?include_archived=false"),
+    api<{ items: OrderItemCandidate[] }>(base + "/ledger?limit=200"),
+  ]);
+
+  const page = await buildReimbursementsPage({
+    spaces: view.spaces,
+    selectedSpace: selected,
+    defaultSpaceId: view.default_space_id,
+    currentUserId: view.user.id,
+    members: membersRes?.members ?? [],
+    accounts: accountData.accounts,
+    orderItemCandidates: ledgerData.items,
     deps: {
       api,
       inform,
@@ -659,6 +709,8 @@ async function reload(message?: string) {
     if (me) {
       if (activeTab === "overview") {
         await renderOverview(me);
+      } else if (activeTab === "reimbursements") {
+        await renderReimbursements(me);
       } else {
         await renderSettings(me, options);
       }

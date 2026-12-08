@@ -20,6 +20,19 @@ import { listTransfers, recordTransfer } from "./transfers";
 import { recordPurchase } from "./purchases";
 import { adjustFrozenAllocation, recordRefund } from "./refunds";
 import { getSpendingSummary, queryLedger } from "./queries";
+import {
+  cancelReimbursement,
+  cancelReimbursementAdjustment,
+  createReimbursement,
+  deleteReimbursement,
+  getReimbursement,
+  listReimbursements,
+  recordReimbursementAdjustment,
+  recordReimbursementPayout,
+  returnReimbursementToDraft,
+  submitReimbursement,
+  updateReimbursement,
+} from "./reimbursements";
 
 type WebContext = Context<WebEnv>;
 
@@ -32,6 +45,31 @@ async function parseJsonObject(c: WebContext): Promise<Record<string, unknown>> 
     throw new AuthError(400, "invalid_json");
   }
   return body as Record<string, unknown>;
+}
+
+async function parseOptionalJsonObject(c: WebContext): Promise<Record<string, unknown>> {
+  const raw = await c.req.text();
+  if (!raw.trim()) return {};
+  if (c.req.header("Content-Type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+    throw new AuthError(400, "invalid_json");
+  }
+  let body: unknown;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    throw new AuthError(400, "invalid_json");
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new AuthError(400, "invalid_json");
+  }
+  return body as Record<string, unknown>;
+}
+
+function assertOnlyOptionalKeys(body: Record<string, unknown>, allowed: readonly string[]): void {
+  const set = new Set(allowed);
+  for (const key of Object.keys(body)) {
+    if (!set.has(key)) throw new AuthError(400, "invalid_arguments");
+  }
 }
 
 function parseIncludeArchivedQuery(value: string | undefined): boolean {
@@ -263,6 +301,9 @@ export function registerLedgerRoutes(app: Hono<WebEnv>, { clock }: AppDeps): voi
         ? { reconcile_status: c.req.query("reconcile_status") }
         : {}),
       ...(excludeNeedsReview !== undefined ? { exclude_needs_review: excludeNeedsReview } : {}),
+      ...(c.req.query("reimbursement_basis") !== undefined
+        ? { reimbursement_basis: c.req.query("reimbursement_basis") }
+        : {}),
       ...(c.req.query("search") !== undefined ? { search: c.req.query("search") } : {}),
       ...(limit !== undefined ? { limit } : {}),
       ...(offset !== undefined ? { offset } : {}),
@@ -300,4 +341,174 @@ export function registerLedgerRoutes(app: Hono<WebEnv>, { clock }: AppDeps): voi
     const result = await getSpendingSummary(actorOf(c), payload);
     return c.json(result);
   });
+
+  app.get("/api/spaces/:spaceId/reimbursements", async (c) => {
+    const spaceId = c.req.param("spaceId");
+    const claimExcessFlagged = parseOptionalBooleanQuery(
+      c.req.query("claim_excess_flagged"),
+      "invalid_claim_excess_flagged",
+    );
+    const limit = parseOptionalIntQuery(c.req.query("limit"), "invalid_limit");
+    const offset = parseOptionalIntQuery(c.req.query("offset"), "invalid_offset");
+    const result = await listReimbursements(actorOf(c), {
+      space_id: spaceId,
+      ...(c.req.query("status") !== undefined ? { status: c.req.query("status") } : {}),
+      ...(c.req.query("claimant_user_id") !== undefined
+        ? { claimant_user_id: c.req.query("claimant_user_id") }
+        : {}),
+      ...(claimExcessFlagged !== undefined ? { claim_excess_flagged: claimExcessFlagged } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+      ...(offset !== undefined ? { offset } : {}),
+    });
+    return c.json(result);
+  });
+
+  app.get("/api/spaces/:spaceId/reimbursements/:reimbursementId", async (c) => {
+    const result = await getReimbursement(
+      actorOf(c),
+      c.req.param("spaceId"),
+      c.req.param("reimbursementId"),
+    );
+    return c.json(result);
+  });
+
+  app.post("/api/spaces/:spaceId/reimbursements", async (c) => {
+    const body = await parseJsonObject(c);
+    const spaceId = c.req.param("spaceId");
+    if (body.space_id !== undefined && body.space_id !== spaceId) {
+      throw new AuthError(400, "invalid_space_id");
+    }
+    const result = await createReimbursement(actorOf(c), { ...body, space_id: spaceId });
+    return c.json(result, 201);
+  });
+
+  app.patch("/api/spaces/:spaceId/reimbursements/:reimbursementId", async (c) => {
+    const body = await parseJsonObject(c);
+    const spaceId = c.req.param("spaceId");
+    const reimbursementId = c.req.param("reimbursementId");
+    if (body.space_id !== undefined && body.space_id !== spaceId) {
+      throw new AuthError(400, "invalid_space_id");
+    }
+    if (body.reimbursement_id !== undefined && body.reimbursement_id !== reimbursementId) {
+      throw new AuthError(400, "invalid_reimbursement_id");
+    }
+    const result = await updateReimbursement(actorOf(c), reimbursementId, {
+      ...body,
+      space_id: spaceId,
+    });
+    return c.json(result);
+  });
+
+  app.delete("/api/spaces/:spaceId/reimbursements/:reimbursementId", async (c) => {
+    const expectedVersion = parseOptionalIntQuery(
+      c.req.query("expected_version"),
+      "invalid_expected_version",
+    );
+    const result = await deleteReimbursement(
+      actorOf(c),
+      c.req.param("spaceId"),
+      c.req.param("reimbursementId"),
+      expectedVersion,
+    );
+    if (result.audit_retained) {
+      return c.json(result, 200);
+    }
+    return c.body(null, 204);
+  });
+
+  app.post("/api/spaces/:spaceId/reimbursements/:reimbursementId/cancel", async (c) => {
+    const body = await parseOptionalJsonObject(c);
+    assertOnlyOptionalKeys(body, ["expected_version"]);
+    const result = await cancelReimbursement(
+      actorOf(c),
+      c.req.param("spaceId"),
+      c.req.param("reimbursementId"),
+      body.expected_version,
+    );
+    return c.json(result);
+  });
+
+  app.post("/api/spaces/:spaceId/reimbursements/:reimbursementId/submit", async (c) => {
+    const body = await parseOptionalJsonObject(c);
+    assertOnlyOptionalKeys(body, ["expected_version"]);
+    const result = await submitReimbursement(
+      actorOf(c),
+      c.req.param("spaceId"),
+      c.req.param("reimbursementId"),
+      body.expected_version,
+    );
+    return c.json(result);
+  });
+
+  app.post("/api/spaces/:spaceId/reimbursements/:reimbursementId/return-to-draft", async (c) => {
+    const body = await parseOptionalJsonObject(c);
+    assertOnlyOptionalKeys(body, ["expected_version"]);
+    const result = await returnReimbursementToDraft(
+      actorOf(c),
+      c.req.param("spaceId"),
+      c.req.param("reimbursementId"),
+      body.expected_version,
+    );
+    return c.json(result);
+  });
+
+  app.post("/api/spaces/:spaceId/reimbursements/:reimbursementId/payouts", async (c) => {
+    const body = await parseJsonObject(c);
+    const spaceId = c.req.param("spaceId");
+    const reimbursementId = c.req.param("reimbursementId");
+    const headerKey = c.req.header("Idempotency-Key")?.trim();
+    if (headerKey) {
+      if (body.idempotency_key !== undefined && body.idempotency_key !== headerKey) {
+        throw new AuthError(400, "invalid_idempotency_key");
+      }
+      if (body.idempotency_key === undefined) {
+        body.idempotency_key = headerKey;
+      }
+    }
+    if (body.space_id !== undefined && body.space_id !== spaceId) {
+      throw new AuthError(400, "invalid_space_id");
+    }
+    if (body.reimbursement_id !== undefined && body.reimbursement_id !== reimbursementId) {
+      throw new AuthError(400, "invalid_reimbursement_id");
+    }
+    const result = await recordReimbursementPayout(actorOf(c), {
+      ...body,
+      space_id: spaceId,
+      reimbursement_id: reimbursementId,
+    });
+    return c.json(result, result.idempotent_replay ? 200 : 201);
+  });
+
+  app.post("/api/spaces/:spaceId/reimbursements/:reimbursementId/adjustments", async (c) => {
+    const body = await parseJsonObject(c);
+    const spaceId = c.req.param("spaceId");
+    const reimbursementId = c.req.param("reimbursementId");
+    if (body.space_id !== undefined && body.space_id !== spaceId) {
+      throw new AuthError(400, "invalid_space_id");
+    }
+    if (body.reimbursement_id !== undefined && body.reimbursement_id !== reimbursementId) {
+      throw new AuthError(400, "invalid_reimbursement_id");
+    }
+    const result = await recordReimbursementAdjustment(actorOf(c), {
+      ...body,
+      space_id: spaceId,
+      reimbursement_id: reimbursementId,
+    });
+    return c.json(result, 201);
+  });
+
+  app.post(
+    "/api/spaces/:spaceId/reimbursements/:reimbursementId/adjustments/:adjustmentId/cancel",
+    async (c) => {
+      const body = await parseOptionalJsonObject(c);
+      assertOnlyOptionalKeys(body, ["expected_version"]);
+      const result = await cancelReimbursementAdjustment(actorOf(c), {
+        space_id: c.req.param("spaceId"),
+        reimbursement_id: c.req.param("reimbursementId"),
+        adjustment_id: c.req.param("adjustmentId"),
+        ...(body.expected_version !== undefined ? { expected_version: body.expected_version } : {}),
+      });
+      return c.json(result);
+    },
+  );
 }

@@ -23,6 +23,10 @@ import {
   queryLedgerInputSchema,
   spendingSummaryInputSchema,
 } from "../../ledger/queries";
+import {
+  manageReimbursement,
+  manageReimbursementInputSchema,
+} from "../../ledger/reimbursements";
 import type { McpToolContext, McpToolDefinition, McpToolRegistry } from "../types";
 
 const DICTIONARY_ACTIONS = [
@@ -526,5 +530,21 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
       openWorldHint: false,
     },
     execute: (args, ctx) => getSpendingSummary(toActorContext(ctx), args),
+  });
+  registry.register({
+    name: "manage_reimbursement",
+    title: "Manage Reimbursement",
+    description:
+      "Create, edit, delete, submit, return to draft, query, record partial/split payouts (with cash + reserved next_claim_offset atomic application), and record/cancel over-reimbursement adjustments (cash_return or next_claim_offset) within an active Space.",
+    requiredScope: (args) =>
+      args.action === "list" || args.action === "get" ? "ledger:read" : "ledger:write",
+    inputSchema: manageReimbursementInputSchema,
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    execute: (args, ctx) => manageReimbursement(toActorContext(ctx), args),
   });
 }
