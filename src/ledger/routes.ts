@@ -17,6 +17,7 @@ import {
   type ActorContext,
 } from "./dictionaries";
 import { listTransfers, recordTransfer } from "./transfers";
+import { recordPurchase } from "./purchases";
 
 type WebContext = Context<WebEnv>;
 
@@ -160,5 +161,15 @@ export function registerLedgerRoutes(app: Hono<WebEnv>, { clock }: AppDeps): voi
       },
       recorded.idempotent_replay ? 200 : 201,
     );
+  });
+
+  app.post("/api/spaces/:spaceId/purchases", async (c) => {
+    const body = await parseJsonObject(c);
+    const spaceId = c.req.param("spaceId");
+    if (body.space_id !== undefined && body.space_id !== spaceId) {
+      throw new AuthError(400, "invalid_space_id");
+    }
+    const recorded = await recordPurchase(actorOf(c), { ...body, space_id: spaceId });
+    return c.json(recorded, recorded.idempotent_replay ? 200 : 201);
   });
 }
