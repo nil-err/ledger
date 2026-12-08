@@ -18,6 +18,7 @@ import {
 } from "./dictionaries";
 import { listTransfers, recordTransfer } from "./transfers";
 import { recordPurchase } from "./purchases";
+import { adjustFrozenAllocation, recordRefund } from "./refunds";
 
 type WebContext = Context<WebEnv>;
 
@@ -166,10 +167,56 @@ export function registerLedgerRoutes(app: Hono<WebEnv>, { clock }: AppDeps): voi
   app.post("/api/spaces/:spaceId/purchases", async (c) => {
     const body = await parseJsonObject(c);
     const spaceId = c.req.param("spaceId");
+    const headerKey = c.req.header("Idempotency-Key")?.trim();
+    if (headerKey) {
+      if (body.idempotency_key !== undefined && body.idempotency_key !== headerKey) {
+        throw new AuthError(400, "invalid_idempotency_key");
+      }
+      if (body.idempotency_key === undefined) {
+        body.idempotency_key = headerKey;
+      }
+    }
     if (body.space_id !== undefined && body.space_id !== spaceId) {
       throw new AuthError(400, "invalid_space_id");
     }
     const recorded = await recordPurchase(actorOf(c), { ...body, space_id: spaceId });
     return c.json(recorded, recorded.idempotent_replay ? 200 : 201);
+  });
+
+  app.post("/api/spaces/:spaceId/refunds", async (c) => {
+    const body = await parseJsonObject(c);
+    const spaceId = c.req.param("spaceId");
+    const headerKey = c.req.header("Idempotency-Key")?.trim();
+    if (headerKey) {
+      if (body.idempotency_key !== undefined && body.idempotency_key !== headerKey) {
+        throw new AuthError(400, "invalid_idempotency_key");
+      }
+      if (body.idempotency_key === undefined) {
+        body.idempotency_key = headerKey;
+      }
+    }
+    if (body.space_id !== undefined && body.space_id !== spaceId) {
+      throw new AuthError(400, "invalid_space_id");
+    }
+    const recorded = await recordRefund(actorOf(c), { ...body, space_id: spaceId });
+    return c.json(recorded, recorded.idempotent_replay ? 200 : 201);
+  });
+
+  app.post("/api/spaces/:spaceId/order-items/:orderItemId/allocation-adjustments", async (c) => {
+    const body = await parseJsonObject(c);
+    const spaceId = c.req.param("spaceId");
+    const orderItemId = c.req.param("orderItemId");
+    if (body.space_id !== undefined && body.space_id !== spaceId) {
+      throw new AuthError(400, "invalid_space_id");
+    }
+    if (body.order_item_id !== undefined && body.order_item_id !== orderItemId) {
+      throw new AuthError(400, "invalid_order_item_id");
+    }
+    const adjusted = await adjustFrozenAllocation(actorOf(c), {
+      ...body,
+      space_id: spaceId,
+      order_item_id: orderItemId,
+    });
+    return c.json(adjusted, 201);
   });
 }

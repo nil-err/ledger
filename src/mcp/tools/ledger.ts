@@ -16,6 +16,7 @@ import {
 } from "../../ledger/dictionaries";
 import { listTransfers, recordTransfer, TRANSFER_TYPES } from "../../ledger/transfers";
 import { purchaseInputSchema, recordPurchase } from "../../ledger/purchases";
+import { recordRefund, refundInputSchema } from "../../ledger/refunds";
 import type { McpToolContext, McpToolDefinition, McpToolRegistry } from "../types";
 
 const DICTIONARY_ACTIONS = [
@@ -463,7 +464,8 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
   registry.register({
     name: "record_purchase",
     title: "Record Purchase",
-    description: "Record one Payment, one Order, and at least one Order Item atomically. All amounts and ratios use currency minor units. Supply an idempotency key to safely retry a command.",
+    description:
+      "Record a single or combined-checkout Payment, Order, and Order Items atomically. Reuses an existing Payment in-place when external_payment_no matches within the Space and Payment Channel, deterministically reallocating unfrozen Order Items. All amounts and ratios use currency minor units.",
     requiredScope: "ledger:write",
     inputSchema: purchaseInputSchema,
     annotations: {
@@ -473,5 +475,20 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
       openWorldHint: false,
     },
     execute: (args, ctx) => recordPurchase(toActorContext(ctx), args),
+  });
+  registry.register({
+    name: "record_refund",
+    title: "Record Refund",
+    description:
+      "Record a full or partial Order Item Refund atomically with command-level idempotency. Enforces the Order currency refund cap, computes Space Base Currency principal via anchor residual-pool cumulative difference, records explicit FX gain/loss, and freezes the Order Item's allocation.",
+    requiredScope: "ledger:write",
+    inputSchema: refundInputSchema,
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    execute: (args, ctx) => recordRefund(toActorContext(ctx), args),
   });
 }
