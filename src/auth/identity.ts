@@ -42,9 +42,13 @@ function csrfFor(token: string): Promise<string> {
 export const LIVE_WEB_SESSION = `FROM web_sessions ws JOIN users u ON u.id = ws.user_id
   WHERE ws.revoked_at IS NULL AND ws.expires_at > ? AND ws.token_version = u.token_version`;
 
-export async function guardedBatch(db: D1Database, statements: D1PreparedStatement[], failure: AuthError) {
+export async function guardedBatch(
+  db: D1Database,
+  statements: D1PreparedStatement[],
+  failure: AuthError,
+): Promise<D1Result[]> {
   try {
-    await db.batch(statements);
+    return await db.batch(statements);
   } catch (error) {
     if (isBatchGuardConflictError(error)) throw failure;
     throw error;

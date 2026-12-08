@@ -83,7 +83,7 @@ describe("GET /healthz and static console shell", () => {
   it("does not allow static assets to swallow reserved API/MCP/OAuth routes", async () => {
     const seam = await createTestSeam({ upToPrefix: "0001" });
 
-    for (const path of ["/api/not-implemented", "/mcp", "/oauth/authorize", "/.well-known/oauth-protected-resource"]) {
+    for (const path of ["/api/not-implemented", "/mcp/not-implemented", "/oauth/authorize", "/.well-known/oauth-protected-resource"]) {
       const res = await seam.fetch(path);
       expect(res.status).toBe(404);
       expect(res.headers.get("content-type")).toContain("application/json");

@@ -3,6 +3,7 @@ import type { AppDeps } from "./env";
 import { AuthError } from "./auth/identity";
 import { ProviderOAuth } from "./auth/external-oauth";
 import { registerIdentityRoutes, type WebEnv } from "./auth/routes";
+import { registerMcpRoutes } from "./mcp/gateway";
 import { SystemClock } from "./platform/clock";
 
 const FALLBACK_SHELL_HTML = `<!doctype html>
@@ -92,6 +93,7 @@ export function createApp(partialDeps: Partial<AppDeps> = {}): Hono<WebEnv> {
     return c.json({ error: "internal_error" }, 500);
   });
   registerIdentityRoutes(app, deps);
+  registerMcpRoutes(app, deps);
 
   app.all("*", async (c) => {
     const pathname = new URL(c.req.url).pathname;

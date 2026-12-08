@@ -5,10 +5,10 @@ import { hashToken, randomToken } from "./crypto";
 import { AuthError, guardedBatch, LIVE_WEB_SESSION } from "./identity";
 import type { WebSession } from "./identity";
 
-type SpaceRole = "owner" | "member";
+export type SpaceRole = "owner" | "member";
 type Input = Record<string, unknown>;
 
-interface Space {
+export interface Space {
   id: string;
   kind: "personal" | "household";
   name: string;
@@ -16,6 +16,17 @@ interface Space {
   base_currency: string;
   base_currency_locked: number;
   role: SpaceRole;
+}
+
+export interface UserSpaceSummary {
+  space_id: string;
+  name: string;
+  kind: "personal" | "household";
+  role: SpaceRole;
+  base_currency: string;
+  base_currency_locked: boolean;
+  timezone: string;
+  is_default: boolean;
 }
 
 const SPACE_MEMBERSHIP = `FROM spaces s JOIN space_members sm ON sm.space_id = s.id
@@ -26,6 +37,88 @@ export function spaceWriteGuard(db: D1Database, spaceId: string, userId: string,
   role: SpaceRole | null = null, kind: Space["kind"] | null = null): D1PreparedStatement {
   return batchGuardStatement(db, `EXISTS (SELECT 1 ${SPACE_MEMBERSHIP})`,
     [spaceId, userId, role, role, kind, kind]);
+}
+
+export async function listActiveSpacesForUser(
+  db: D1Database,
+  userId: string,
+): Promise<{ defaultSpaceId: string | null; spaces: UserSpaceSummary[] }> {
+  const { results } = await db
+    .prepare(
+      `SELECT s.id, s.kind, s.name, s.timezone, s.base_currency,
+              s.base_currency_locked, sm.role, u.default_space_id
+       FROM space_members sm
+       JOIN spaces s ON s.id = sm.space_id
+       JOIN users u ON u.id = sm.user_id
+       WHERE sm.user_id = ? AND s.status = 'active'
+       ORDER BY s.kind DESC, s.created_at, s.id`,
+    )
+    .bind(userId)
+    .all<Space & { default_space_id: string | null }>();
+
+  const rawDefault = results[0]?.default_space_id ?? null;
+  const activeDefault = results.some((row) => row.id === rawDefault) ? rawDefault : null;
+  const spaces: UserSpaceSummary[] = results.map((row) => ({
+    space_id: row.id,
+    name: row.name,
+    kind: row.kind,
+    role: row.role,
+    base_currency: row.base_currency,
+    base_currency_locked: row.base_currency_locked === 1,
+    timezone: row.timezone,
+    is_default: row.id === activeDefault,
+  }));
+
+  return { defaultSpaceId: activeDefault, spaces };
+}
+
+export async function setDefaultSpaceForUser(
+  db: D1Database,
+  clock: ClockPort,
+  userId: string,
+  spaceId: string,
+  credentialGuard: D1PreparedStatement,
+): Promise<UserSpaceSummary> {
+  const access = await db
+    .prepare("SELECT 1 " + SPACE_MEMBERSHIP)
+    .bind(spaceId, userId, null, null, null, null)
+    .first();
+  if (access === null) throw new AuthError(403, "space_access_required");
+
+  const nowIso = clock.nowIso();
+  const batchResults = await guardedBatch(
+    db,
+    [
+      credentialGuard,
+      spaceWriteGuard(db, spaceId, userId),
+      db
+        .prepare("UPDATE users SET default_space_id = ?, updated_at = ? WHERE id = ?")
+        .bind(spaceId, nowIso, userId),
+      db
+        .prepare(
+          `SELECT s.id, s.kind, s.name, s.timezone, s.base_currency,
+                  s.base_currency_locked, sm.role
+           FROM spaces s
+           JOIN space_members sm ON sm.space_id = s.id
+           WHERE s.id = ? AND sm.user_id = ? AND s.status = 'active'`,
+        )
+        .bind(spaceId, userId),
+    ],
+    new AuthError(409, "space_access_changed"),
+  );
+
+  const row = batchResults[3]?.results[0] as Space | undefined;
+  if (!row) throw new AuthError(409, "space_access_changed");
+  return {
+    space_id: row.id,
+    name: row.name,
+    kind: row.kind,
+    role: row.role,
+    base_currency: row.base_currency,
+    base_currency_locked: row.base_currency_locked === 1,
+    timezone: row.timezone,
+    is_default: true,
+  };
 }
 
 function spaceSettings(input: Input, create = false) {
