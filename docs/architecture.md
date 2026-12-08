@@ -89,7 +89,7 @@ flowchart TB
 ### 2.2 准入、MCP OAuth 2.1（RFC 8707 / 9728）与 DCR 防滥用
 
 1. **首启初始化（部署者密钥门禁）与邀请码原子核销**：
-   - **首启初始化**：必须校验请求携带的部署环境变量 `BOOTSTRAP_SECRET`（恒定时间比对，拒绝未授权首启），校验通过后才使用单例表 `system_state(singleton = 1)` 作为原子锁，在单次 `db.batch()` 内同时写入 `system_state(1)`、首位管理员 **User**、其 **Personal Space** 与 **Membership**；并发或二次初始化因主键冲突整批回滚。首启成功后该入口永久关闭，推荐部署者在完成初始化后立即移除 `BOOTSTRAP_SECRET`。
+   - **首启初始化**：必须校验请求携带的部署环境变量 `BOOTSTRAP_SECRET`（恒定时间比对，拒绝未授权首启），校验通过后才使用单例表 `system_state(singleton = 1)` 作为原子锁，在单次 `db.batch()` 内同时写入 `system_state(1)`、首位管理员 **User**、其 **Personal Space** 与 **Membership**；引导密钥授权一次浏览器绑定的外部登录。回调在首启批内同时创建第三方身份和 Web Session。并发或二次初始化由 `_batch_guard` 与单例主键阻止。首启成功后该入口永久关闭，推荐部署者在完成初始化后立即移除 `BOOTSTRAP_SECRET`。
    - **邀请码原子核销**：所有注册写入（邀请码递增 + 目标空间活跃校验 + 用户 + Identity + 个人空间 + 家庭空间成员 + 核销日志）必须在**同一次 `db.batch()`** 内按以下顺序完成：
      1. 条件递增并打本次唯一 `attempt_token`：
         `UPDATE invite_codes SET used_count = used_count + 1, last_write_token = :attempt_token WHERE id = :id AND revoked_at IS NULL AND expires_at > :now AND used_count < max_uses;`
@@ -145,10 +145,10 @@ flowchart TB
 
 - **MCP `Origin` 校验**：`/mcp` 按 MCP Streamable HTTP Transport 规范校验 `Origin` 头；允许无 `Origin` 的非浏览器原生客户端；若携带 `Origin` 但不在受信任白名单（`PUBLIC_ORIGIN` 及显式配置的受信任客户端源）内则拒绝 `403`。
 - **Web Session 全路径 CSRF 防护（含 `/api/web/*`、`/api/admin/*`、`/oauth/authorize` 表单提交）**：
-  - Session Cookie 固定为 `HttpOnly; Secure; SameSite=Lax; Path=/`。
+  - Session Cookie 使用 `HttpOnly; SameSite=Lax; Path=/`，在 HTTPS 下额外使用 `Secure` 和 `__Host-` 前缀。
   - 所有 Web Session 状态变更请求（`POST`/`PUT`/`PATCH`/`DELETE`）必须同时通过以下三条独立校验（独立规则、禁止混写）：
     1. **Origin 精确匹配**：必须携带 `Origin` 请求头且 `Origin === PUBLIC_ORIGIN`；
-    2. **Fetch Metadata 校验**：若请求携带 `Sec-Fetch-Site`，其值必须严格等于 `same-origin`；
+    2. **Fetch Metadata 校验**：必须携带 `Sec-Fetch-Site`，其值必须严格等于 `same-origin`；
     3. **会话绑定 CSRF Token**：请求头 `X-CSRF-Token` 的哈希必须匹配当前有效 `web_sessions.csrf_token_hash`。
   - 集成测试必须同时覆盖 `/api/web/*` 与 `/api/admin/*` 的跨源/缺 CSRF 拒绝用例。
 - **外部 IdP 登录回调防重放**：发起 GitHub / Google 登录前在 D1 `oauth_login_states` 写入 10 分钟有效的 `state_hash`、PKCE `pkce_verifier` 及（Google OIDC）`nonce_hash`，并绑定短时 `HttpOnly; Secure; SameSite=Lax` Cookie；回调时在单次原子提交中以 `used_attempt_id` + `_batch_guard` 一次性消耗 `state_hash` 并校验 OIDC `id_token` 的 `nonce`、`iss`、`aud`、`exp`。
@@ -191,7 +191,8 @@ CREATE TABLE users (
   default_space_id TEXT,                                 -- 指向 spaces(id)，首启/注册同批回填
   token_version INTEGER NOT NULL DEFAULT 1 CHECK (token_version >= 1),
   created_at TEXT NOT NULL CHECK (created_at LIKE '%Z'),
-  updated_at TEXT NOT NULL CHECK (updated_at LIKE '%Z')
+  updated_at TEXT NOT NULL CHECK (updated_at LIKE '%Z'),
+  FOREIGN KEY (default_space_id, id) REFERENCES space_members(space_id, user_id) ON DELETE RESTRICT
 ) STRICT;
 
 CREATE TABLE user_identities (
@@ -253,6 +254,7 @@ CREATE TABLE oauth_login_states (
   nonce_hash TEXT,                                       -- Google OIDC 必填
   pkce_verifier TEXT NOT NULL,
   cookie_binding_hash TEXT NOT NULL,
+  bootstrap INTEGER NOT NULL DEFAULT 0 CHECK (bootstrap IN (0, 1)),
   invite_code_hash TEXT,
   return_to TEXT NOT NULL DEFAULT '/',
   expires_at TEXT NOT NULL CHECK (expires_at LIKE '%Z'),
@@ -266,6 +268,7 @@ CREATE TABLE web_sessions (
   token_hash TEXT NOT NULL UNIQUE,
   csrf_token_hash TEXT NOT NULL,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  token_version INTEGER NOT NULL CHECK (token_version >= 1),
   expires_at TEXT NOT NULL CHECK (expires_at LIKE '%Z'),
   revoked_at TEXT CHECK (revoked_at IS NULL OR revoked_at LIKE '%Z'),
   created_at TEXT NOT NULL CHECK (created_at LIKE '%Z')
@@ -1143,7 +1146,7 @@ stateDiagram-v2
   3. GC Worker 通过 `claim_token` + `leased_until` 租约领取到期任务（处理中崩溃超租约可被安全重领；超 `max_attempts` 进入 `dead_letter` 触发告警并支持管理员手工重试），扫描超期 `finalizing` 原子置 `expired` 后幂等清理暂存键与未发布定稿键，且**绝不删除普通运行期处于 `status = 'active'` 的定稿键**。针对 R2 `CopyObject` 源条件检查与目标提交非原子可能引发的极罕见迟到写入：
      - **普通超期 `finalizing` 回收**：首次删除完成后不立即丢弃追踪，自动追加一条带延迟 `not_before_at = now + 15m` 的 `reason = 'verify_delete'` 二次确认删除任务，再次对未发布 `final_r2_key`（前提仍为 `files.status != 'active'`）执行幂等 `DELETE`；
      - **空间解散前缀复扫**：在全部 `pending` / `finalizing` 排空、所有 `file_gc_jobs` 均为 `done` 且超过 `drain_after` 后，**在执行最终 D1 删除前**对 R2 执行一次 `prefix = "spaces/{space_id}/"` 列举复扫；若发现任何迟到对象即继续入队删除并复扫，直至前缀列表为空且超过最大在途窗口。
-  4. 前缀复扫确认全空后，按严格逆 FK 序清理数据库（含过期 `upload_tickets`、`file_gc_jobs`、`invite_code_redemptions`、`invite_codes`、`space_members`，并将 `users.default_space_id = :space_id` 的用户安全回退至其 **Personal Space**，最后删除 `spaces`）。
+  4. 前缀复扫确认全空后，按严格逆 FK 序清理数据库（含过期 `upload_tickets`、`file_gc_jobs`、`invite_code_redemptions`、`invite_codes`）。将 `users.default_space_id = :space_id` 的用户回退至其 **Personal Space**，然后删除 `space_members` 和 `spaces`。
 
 ---
 

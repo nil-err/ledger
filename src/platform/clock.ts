@@ -57,7 +57,7 @@ export function assertValidCalendarDate(value: string, fieldName = "date"): Cale
 }
 
 export function isValidIanaTimeZone(timeZone: string): boolean {
-  if (typeof timeZone !== "string" || timeZone.trim() !== timeZone || timeZone.length === 0) {
+  if (typeof timeZone !== "string" || timeZone.trim() !== timeZone || timeZone.length === 0 || /^[+-]/.test(timeZone)) {
     return false;
   }
   try {

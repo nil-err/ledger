@@ -1,5 +1,8 @@
 import { Hono } from "hono";
-import type { AppDeps, LedgerEnv } from "./env";
+import type { AppDeps } from "./env";
+import { AuthError } from "./auth/identity";
+import { ProviderOAuth } from "./auth/external-oauth";
+import { registerIdentityRoutes, type WebEnv } from "./auth/routes";
 import { SystemClock } from "./platform/clock";
 
 const FALLBACK_SHELL_HTML = `<!doctype html>
@@ -31,12 +34,14 @@ function isReservedWorkerPath(pathname: string): boolean {
   return RESERVED_NON_ASSET_PREFIXES.some((prefix) => pathname.startsWith(prefix));
 }
 
-export function createApp(partialDeps: Partial<AppDeps> = {}): Hono<{ Bindings: LedgerEnv }> {
+export function createApp(partialDeps: Partial<AppDeps> = {}): Hono<WebEnv> {
+  const clock = partialDeps.clock ?? new SystemClock();
   const deps: AppDeps = {
-    clock: partialDeps.clock ?? new SystemClock(),
+    clock,
+    externalOAuth: partialDeps.externalOAuth ?? new ProviderOAuth(clock),
   };
 
-  const app = new Hono<{ Bindings: LedgerEnv }>();
+  const app = new Hono<WebEnv>();
 
   app.get("/healthz", async (c) => {
     const timestamp = deps.clock.nowIso();
@@ -81,6 +86,12 @@ export function createApp(partialDeps: Partial<AppDeps> = {}): Hono<{ Bindings: 
       );
     }
   });
+
+  app.onError((error, c) => {
+    if (error instanceof AuthError) return c.json({ error: error.code }, error.status);
+    return c.json({ error: "internal_error" }, 500);
+  });
+  registerIdentityRoutes(app, deps);
 
   app.all("*", async (c) => {
     const pathname = new URL(c.req.url).pathname;

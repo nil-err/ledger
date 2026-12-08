@@ -3,72 +3,26 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Ledger · 个人与家庭台账控制台</title>
+    <meta name="referrer" content="no-referrer" />
+    <title>Ledger · 空间设置</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <div class="shell">
       <header class="topbar">
-        <div class="brand">
-          <span class="brand-mark" aria-hidden="true">L</span>
-          <div>
-            <h1>Ledger</h1>
-            <p class="subtitle">Space-first 台账、报销、固定资产与消耗品控制台</p>
-          </div>
-        </div>
-        <div class="status-pill" id="health-pill" data-state="checking" aria-live="polite">
-          <span class="status-dot" aria-hidden="true"></span>
-          <span id="health-text">正在检测服务状态…</span>
-        </div>
+        <h1>Ledger<span>.</span></h1>
+        <div id="account" class="actions"></div>
       </header>
 
-      <main class="content">
-        <section class="card hero">
-          <h2>极简 Web 看板骨架已就绪</h2>
-          <p>
-            主交互面向 AI Agent（无状态 Streamable HTTP MCP），Web 看板将按垂直切片逐步开放以下页面：
-          </p>
-          <ul class="roadmap-grid">
-            <li>
-              <strong>收支总览与筛选</strong>
-              <span>本位币净支出、二级分类占比、汇差单列与报销口径切换</span>
-            </li>
-            <li>
-              <strong>待核对队列</strong>
-              <span>分摊差额、估算明细、超额报销与草稿导入批次审核</span>
-            </li>
-            <li>
-              <strong>报销与附件直传</strong>
-              <span>报销单状态流转、部分打款、冲抵与 R2 Presigned 发票直传</span>
-            </li>
-            <li>
-              <strong>固定资产与消耗品</strong>
-              <span>保修、日均持有成本、未开封库存与预计耗尽周期</span>
-            </li>
-            <li>
-              <strong>空间与系统设置</strong>
-              <span>Personal / Household Space、成员邀请、账户分类字典与 PAT</span>
-            </li>
-          </ul>
-        </section>
-
-        <section class="card meta">
-          <dl class="meta-list">
-            <div>
-              <dt>健康检查端点</dt>
-              <dd><code>GET /healthz</code></dd>
-            </div>
-            <div>
-              <dt>数据库状态</dt>
-              <dd id="health-db">—</dd>
-            </div>
-            <div>
-              <dt>最近检查时间（UTC）</dt>
-              <dd id="health-ts">—</dd>
-            </div>
-          </dl>
-        </section>
+      <p id="notice" role="status" aria-live="polite"></p>
+      <main id="content" aria-busy="true">
+        <p>正在读取设置…</p>
       </main>
+
+      <footer>
+        <span id="health-text">正在检测服务状态…</span>
+        <a href="/healthz">GET /healthz</a>
+      </footer>
     </div>
     <script type="module" src="./main.ts"></script>
   </body>

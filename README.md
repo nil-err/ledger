@@ -4,7 +4,15 @@ Personal and household multi-tenant ledger, reimbursement, fixed asset, and cons
 
 ## Status
 
-Early specification & architecture review phase — domain model, ADRs, and technical architecture blueprint are under review ahead of phased vertical-slice implementation.
+The Web console supports administrator setup, invite-only sign-up, GitHub or Google sign-in, and Personal and Household Space settings.
+
+## Web console setup
+
+1. Use the sanitized Wrangler and secret templates to configure the Worker. Set `PUBLIC_ORIGIN` to the exact browser origin, with no trailing slash, for example `https://ledger.example.com`.
+2. Apply the D1 migrations to the intended environment. For a local check, run `pnpm exec wrangler d1 migrations apply DB --local --config wrangler.test.jsonc`.
+3. Enable one or both providers with `OAUTH_GITHUB_ENABLED=true` or `OAUTH_GOOGLE_ENABLED=true`. Configure the matching `*_OAUTH_CLIENT_ID` and `*_OAUTH_CLIENT_SECRET`. Register the exact callback URL with each provider, for example `https://ledger.example.com/oauth/external/github/callback` or `https://ledger.example.com/oauth/external/google/callback`.
+4. Set a random `BOOTSTRAP_SECRET` in the Worker environment. Open the console, enter the secret, and complete provider sign-in to create the administrator. Remove the bootstrap secret after setup.
+5. In **注册邀请码**, generate a code for registration. Household Space Owners can also issue codes from their space settings. Share the code displayed at creation. New users enter it when signing in, and registered users can redeem a Household Space code from their settings.
 
 ## Core Capabilities
 
