@@ -53,7 +53,7 @@ function credentials(env: LedgerEnv, provider: OAuthProvider) {
 }
 
 async function providerJson(url: string, options: RequestInit = {}): Promise<Record<string, unknown>> {
-  const response = await fetch(url, { ...options, redirect: "error", signal: AbortSignal.timeout(10_000) });
+  const response = await fetch(url, { ...options, redirect: "manual", signal: AbortSignal.timeout(10_000) });
   if (!response.ok) throw new Error("OAuth provider rejected the request");
   return response.json();
 }
@@ -127,7 +127,10 @@ export class ProviderOAuth implements ExternalOAuthPort {
 
     const tokens = await providerJson(ENDPOINTS[provider].token, {
       method: "POST",
-      headers: { Accept: "application/json" },
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "ledger",
+      },
       body: new URLSearchParams({
         client_id: config.clientId,
         client_secret: config.clientSecret,
@@ -157,7 +160,7 @@ export class ProviderOAuth implements ExternalOAuthPort {
     }
     return {
       subject: String(user.id),
-      displayName: typeof user.name === "string" ? user.name : user.login,
+      displayName: typeof user.name === "string" && user.name.trim() ? user.name.trim() : user.login,
       nonce: null,
     };
   }
