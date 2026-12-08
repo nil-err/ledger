@@ -17,6 +17,12 @@ import {
 import { listTransfers, recordTransfer, TRANSFER_TYPES } from "../../ledger/transfers";
 import { purchaseInputSchema, recordPurchase } from "../../ledger/purchases";
 import { recordRefund, refundInputSchema } from "../../ledger/refunds";
+import {
+  getSpendingSummary,
+  queryLedger,
+  queryLedgerInputSchema,
+  spendingSummaryInputSchema,
+} from "../../ledger/queries";
 import type { McpToolContext, McpToolDefinition, McpToolRegistry } from "../types";
 
 const DICTIONARY_ACTIONS = [
@@ -490,5 +496,35 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
       openWorldHint: false,
     },
     execute: (args, ctx) => recordRefund(toActorContext(ctx), args),
+  });
+  registry.register({
+    name: "query_ledger",
+    title: "Query Ledger",
+    description:
+      "Query Order Items within an active Space with multi-dimensional filters (date range on paid_on, Category with level-1 auto-expanding level-2 children, Funding Account, Payment Channel, payer User, Accounting Type, Reconciliation Status, keyword search, and pagination). Returns full Payment/Order/Order Item context, integer minor-unit amounts, and associated Refunds.",
+    requiredScope: "ledger:read",
+    inputSchema: queryLedgerInputSchema,
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    execute: (args, ctx) => queryLedger(toActorContext(ctx), args),
+  });
+  registry.register({
+    name: "get_spending_summary",
+    title: "Get Spending Summary",
+    description:
+      "Aggregate Space Base Currency Net Expense strictly from Order Items (excluding internal Transfers and separating Fixed Asset purchases from daily spending). Includes needs_review items by default with explicit count/amount warnings (or excludes them when exclude_needs_review=true), reports Refund FX gain/loss separately, breaks down by Accounting Type, two-level Category, Funding Account, Payment Channel, and payer, and computes active credit card billing cycle spending.",
+    requiredScope: "ledger:read",
+    inputSchema: spendingSummaryInputSchema,
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    execute: (args, ctx) => getSpendingSummary(toActorContext(ctx), args),
   });
 }

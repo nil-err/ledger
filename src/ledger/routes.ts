@@ -19,6 +19,7 @@ import {
 import { listTransfers, recordTransfer } from "./transfers";
 import { recordPurchase } from "./purchases";
 import { adjustFrozenAllocation, recordRefund } from "./refunds";
+import { getSpendingSummary, queryLedger } from "./queries";
 
 type WebContext = Context<WebEnv>;
 
@@ -43,6 +44,21 @@ function parseAccountKindQuery(value: string | undefined): AccountKind | undefin
   if (value === undefined || value === "") return undefined;
   if (value === "payment_channel" || value === "funding_account") return value;
   throw new AuthError(400, "invalid_account_kind");
+}
+
+function parseOptionalBooleanQuery(value: string | undefined, errorCode: string): boolean | undefined {
+  if (value === undefined || value === "") return undefined;
+  if (value === "true" || value === "1") return true;
+  if (value === "false" || value === "0") return false;
+  throw new AuthError(400, errorCode);
+}
+
+function parseOptionalIntQuery(value: string | undefined, errorCode: string): number | undefined {
+  if (value === undefined || value === "") return undefined;
+  if (!/^-?\d+$/.test(value)) throw new AuthError(400, errorCode);
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed)) throw new AuthError(400, errorCode);
+  return parsed;
 }
 
 export function registerLedgerRoutes(app: Hono<WebEnv>, { clock }: AppDeps): void {
@@ -218,5 +234,70 @@ export function registerLedgerRoutes(app: Hono<WebEnv>, { clock }: AppDeps): voi
       order_item_id: orderItemId,
     });
     return c.json(adjusted, 201);
+  });
+
+  app.get("/api/spaces/:spaceId/ledger", async (c) => {
+    const spaceId = c.req.param("spaceId");
+    const excludeNeedsReview = parseOptionalBooleanQuery(
+      c.req.query("exclude_needs_review"),
+      "invalid_exclude_needs_review",
+    );
+    const limit = parseOptionalIntQuery(c.req.query("limit"), "invalid_limit");
+    const offset = parseOptionalIntQuery(c.req.query("offset"), "invalid_offset");
+    const payload: Record<string, unknown> = {
+      space_id: spaceId,
+      ...(c.req.query("date_from") !== undefined ? { date_from: c.req.query("date_from") } : {}),
+      ...(c.req.query("date_to") !== undefined ? { date_to: c.req.query("date_to") } : {}),
+      ...(c.req.query("category_id") !== undefined ? { category_id: c.req.query("category_id") } : {}),
+      ...(c.req.query("funding_account_id") !== undefined
+        ? { funding_account_id: c.req.query("funding_account_id") }
+        : {}),
+      ...(c.req.query("channel_account_id") !== undefined
+        ? { channel_account_id: c.req.query("channel_account_id") }
+        : {}),
+      ...(c.req.query("payer_user_id") !== undefined ? { payer_user_id: c.req.query("payer_user_id") } : {}),
+      ...(c.req.query("accounting_type") !== undefined
+        ? { accounting_type: c.req.query("accounting_type") }
+        : {}),
+      ...(c.req.query("reconcile_status") !== undefined
+        ? { reconcile_status: c.req.query("reconcile_status") }
+        : {}),
+      ...(excludeNeedsReview !== undefined ? { exclude_needs_review: excludeNeedsReview } : {}),
+      ...(c.req.query("search") !== undefined ? { search: c.req.query("search") } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+      ...(offset !== undefined ? { offset } : {}),
+    };
+    const result = await queryLedger(actorOf(c), payload);
+    return c.json(result);
+  });
+
+  app.get("/api/spaces/:spaceId/summary", async (c) => {
+    const spaceId = c.req.param("spaceId");
+    const excludeNeedsReview = parseOptionalBooleanQuery(
+      c.req.query("exclude_needs_review"),
+      "invalid_exclude_needs_review",
+    );
+    const payload: Record<string, unknown> = {
+      space_id: spaceId,
+      ...(c.req.query("date_from") !== undefined ? { date_from: c.req.query("date_from") } : {}),
+      ...(c.req.query("date_to") !== undefined ? { date_to: c.req.query("date_to") } : {}),
+      ...(c.req.query("category_id") !== undefined ? { category_id: c.req.query("category_id") } : {}),
+      ...(c.req.query("funding_account_id") !== undefined
+        ? { funding_account_id: c.req.query("funding_account_id") }
+        : {}),
+      ...(c.req.query("channel_account_id") !== undefined
+        ? { channel_account_id: c.req.query("channel_account_id") }
+        : {}),
+      ...(c.req.query("payer_user_id") !== undefined ? { payer_user_id: c.req.query("payer_user_id") } : {}),
+      ...(c.req.query("accounting_type") !== undefined
+        ? { accounting_type: c.req.query("accounting_type") }
+        : {}),
+      ...(excludeNeedsReview !== undefined ? { exclude_needs_review: excludeNeedsReview } : {}),
+      ...(c.req.query("reimbursement_basis") !== undefined
+        ? { reimbursement_basis: c.req.query("reimbursement_basis") }
+        : {}),
+    };
+    const result = await getSpendingSummary(actorOf(c), payload);
+    return c.json(result);
   });
 }

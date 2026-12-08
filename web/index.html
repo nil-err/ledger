@@ -4,19 +4,22 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="referrer" content="no-referrer" />
-    <title>Ledger · 空间设置</title>
+    <title>Ledger · 收支总览与空间看板</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <div class="shell">
       <header class="topbar">
-        <h1>Ledger<span>.</span></h1>
+        <div class="brand-group">
+          <h1>Ledger<span>.</span></h1>
+          <nav id="nav" class="topnav" aria-label="主导航"></nav>
+        </div>
         <div id="account" class="actions"></div>
       </header>
 
       <p id="notice" role="status" aria-live="polite"></p>
       <main id="content" aria-busy="true">
-        <p>正在读取设置…</p>
+        <p>正在读取数据…</p>
       </main>
 
       <footer>
