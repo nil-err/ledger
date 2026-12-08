@@ -170,6 +170,17 @@ const TOOL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   storage_copy_timeout: "Object storage conditional copy timed out.",
   storage_copy_failed: "Object storage conditional copy failed.",
   storage_unavailable: "Object storage service is temporarily unavailable.",
+  invalid_review_type: "type must be order_items, payments, or reimbursements.",
+  invalid_title: "title must be a non-empty string up to 200 characters.",
+  invalid_payment_id: "payment_id must be a non-empty string.",
+  payment_not_found: "Payment was not found in the target Space.",
+  payment_not_reconcilable: "Draft import Payments cannot be confirmed as reconciled.",
+  order_item_not_resolvable: "Draft import Order Items cannot be resolved through the review queue.",
+  frozen_allocation_requires_explicit_adjustment: "Order Item allocation is frozen; use action='adjust_frozen_allocation' with a mandatory reason.",
+  reconcile_note_required: "Confirming a Payment requires a non-empty reason or note (up to 500 characters).",
+  estimated_items_must_be_resolved_first: "Cannot confirm Payment as reconciled while estimated Order Items remain; resolve estimated items first via action='resolve_item'.",
+  review_write_conflict: "Payment, Order, or Order Item state changed concurrently during review resolution.",
+  category_archived: "Archived Categories cannot be assigned to an Order Item.",
 };
 
 function parseValidOrigin(value: string): string | null {

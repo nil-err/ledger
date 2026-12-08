@@ -544,10 +544,16 @@ export type AdjustAllocationResult = {
   affected_reimbursements: readonly AffectedReimbursementSummary[];
 };
 
+export interface AdjustAllocationOptions {
+  readonly clearItemReviewOnAdjust?: boolean;
+}
+
 export async function adjustFrozenAllocation(
   ctx: ActorContext,
   input: Record<string, unknown>,
+  options: AdjustAllocationOptions = {},
 ): Promise<AdjustAllocationResult> {
+  const clearItemReview = options.clearItemReviewOnAdjust === true;
   validateFields(input, adjustAllocationInputSchema.properties);
   const orderItemId = readText(input.order_item_id, "order_item_id");
   const reason = readText(input.reason, "reason", 500);
@@ -658,7 +664,7 @@ export async function adjustFrozenAllocation(
           allocatedPayment: item.id === orderItemId ? newPayment : BigInt(item.allocated_payment_cents),
           allocatedBase: item.id === orderItemId ? newBase : BigInt(item.allocated_base_cents),
           allocationFrozen: item.id === orderItemId ? true : item.allocation_frozen === 1,
-          isEstimated: item.is_estimated === 1,
+          isEstimated: item.id === orderItemId && clearItemReview ? false : item.is_estimated === 1,
         }));
 
         const nextReconcileStatus = computePaymentReconcileStatus({
@@ -671,6 +677,9 @@ export async function adjustFrozenAllocation(
           orders: orderInputs,
           items: itemInputs,
         });
+        const nextTargetItemReconcileStatus: ReconcileStatus = clearItemReview
+          ? "reconciled"
+          : nextReconcileStatus;
 
         let parentOrderPaymentSum = 0n;
         let parentOrderBaseSum = 0n;
@@ -728,6 +737,7 @@ export async function adjustFrozenAllocation(
         const siblingItemStatusUpdates: D1PreparedStatement[] = [];
         for (const item of siblingItems) {
           if (item.id === orderItemId) continue;
+          if (clearItemReview && nextReconcileStatus !== "reconciled") continue;
           if (item.reconcile_status !== nextReconcileStatus) {
             siblingItemStatusUpdates.push(
               db.prepare(
@@ -801,6 +811,7 @@ export async function adjustFrozenAllocation(
                  refund_basis_anchor_order_cents = ?,
                  refund_basis_anchor_base_cents = ?,
                  allocation_frozen = 1,
+                 is_estimated = CASE WHEN ? = 1 THEN 0 ELSE is_estimated END,
                  reconcile_status = ?,
                  version = version + 1,
                  manually_edited_at = ?,
@@ -809,7 +820,8 @@ export async function adjustFrozenAllocation(
           ).bind(
             newOrderNum, newPaymentNum, newBaseNum,
             anchorOrderNum, anchorBaseNum,
-            nextReconcileStatus, nowIso, nowIso,
+            clearItemReview ? 1 : 0,
+            nextTargetItemReconcileStatus, nowIso, nowIso,
             space.id, target.item_id,
           ),
           db.prepare(
@@ -857,7 +869,7 @@ export async function adjustFrozenAllocation(
             refund_basis_anchor_order_cents: anchorOrderNum,
             refund_basis_anchor_base_cents: anchorBaseNum,
             allocation_frozen: true,
-            reconcile_status: nextReconcileStatus,
+            reconcile_status: nextTargetItemReconcileStatus,
             manually_edited_at: nowIso,
           },
           adjustment: {

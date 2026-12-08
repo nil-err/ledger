@@ -33,6 +33,7 @@ import {
   submitReimbursement,
   updateReimbursement,
 } from "./reimbursements";
+import { listReviewQueue, resolveReviewItem } from "./review-queue";
 
 type WebContext = Context<WebEnv>;
 
@@ -511,4 +512,27 @@ export function registerLedgerRoutes(app: Hono<WebEnv>, { clock }: AppDeps): voi
       return c.json(result);
     },
   );
+
+  app.get("/api/spaces/:spaceId/review-queue", async (c) => {
+    const spaceId = c.req.param("spaceId");
+    const typeQuery = c.req.query("type");
+    const result = await listReviewQueue(actorOf(c), {
+      space_id: spaceId,
+      ...(typeQuery !== undefined ? { type: typeQuery } : {}),
+    });
+    return c.json(result);
+  });
+
+  app.post("/api/spaces/:spaceId/review-queue/resolve", async (c) => {
+    const body = await parseJsonObject(c);
+    const spaceId = c.req.param("spaceId");
+    if (body.space_id !== undefined && body.space_id !== spaceId) {
+      throw new AuthError(400, "invalid_space_id");
+    }
+    const result = await resolveReviewItem(actorOf(c), {
+      ...body,
+      space_id: spaceId,
+    });
+    return c.json(result);
+  });
 }

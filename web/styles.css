@@ -63,9 +63,10 @@ a { color: var(--accent); }
 .topbar h1 span { color: var(--accent); }
 .topnav { display: flex; align-items: center; gap: .4rem; }
 .topnav:empty { display: none; }
-.topnav .nav-tab { padding: .42rem .9rem; font-weight: 600; background: transparent; border-color: transparent; }
+.topnav .nav-tab { display: inline-flex; align-items: center; gap: .35rem; padding: .42rem .9rem; font-weight: 600; background: transparent; border-color: transparent; }
 .topnav .nav-tab:hover { background: var(--choice); border-color: var(--line); }
 .topnav .nav-tab.active { background: var(--choice); border-color: var(--accent); color: var(--accent); }
+.nav-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 1.25rem; height: 1.25rem; padding: 0 .35rem; border-radius: 999px; font-size: .75rem; font-weight: 700; background: var(--warn-border); color: #fff; font-variant-numeric: tabular-nums; }
 .topbar #account { overflow-wrap: anywhere; }
 footer { margin-top: 2rem; padding-top: .85rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .8rem; }
 #notice { padding: .75rem 1rem; margin-bottom: 1.1rem; background: var(--choice); }
@@ -231,6 +232,17 @@ button.danger { color: var(--error); }
 .attachment-upload-form input[type="file"] { flex: 1 1 14rem; padding: .35rem .45rem; }
 .attachment-preview { display: grid; gap: .5rem; padding: .6rem; border: 1px solid var(--line); border-radius: .3rem; background: var(--bg); }
 .attachment-preview img { max-width: 100%; max-height: 24rem; object-fit: contain; border-radius: .25rem; background: var(--surface); }
+
+/* Review Queue page */
+.review-page, .review-body { display: grid; gap: 1.15rem; }
+.review-card { display: grid; gap: .7rem; padding: .9rem 1rem; border: 1px solid var(--line); border-radius: .35rem; background: var(--surface); }
+.review-card .ledger-row { padding: 0; }
+.review-diff-box { background: var(--bg); }
+.review-inline-edit summary { padding: .2rem 0; font-size: .88rem; }
+.review-inline-form { margin-top: .45rem; padding: .75rem; border: 1px solid var(--line); border-radius: .3rem; background: var(--bg); align-items: end; }
+.review-inline-form input[name="reason"], .review-inline-form input[name="note"] { min-width: 16rem; }
+.review-block-hint { padding: .6rem .75rem; border-radius: .3rem; border-left: 3px solid var(--warn-border); background: var(--warn-bg); color: var(--warn-ink); font-size: .88rem; }
+.review-empty { display: grid; gap: .45rem; border-top: 3px solid var(--gain); }
 
 @media (max-width: 54rem) {
   .overview-grid { grid-template-columns: minmax(0, 1fr); }

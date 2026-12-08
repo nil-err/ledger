@@ -251,6 +251,7 @@ export interface OverviewUiDeps {
   api<T>(path: string, method?: string, body?: object): Promise<T>;
   inform(text: string, isError?: boolean): void;
   onSelectSpace(spaceId: string): Promise<void>;
+  onOpenReviewQueue?: () => Promise<void>;
 }
 
 export const OVERVIEW_ERRORS: Readonly<Record<string, string>> = {
@@ -494,6 +495,7 @@ function renderNeedsReviewBanner(
   summary: SpendingSummaryResponse,
   filters: OverviewFilterState,
   onQuickReview: () => void,
+  onOpenReviewQueue?: () => Promise<void>,
 ): HTMLElement | null {
   if (summary.needs_review_count === 0) return null;
   const banner = node("section", undefined, "review-banner");
@@ -504,16 +506,24 @@ function renderNeedsReviewBanner(
       "strong",
       `待核对提醒：存在 ${summary.needs_review_count} 笔待核对明细，净额 ${formatMoney(summary.needs_review_net_base_cents, summary.base_currency)}`,
     ),
-    node("span", `${stateHint}，可一键筛出核对。`, "detail muted"),
+    node("span", `${stateHint}，可前往待核对队列集中修正或就地筛选。`, "detail muted"),
   );
+  const actions = node("div", undefined, "actions");
+  if (onOpenReviewQueue) {
+    const queueBtn = node("button", "前往待核对队列", "primary");
+    queueBtn.type = "button";
+    queueBtn.addEventListener("click", () => void onOpenReviewQueue());
+    actions.append(queueBtn);
+  }
   const btn = node(
     "button",
     filters.reconcile_status === "needs_review" ? "查看全部状态流水" : "仅看待核对流水",
-    filters.reconcile_status === "needs_review" ? "" : "primary",
+    !onOpenReviewQueue && filters.reconcile_status !== "needs_review" ? "primary" : "",
   );
   btn.type = "button";
   btn.addEventListener("click", onQuickReview);
-  banner.append(textBox, btn);
+  actions.append(btn);
+  banner.append(textBox, actions);
   return banner;
 }
 
@@ -1187,18 +1197,23 @@ export async function buildOverviewPage(params: {
       if (seq !== requestSeq) return;
 
       const nodes: HTMLElement[] = [];
-      const banner = renderNeedsReviewBanner(summary, filters, () => {
-        if (filters.reconcile_status === "needs_review") {
-          filters.reconcile_status = "";
-        } else {
-          filters.reconcile_status = "needs_review";
-          filters.exclude_needs_review = false;
-          excludeCheckbox.checked = false;
-        }
-        reconcileSelect.value = filters.reconcile_status;
-        filters.offset = 0;
-        void refreshData();
-      });
+      const banner = renderNeedsReviewBanner(
+        summary,
+        filters,
+        () => {
+          if (filters.reconcile_status === "needs_review") {
+            filters.reconcile_status = "";
+          } else {
+            filters.reconcile_status = "needs_review";
+            filters.exclude_needs_review = false;
+            excludeCheckbox.checked = false;
+          }
+          reconcileSelect.value = filters.reconcile_status;
+          filters.offset = 0;
+          void refreshData();
+        },
+        deps.onOpenReviewQueue,
+      );
       if (banner) nodes.push(banner);
 
       nodes.push(renderMetricsCards(summary));
