@@ -62,10 +62,11 @@ async function authorizationRequest(c: WebContext) {
   if (params.get("code_challenge_method") !== "S256" || !TOKEN_PATTERN.test(challenge)) {
     throw new AuthError(400, "invalid_request");
   }
+  const rawScope = params.get("scope");
   return {
     client, clientId, redirectUri, challenge,
     resource: resourceFor(c, params),
-    scope: requestedScope(params.get("scope") ?? "ledger:read"),
+    scope: requestedScope(rawScope === null || rawScope.trim() === "" ? "ledger:read" : rawScope),
     state: params.get("state"),
   };
 }
@@ -189,8 +190,8 @@ export function registerOAuthRoutes(app: Hono<WebEnv>, { clock }: AppDeps) {
     const client = await findOAuthClient(c.env.DB, clientId);
     if (!client) throw new AuthError(400, "invalid_client");
     if (!client.grant_types.includes(grant)) throw new AuthError(400, "unauthorized_client");
-    const requested = params.get("scope");
-    const scope = requested === null ? null : requestedScope(requested);
+    const rawScope = params.get("scope");
+    const scope = rawScope === null || rawScope.trim() === "" ? null : requestedScope(rawScope);
 
     if (grant === "authorization_code") {
       const redirectUri = required(params, "redirect_uri");

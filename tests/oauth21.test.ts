@@ -65,10 +65,11 @@ async function setup(overrides: Partial<LedgerEnv> = {}) {
     return (await response.json<{ client_id: string }>()).client_id;
   }
 
-  async function authorize(clientId: string, scope = "ledger:read ledger:write") {
+  async function authorize(clientId: string, scope = "ledger:read ledger:write", redirectUri = REDIRECT) {
     const verifier = randomToken();
+    const expectedRedirect = new URL(redirectUri);
     const params = new URLSearchParams({
-      client_id: clientId, redirect_uri: REDIRECT, resource: RESOURCE, scope, response_type: "code",
+      client_id: clientId, redirect_uri: redirectUri, resource: RESOURCE, scope, response_type: "code",
       code_challenge: await hashToken(verifier), code_challenge_method: "S256", state: "client-state",
     });
     const url = "/oauth/authorize?" + params.toString();
@@ -79,8 +80,10 @@ async function setup(overrides: Partial<LedgerEnv> = {}) {
       const response = await decide(headers);
       expect(response.status, await response.clone().text()).toBe(303);
       const callback = new URL(response.headers.get("Location")!);
-      expect(callback.origin + callback.pathname).toBe("http://127.0.0.1:43210/callback");
-      expect(callback.searchParams.get("keep")).toBe("value");
+      expect(callback.origin + callback.pathname).toBe(expectedRedirect.origin + expectedRedirect.pathname);
+      for (const [key, value] of expectedRedirect.searchParams) {
+        expect(callback.searchParams.get(key)).toBe(value);
+      }
       expect(callback.searchParams.get("state")).toBe("client-state");
       const code = callback.searchParams.get("code")!;
       expect(code).toMatch(/^[\w-]{43}$/);
@@ -369,7 +372,8 @@ describe("T4 DCR and administrator recovery", () => {
     allow = true;
     expect((await app.fetch("/oauth/register", json({ ...METADATA, extra: "x".repeat(8192) }))).status).toBe(413);
     for (const uris of [
-      [], Array.from({ length: 6 }, (_, i) => "https://client.example.com/" + i),
+      [], Array.from({ length: 21 }, (_, i) => "https://client.example.com/callback-" + (i + 1)),
+      ["https://client.example.com/callback-1", "https://client.example.com/callback-1"],
       ["http://client.example.com/callback"], ["http://127.1/callback"], ["http://localhost.example.com/callback"],
       ["https://*.example.com/callback"], ["https://client.example.com/callback#"], ["https://@client.example.com"],
       ["https://name@client.example.com"], ["https:///client.example.com"],
@@ -463,5 +467,94 @@ describe("T4 DCR and administrator recovery", () => {
     const admin = await app.signIn("管理员");
     expect((await app.fetch(ADMIN, { ...json(METADATA), headers: { "Content-Type": "application/json", ...admin.headers } })).status)
       .toBe(201);
+  });
+
+  it("allows up to 20 HTTPS redirect_uris in DCR for full OAuth flows and rejects 21", async () => {
+    const app = await setup();
+    const admin = await app.signIn("管理员");
+
+    const sixRedirects = Array.from({ length: 6 }, (_, i) => `https://client.example.com/callback-${i + 1}`);
+    const sixReg = await app.fetch("/oauth/register", json({ client_name: "多回调示例客户端", redirect_uris: sixRedirects }));
+    expect(sixReg.status, await sixReg.clone().text()).toBe(201);
+    const sixClient = await sixReg.json<{ client_id: string; redirect_uris: string[]; token_endpoint_auth_method: string }>();
+    expect(sixClient).toMatchObject({ redirect_uris: sixRedirects, token_endpoint_auth_method: "none" });
+
+    const sixthRedirect = sixRedirects[5]!;
+    const sixAuth = await app.authorize(sixClient.client_id, "ledger:read", sixthRedirect);
+    expect((await app.fetch(sixAuth.url, { headers: admin.headers })).status).toBe(200);
+    const sixCode = await sixAuth.approve(admin.headers);
+    const sixTokens = await app.tokenResult(await app.exchange(sixClient.client_id, sixCode, sixAuth.verifier, {
+      redirect_uri: sixthRedirect,
+    }));
+    expect(sixTokens.scope).toBe("ledger:read");
+    expect((await app.mcp(sixTokens.access_token, "list_spaces")).status).toBe(200);
+
+    const twentyRedirects = Array.from({ length: 20 }, (_, i) => `https://client.example.com/callback-${i + 1}`);
+    const twentyReg = await app.fetch("/oauth/register", json({ client_name: "上限回调示例客户端", redirect_uris: twentyRedirects }));
+    expect(twentyReg.status, await twentyReg.clone().text()).toBe(201);
+    const twentyClient = await twentyReg.json<{ client_id: string; redirect_uris: string[] }>();
+    expect(twentyClient.redirect_uris).toEqual(twentyRedirects);
+
+    const twentiethRedirect = twentyRedirects[19]!;
+    const twentyAuth = await app.authorize(twentyClient.client_id, "ledger:read ledger:write", twentiethRedirect);
+    const twentyCode = await twentyAuth.approve(admin.headers);
+    const twentyTokens = await app.tokenResult(await app.exchange(twentyClient.client_id, twentyCode, twentyAuth.verifier, {
+      redirect_uri: twentiethRedirect,
+    }));
+    expect(twentyTokens.scope).toBe("ledger:read ledger:write");
+    expect((await app.mcp(twentyTokens.access_token, "list_spaces")).status).toBe(200);
+
+    const twentyOneRedirects = Array.from({ length: 21 }, (_, i) => `https://client.example.com/callback-${i + 1}`);
+    const overLimit = await app.fetch("/oauth/register", json({ redirect_uris: twentyOneRedirects }));
+    expect(overLimit.status).toBe(400);
+    expect(await overLimit.json()).toEqual({ error: "invalid_redirect_uri" });
+  });
+
+  it("falls back to ledger:read for blank authorize scope, ignores blank token scope, and rejects unknown scopes", async () => {
+    const app = await setup();
+    const admin = await app.signIn("管理员");
+    const client = await app.register();
+
+    const emptyAuth = await app.authorize(client, "");
+    const emptyPage = await app.fetch(emptyAuth.url, { headers: admin.headers });
+    expect(emptyPage.status, await emptyPage.clone().text()).toBe(200);
+    expect(await emptyPage.text()).toContain("权限为 ledger:read");
+    const emptyCode = await emptyAuth.approve(admin.headers);
+
+    for (const invalidScope of ["admin", " ledger:read ", " ledger:read", "ledger:read "]) {
+      const invalidCodeScope = await app.exchange(client, emptyCode, emptyAuth.verifier, { scope: invalidScope });
+      expect(invalidCodeScope.status, invalidScope).toBe(400);
+      expect(await invalidCodeScope.json()).toEqual({ error: "invalid_scope" });
+    }
+
+    const exchanged = await app.tokenResult(await app.exchange(client, emptyCode, emptyAuth.verifier, { scope: "" }));
+    expect(exchanged.scope).toBe("ledger:read");
+    expect((await app.mcp(exchanged.access_token, "list_spaces")).status).toBe(200);
+    expect((await app.mcp(exchanged.access_token, "set_default_space", { space_id: admin.default_space_id })).status).toBe(403);
+
+    for (const invalidScope of ["admin", " ledger:read ", " ledger:read", "ledger:read "]) {
+      const invalidRefreshScope = await app.rotate(client, exchanged.refresh_token, { scope: invalidScope });
+      expect(invalidRefreshScope.status, invalidScope).toBe(400);
+      expect(await invalidRefreshScope.json()).toEqual({ error: "invalid_scope" });
+    }
+
+    const rotated = await app.tokenResult(await app.rotate(client, exchanged.refresh_token, { scope: "   " }));
+    expect(rotated.scope).toBe("ledger:read");
+
+    const whitespaceAuth = await app.authorize(client, "   ");
+    const whitespacePage = await app.fetch(whitespaceAuth.url, { headers: admin.headers });
+    expect(whitespacePage.status, await whitespacePage.clone().text()).toBe(200);
+    expect(await whitespacePage.text()).toContain("权限为 ledger:read");
+    const whitespaceCode = await whitespaceAuth.approve(admin.headers);
+    const whitespaceTokens = await app.tokenResult(await app.exchange(client, whitespaceCode, whitespaceAuth.verifier));
+    expect(whitespaceTokens.scope).toBe("ledger:read");
+
+    for (const invalidScope of ["admin", "ledger:admin", "ledger:read admin", " ledger:read ", " ledger:read", "ledger:read "]) {
+      const invalidAuth = await app.authorize(client, invalidScope);
+      const response = await app.fetch(invalidAuth.url, { headers: admin.headers });
+      expect(response.status, invalidScope).toBe(400);
+      expect(response.headers.get("Location")).toBeNull();
+      expect(await response.json()).toEqual({ error: "invalid_scope" });
+    }
   });
 });

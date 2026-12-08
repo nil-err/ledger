@@ -5,6 +5,7 @@ import { AuthError, guardedBatch } from "./identity";
 export const OAUTH_GRANTS = ["authorization_code", "refresh_token"] as const;
 export type OAuthGrant = (typeof OAUTH_GRANTS)[number];
 const DAY_MS = 86_400_000;
+const MAX_REDIRECT_URIS = 20;
 
 interface ClientMetadata {
   client_name: string;
@@ -45,7 +46,7 @@ function validRedirectUri(value: unknown): value is string {
 
 function readMetadata(input: Record<string, unknown>): ClientMetadata {
   const redirects = input.redirect_uris;
-  if (!Array.isArray(redirects) || redirects.length < 1 || redirects.length > 5 ||
+  if (!Array.isArray(redirects) || redirects.length < 1 || redirects.length > MAX_REDIRECT_URIS ||
     !redirects.every(validRedirectUri) || new Set(redirects).size !== redirects.length) {
     throw new AuthError(400, "invalid_redirect_uri");
   }
