@@ -600,6 +600,11 @@ export async function adjustFrozenAllocation(
         if (newOrder < refundedOrder || newBase < refundedPrincipalBase) {
           throw new AuthError(409, "allocation_below_refunded_minimum");
         }
+        // When remaining refundable order balance reaches 0, remaining unrefunded base
+        // principal must also be 0 so no stranded principal remains unrecoverable.
+        if (newOrder === refundedOrder && newBase !== refundedPrincipalBase) {
+          throw new AuthError(400, "invalid_allocation_adjustment");
+        }
 
         const newOrderNum = safeMinorUnits(newOrder);
         const newPaymentNum = safeMinorUnits(newPayment);
@@ -737,13 +742,19 @@ export async function adjustFrozenAllocation(
              AND COALESCE((SELECT SUM(amount_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?), 0) = ?
              AND COALESCE((SELECT SUM(principal_base_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?), 0) = ?
              AND ? >= COALESCE((SELECT SUM(amount_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?), 0)
-             AND ? >= COALESCE((SELECT SUM(principal_base_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?), 0)`,
+             AND ? >= COALESCE((SELECT SUM(principal_base_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?), 0)
+             AND (
+               ? > COALESCE((SELECT SUM(amount_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?), 0)
+               OR ? = COALESCE((SELECT SUM(principal_base_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?), 0)
+             )`,
             [
               space.id, target.payment_id, nextPaymentVersion, attemptToken,
               space.id, target.item_id, target.order_id,
               target.allocated_order_cents, target.allocated_payment_cents, target.allocated_base_cents,
               space.id, target.item_id, anchorOrderNum,
               space.id, target.item_id, anchorBaseNum,
+              newOrderNum, space.id, target.item_id,
+              newBaseNum, space.id, target.item_id,
               newOrderNum, space.id, target.item_id,
               newBaseNum, space.id, target.item_id,
             ],

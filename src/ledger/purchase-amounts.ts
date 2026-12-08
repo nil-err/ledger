@@ -189,10 +189,12 @@ export interface ReallocationResult {
  * - Never modifies `allocated_*` on frozen items (`allocationFrozen = true`).
  * - Subtracts frozen sums from Payment totals; negative remaining pool clamps unfrozen shares to 0
  *   and flags `needs_review`.
- * - Distributes remaining payment currency across unfrozen items by payment-currency net weight
- *   (falling back to payment-currency gross weight, then uniform weight 1) with `(remainder DESC, id ASC)`.
+ * - Starts each unfrozen item from its order-level net converted to payment currency, then
+ *   distributes platform discounts/fees (or settlement discrepancy) by payment-currency gross
+ *   weight with `(remainder DESC, id ASC)` and an iterative non-negative floor of 0.
  * - Distributes remaining Space Base Currency by `paymentShares` (direct equality when same currency
  *   and pools match) for two-way conservation.
+ * - Derives cross-currency `allocated_order_cents` per item via exact inverse-ratio `roundHalfUp`.
  */
 export function reallocatePaymentItems(input: {
   readonly paymentAmount: bigint;
@@ -212,8 +214,7 @@ export function reallocatePaymentItems(input: {
   const unfrozenEntries: Array<{
     readonly item: ReallocationItemInput;
     readonly order: ReallocationOrderInput;
-    readonly orderNet: bigint;
-    readonly paymentNetWeight: bigint;
+    readonly paymentBaseNet: bigint;
     readonly paymentGrossWeight: bigint;
   }> = [];
 
@@ -228,11 +229,11 @@ export function reallocatePaymentItems(input: {
     if (!order) throw new AuthError(400, "invalid_items");
     const rawOrderNet = item.grossOrder - item.allocatedDiscount + item.allocatedShipping;
     const orderNet = rawOrderNet > 0n ? rawOrderNet : 0n;
-    const paymentNetWeight = order.orderRatio ? roundHalfUp(orderNet, order.orderRatio) : orderNet;
+    const paymentBaseNet = order.orderRatio ? roundHalfUp(orderNet, order.orderRatio) : orderNet;
     const paymentGrossWeight = order.orderRatio
       ? roundHalfUp(item.grossOrder, order.orderRatio)
       : item.grossOrder;
-    unfrozenEntries.push({ item, order, orderNet, paymentNetWeight, paymentGrossWeight });
+    unfrozenEntries.push({ item, order, paymentBaseNet, paymentGrossWeight });
   }
 
   const remainingPaymentPool = input.paymentAmount - frozenPaymentSum;
@@ -242,16 +243,46 @@ export function reallocatePaymentItems(input: {
   const allocatableBase = remainingBasePool > 0n ? remainingBasePool : 0n;
 
   const unfrozenIds = unfrozenEntries.map((entry) => entry.item.id);
-  const netWeights = unfrozenEntries.map((entry) => entry.paymentNetWeight);
   const grossWeights = unfrozenEntries.map((entry) => entry.paymentGrossWeight);
-  const hasPositiveNetWeight = netWeights.some((weight) => weight > 0n);
-  const effectiveWeights = hasPositiveNetWeight
-    ? netWeights
-    : grossWeights.some((weight) => weight > 0n)
-      ? grossWeights
-      : netWeights;
+  const hasPositiveNetWeight = unfrozenEntries.some((entry) => entry.paymentBaseNet > 0n);
 
-  const unfrozenPaymentShares = allocateMinorUnits(allocatablePayment, effectiveWeights, unfrozenIds);
+  const unfrozenPaymentShares = unfrozenEntries.map((entry) => entry.paymentBaseNet);
+  const paymentBaseNetSum = unfrozenPaymentShares.reduce((sum, amount) => sum + amount, 0n);
+
+  if (allocatablePayment < paymentBaseNetSum) {
+    // Platform discounts / reductions are distributed by payment-currency gross weight,
+    // flooring individual items at 0 and iteratively redistributing any unabsorbed discount
+    // across remaining positive items by gross weight.
+    let remainingReduction = paymentBaseNetSum - allocatablePayment;
+    while (remainingReduction > 0n) {
+      const activeIndices: number[] = [];
+      for (let i = 0; i < unfrozenPaymentShares.length; i += 1) {
+        if (unfrozenPaymentShares[i]! > 0n) activeIndices.push(i);
+      }
+      const activeWeights = activeIndices.map((index) => grossWeights[index]!);
+      const activeIds = activeIndices.map((index) => unfrozenIds[index]!);
+      const cuts = allocateMinorUnits(remainingReduction, activeWeights, activeIds);
+      let unabsorbed = 0n;
+      for (let k = 0; k < activeIndices.length; k += 1) {
+        const idx = activeIndices[k]!;
+        const cut = cuts[k]!;
+        const current = unfrozenPaymentShares[idx]!;
+        if (cut >= current) {
+          unabsorbed += cut - current;
+          unfrozenPaymentShares[idx] = 0n;
+        } else {
+          unfrozenPaymentShares[idx] = current - cut;
+        }
+      }
+      remainingReduction = unabsorbed;
+    }
+  } else if (allocatablePayment > paymentBaseNetSum) {
+    const addition = allocatablePayment - paymentBaseNetSum;
+    const additions = allocateMinorUnits(addition, grossWeights, unfrozenIds);
+    for (let i = 0; i < unfrozenPaymentShares.length; i += 1) {
+      unfrozenPaymentShares[i] = unfrozenPaymentShares[i]! + additions[i]!;
+    }
+  }
 
   const samePaymentBaseCurrency = input.paymentCurrency === input.spaceBaseCurrency;
   const unfrozenBaseShares =
@@ -259,59 +290,31 @@ export function reallocatePaymentItems(input: {
       ? unfrozenPaymentShares
       : allocateMinorUnits(
           allocatableBase,
-          unfrozenPaymentShares.some((share) => share > 0n) ? unfrozenPaymentShares : effectiveWeights,
+          unfrozenPaymentShares.some((share) => share > 0n) ? unfrozenPaymentShares : grossWeights,
           unfrozenIds,
         );
 
   const allocatedById = new Map<string, ReallocatedItemAmounts>();
 
-  // Group unfrozen items by order to convert payment shares back to order currency once per order.
-  const unfrozenIndicesByOrder = new Map<string, number[]>();
-  unfrozenEntries.forEach((entry, index) => {
-    const list = unfrozenIndicesByOrder.get(entry.order.id);
-    if (list) list.push(index);
-    else unfrozenIndicesByOrder.set(entry.order.id, [index]);
-  });
-
-  for (const [orderId, indices] of unfrozenIndicesByOrder.entries()) {
-    const order = orderById.get(orderId)!;
-    let orderShares: bigint[];
-    if (!order.orderRatio) {
-      orderShares = indices.map((index) => unfrozenPaymentShares[index]!);
-    } else {
-      const reverseOrderRatio: Ratio = { num: order.orderRatio.den, den: order.orderRatio.num };
-      const orderPayShares = indices.map((index) => unfrozenPaymentShares[index]!);
-      const orderPayTotal = orderPayShares.reduce((sum, share) => sum + share, 0n);
-      const orderTotal = roundHalfUp(orderPayTotal, reverseOrderRatio);
-      const orderFallbackWeights = indices.map((index) => {
-        const entry = unfrozenEntries[index]!;
-        return entry.orderNet > 0n ? entry.orderNet : entry.item.grossOrder;
-      });
-      const orderItemIds = indices.map((index) => unfrozenEntries[index]!.item.id);
-      orderShares = allocateMinorUnits(
-        orderTotal,
-        orderPayShares.some((share) => share > 0n) ? orderPayShares : orderFallbackWeights,
-        orderItemIds,
-      );
-    }
-
-    indices.forEach((entryIndex, localIndex) => {
-      const item = unfrozenEntries[entryIndex]!.item;
-      const allocatedOrder = orderShares[localIndex]!;
-      const allocatedPayment = unfrozenPaymentShares[entryIndex]!;
-      const allocatedBase = unfrozenBaseShares[entryIndex]!;
-      safeMinorUnits(allocatedOrder);
-      safeMinorUnits(allocatedPayment);
-      safeMinorUnits(allocatedBase);
-      allocatedById.set(item.id, {
-        id: item.id,
-        orderId: item.orderId,
-        allocatedOrder,
-        allocatedPayment,
-        allocatedBase,
-        allocationFrozen: false,
-        isEstimated: item.isEstimated,
-      });
+  // Per-item inverse-ratio roundHalfUp when order currency differs from payment currency (§4.3).
+  for (let index = 0; index < unfrozenEntries.length; index += 1) {
+    const { item, order } = unfrozenEntries[index]!;
+    const allocatedPayment = unfrozenPaymentShares[index]!;
+    const allocatedBase = unfrozenBaseShares[index]!;
+    const allocatedOrder = order.orderRatio
+      ? roundHalfUp(allocatedPayment, { num: order.orderRatio.den, den: order.orderRatio.num })
+      : allocatedPayment;
+    safeMinorUnits(allocatedOrder);
+    safeMinorUnits(allocatedPayment);
+    safeMinorUnits(allocatedBase);
+    allocatedById.set(item.id, {
+      id: item.id,
+      orderId: item.orderId,
+      allocatedOrder,
+      allocatedPayment,
+      allocatedBase,
+      allocationFrozen: false,
+      isEstimated: item.isEstimated,
     });
   }
 

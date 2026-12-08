@@ -56,6 +56,7 @@ const TOOL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   refund_exceeds_allocated_order: "Cumulative refunds in Order currency cannot exceed the Order Item's allocated_order_cents.",
   refund_write_conflict: "Payment version, Space settings, or refund totals changed during the refund.",
   allocation_below_refunded_minimum: "Adjusted allocation cannot be lower than cumulative refunded Order amount or refunded Base Currency principal.",
+  invalid_allocation_adjustment: "When remaining refundable Order amount is 0, remaining unrefunded Base Currency principal must also be 0.",
   allocation_adjustment_conflict: "Payment version or Order Item state changed during the allocation adjustment.",
   missing_allocation_updates: "Provide at least one allocation field to adjust.",
   invalid_reason: "reason must be a non-empty string up to 500 characters.",

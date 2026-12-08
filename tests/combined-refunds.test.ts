@@ -287,12 +287,12 @@ describe("T7 combined payments, frozen allocation adjustments, and item-level re
     expect(allItems.results.reduce((sum, row) => sum + row.allocated_payment_cents, 0)).toBe(1500);
     expect(allItems.results.reduce((sum, row) => sum + row.allocated_base_cents, 0)).toBe(1500);
 
-    // Exact largest-remainder shares for weights [660, 440, 500] on 1500:
-    // 660->618 r1200, 440->412 r800, 500->468 r1200; top-2 remainders (both 1200) get +1 => 619, 412, 469.
+    // Exact platform-discount allocation by payment-currency gross weights [600, 400, 500] on 100:
+    // cuts = [40, 27, 33] subtracted from order nets [660, 440, 500] => [620, 413, 467].
     const itemById = new Map(allItems.results.map((row) => [row.id, row]));
-    expect(itemById.get(first.items[0]!.id)!.allocated_payment_cents).toBe(619);
-    expect(itemById.get(first.items[1]!.id)!.allocated_payment_cents).toBe(412);
-    expect(itemById.get(second.items[0]!.id)!.allocated_payment_cents).toBe(469);
+    expect(itemById.get(first.items[0]!.id)!.allocated_payment_cents).toBe(620);
+    expect(itemById.get(first.items[1]!.id)!.allocated_payment_cents).toBe(413);
+    expect(itemById.get(second.items[0]!.id)!.allocated_payment_cents).toBe(467);
 
     const allOrders = await app.db.prepare(
       `SELECT id, payment_id, allocated_payment_cents, allocated_base_cents, reconcile_status
@@ -306,8 +306,8 @@ describe("T7 combined payments, frozen allocation adjustments, and item-level re
     }>();
     expect(allOrders.results.every((row) => row.payment_id === first.payment.id)).toBe(true);
     expect(allOrders.results.every((row) => row.reconcile_status === "reconciled")).toBe(true);
-    expect(allOrders.results.find((row) => row.id === first.order.id)!.allocated_payment_cents).toBe(1031);
-    expect(allOrders.results.find((row) => row.id === second.order.id)!.allocated_payment_cents).toBe(469);
+    expect(allOrders.results.find((row) => row.id === first.order.id)!.allocated_payment_cents).toBe(1033);
+    expect(allOrders.results.find((row) => row.id === second.order.id)!.allocated_payment_cents).toBe(467);
 
     // Mismatched payment metadata on combined checkout is rejected cleanly.
     await expectError(
@@ -953,5 +953,231 @@ describe("T7 combined payments, frozen allocation adjustments, and item-level re
       await app.db.prepare("SELECT allocation_frozen FROM order_items WHERE id = ?")
         .bind(freshBuy.items[0]!.id).first<number>("allocation_frozen"),
     ).toBe(0);
+  });
+
+  it("allocates combined platform discounts by payment-currency gross weight (35/85) with iterative zero-floor overflow", async () => {
+    const app = await setup();
+
+    // P1-1 regression: two orders with gross 100 each; order 1 has order discount 50;
+    // combined platform discount 30, settled amount 120 => each takes 15 platform discount => 35 / 85 reconciled.
+    const order1 = await expectJson<PurchaseResponse>(
+      await app.recordPurchase({
+        idempotency_key: "gross-weight-o1",
+        external_payment_no: "demo_gross_weight_pay",
+        external_order_no: "demo_gw_o1",
+        amount_cents: 120,
+        platform_discount_cents: 30,
+        order_discount_cents: 50,
+        items: [{ gross_order_cents: 100 }],
+      }),
+      201,
+    );
+    expect(order1.payment.reconcile_status).toBe("needs_review");
+
+    const order2 = await expectJson<PurchaseResponse>(
+      await app.recordPurchase({
+        idempotency_key: "gross-weight-o2",
+        external_payment_no: "demo_gross_weight_pay",
+        external_order_no: "demo_gw_o2",
+        items: [{ gross_order_cents: 100 }],
+      }),
+      201,
+    );
+    expect(order2.payment.id).toBe(order1.payment.id);
+    expect(order2.payment.reconcile_status).toBe("reconciled");
+
+    const orders = await app.db.prepare(
+      `SELECT id, allocated_payment_cents, allocated_base_cents, reconcile_status
+       FROM orders WHERE space_id = ? AND payment_id = ?`,
+    ).bind(app.owner.spaceId, order1.payment.id).all<{
+      id: string;
+      allocated_payment_cents: number;
+      allocated_base_cents: number;
+      reconcile_status: string;
+    }>();
+    const byOrderId = new Map(orders.results.map((row) => [row.id, row]));
+    expect(byOrderId.get(order1.order.id)).toMatchObject({
+      allocated_payment_cents: 35,
+      allocated_base_cents: 35,
+      reconcile_status: "reconciled",
+    });
+    expect(byOrderId.get(order2.order.id)).toMatchObject({
+      allocated_payment_cents: 85,
+      allocated_base_cents: 85,
+      reconcile_status: "reconciled",
+    });
+
+    // Excess platform discount hits floor 0 on order 1 (pre-platform net 10 < 15) and overflows 5 to order 2 => 0 / 80.
+    const floor1 = await expectJson<PurchaseResponse>(
+      await app.recordPurchase({
+        idempotency_key: "floor-overflow-o1",
+        external_payment_no: "demo_floor_overflow_pay",
+        external_order_no: "demo_fo_o1",
+        amount_cents: 80,
+        platform_discount_cents: 30,
+        order_discount_cents: 90,
+        items: [{ gross_order_cents: 100 }],
+      }),
+      201,
+    );
+    const floor2 = await expectJson<PurchaseResponse>(
+      await app.recordPurchase({
+        idempotency_key: "floor-overflow-o2",
+        external_payment_no: "demo_floor_overflow_pay",
+        external_order_no: "demo_fo_o2",
+        items: [{ gross_order_cents: 100 }],
+      }),
+      201,
+    );
+    expect(floor2.payment.reconcile_status).toBe("reconciled");
+    const floorItems = await app.db.prepare(
+      `SELECT oi.id, oi.allocated_order_cents, oi.allocated_payment_cents, oi.allocated_base_cents
+       FROM order_items oi JOIN orders o ON o.space_id = oi.space_id AND o.id = oi.order_id
+       WHERE oi.space_id = ? AND o.payment_id = ?`,
+    ).bind(app.owner.spaceId, floor1.payment.id).all<{
+      id: string;
+      allocated_order_cents: number;
+      allocated_payment_cents: number;
+      allocated_base_cents: number;
+    }>();
+    const floorById = new Map(floorItems.results.map((row) => [row.id, row]));
+    expect(floorById.get(floor1.items[0]!.id)).toMatchObject({
+      allocated_order_cents: 0,
+      allocated_payment_cents: 0,
+      allocated_base_cents: 0,
+    });
+    expect(floorById.get(floor2.items[0]!.id)).toMatchObject({
+      allocated_order_cents: 80,
+      allocated_payment_cents: 80,
+      allocated_base_cents: 80,
+    });
+  });
+
+  it("derives cross-currency allocated_order_cents per item via inverse-ratio roundHalfUp so every item can fully refund", async () => {
+    const app = await setup();
+
+    // P1-2 regression: order->payment ratio 2/3, two items with gross 2 order cents each split 2 payment cents => [1, 1].
+    // Per-item inverse roundHalfUp(1 * 3, 2) = 2 for BOTH items, while payment & base totals stay conserved.
+    const purchase = await expectJson<PurchaseResponse>(
+      await app.recordPurchase({
+        idempotency_key: "per-item-inverse-buy",
+        order_currency: "JPY",
+        payment_currency: "USD",
+        order_to_payment_rate_num: 2,
+        order_to_payment_rate_den: 3,
+        amount_cents: 2,
+        base_amount_cents: 14,
+        items: [
+          { title: "示例跨境商品甲", gross_order_cents: 2 },
+          { title: "示例跨境商品乙", gross_order_cents: 2 },
+        ],
+      }),
+      201,
+    );
+
+    expect(purchase.items.map((item) => [
+      item.allocated_order_cents,
+      item.allocated_payment_cents,
+      item.allocated_base_cents,
+    ])).toEqual([
+      [2, 1, 7],
+      [2, 1, 7],
+    ]);
+
+    // Second item can be refunded in full (2 JPY minor units) without hitting refund_exceeds_allocated_order.
+    const refund = await expectJson<RefundResponse>(
+      await app.recordRefund({
+        idempotency_key: "per-item-inverse-refund-2",
+        order_item_id: purchase.items[1]!.id,
+        amount_cents: 2,
+        base_amount_cents: 7,
+      }),
+      201,
+    );
+    expect(refund.refund).toMatchObject({
+      currency: "JPY",
+      amount_cents: 2,
+      principal_base_cents: 7,
+      base_amount_cents: 7,
+      fx_gain_loss_base_cents: 0,
+    });
+    expect(refund.order_item.remaining_refundable_order_cents).toBe(0);
+  });
+
+  it("rejects frozen allocation adjustments that zero remaining refundable order balance while leaving unrefunded base principal", async () => {
+    const app = await setup();
+
+    // P1-3 regression: 4 order / 8 base -> refund 1 order (principal 2 base).
+    const purchase = await expectJson<PurchaseResponse>(
+      await app.recordPurchase({
+        idempotency_key: "stranded-principal-buy",
+        order_currency: "USD",
+        payment_currency: "USD",
+        amount_cents: 4,
+        base_amount_cents: 8,
+      }),
+      201,
+    );
+    const itemId = purchase.items[0]!.id;
+
+    await expectJson<RefundResponse>(
+      await app.recordRefund({
+        idempotency_key: "stranded-principal-refund-1",
+        order_item_id: itemId,
+        amount_cents: 1,
+        base_amount_cents: 2,
+      }),
+      201,
+    );
+
+    // Setting only allocated_order_cents = 1 while leaving allocated_base_cents = 8 strands 6 base cents -> 400 rejected.
+    await expectError(
+      await app.adjustAllocation(itemId, {
+        allocated_order_cents: 1,
+        reason: "尝试仅将原币分摊归零而保留未退本金",
+      }),
+      400,
+      "invalid_allocation_adjustment",
+    );
+
+    // Verify DB is completely unchanged after rejection.
+    expect(
+      await app.db.prepare(
+        `SELECT allocated_order_cents, allocated_base_cents,
+                refund_basis_anchor_order_cents, refund_basis_anchor_base_cents
+         FROM order_items WHERE id = ?`,
+      ).bind(itemId).first(),
+    ).toEqual({
+      allocated_order_cents: 4,
+      allocated_base_cents: 8,
+      refund_basis_anchor_order_cents: 0,
+      refund_basis_anchor_base_cents: 0,
+    });
+    expect(
+      await app.db.prepare("SELECT COUNT(*) AS count FROM allocation_adjustments WHERE order_item_id = ?")
+        .bind(itemId).first<number>("count"),
+    ).toBe(0);
+
+    // Simultaneously adjusting to (order=1, base=2) zeros both remaining pools and succeeds cleanly.
+    const adjusted = await expectJson<AdjustAllocationResult>(
+      await app.adjustAllocation(itemId, {
+        allocated_order_cents: 1,
+        allocated_base_cents: 2,
+        reason: "同步结清原币与本位币可退余额",
+      }),
+      201,
+    );
+    expect(adjusted.order_item).toMatchObject({
+      allocated_order_cents: 1,
+      allocated_base_cents: 2,
+      refund_basis_anchor_order_cents: 1,
+      refund_basis_anchor_base_cents: 2,
+      allocation_frozen: true,
+    });
+    expect(
+      await app.db.prepare("SELECT COUNT(*) AS count FROM allocation_adjustments WHERE order_item_id = ?")
+        .bind(itemId).first<number>("count"),
+    ).toBe(1);
+    expect(await app.db.prepare("PRAGMA foreign_key_check").all()).toMatchObject({ results: [] });
   });
 });
