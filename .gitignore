@@ -13,6 +13,7 @@ wrangler.toml
 wrangler.local.*
 !wrangler.example.jsonc
 !wrangler.example.toml
+!wrangler.test.jsonc
 .wrangler/
 
 # Local databases & imported personal bills

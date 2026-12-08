@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Typecheck, Build, Test & Privacy Guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Public repository privacy guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          forbidden=$(
+            git ls-files \
+              | grep -E '(^|/)(\.env($|\..+)|\.dev\.vars($|\..+)|wrangler\.(jsonc|json|toml)|wrangler\.local\..+|.*\.(csv|xlsx|xls|db|sqlite|sqlite3|pem|key))$' \
+              | grep -Ev '(^|/)(\.env\.example|\.dev\.vars\.example)$' \
+              || true
+          )
+          if [ -n "$forbidden" ]; then
+            echo "ERROR: Forbidden sensitive or local-only files are tracked in git:" >&2
+            echo "$forbidden" >&2
+            exit 1
+          fi
+          echo "Privacy guard passed: no forbidden files tracked."
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Build
+        run: pnpm build
+
+      - name: Test (real local D1 binding)
+        run: pnpm test
