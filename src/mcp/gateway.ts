@@ -123,6 +123,7 @@ const TOOL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   reimbursement_claim_exceeds_net: "Claimed amount exceeds the Order Item's remaining reimbursable net amount.",
   reimbursement_has_payouts: "Submitted Reimbursements with recorded payouts cannot be returned to draft.",
   reimbursement_in_use: "Reimbursement is referenced by payouts or adjustments and cannot be deleted.",
+  reimbursement_has_attachments: "Reimbursement still has active or finalizing Attachments; delete active Attachments before deleting the draft.",
   payout_exceeds_claimed: "Cumulative payout exceeds the Reimbursement Item's claimed_base_cents.",
   reimbursement_write_conflict: "Reimbursement or related record state changed concurrently during write.",
   adjustment_exceeds_over_reimbursed: "Adjustment amount exceeds the item's available unreserved over-reimbursed balance.",

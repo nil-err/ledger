@@ -1503,4 +1503,186 @@ describe("T10 R2 presigned attachments, write-before-claim, two-stage finalizati
     });
     expect(patDlRevoked.status).toBe(401);
   });
+
+  it("P1-1 regression: draft Reimbursement deletion cleanly handles unused/expired tickets, pending uploads, deleted attachments, and blocks active/finalizing attachments with 409", async () => {
+    const ctx = await setup();
+    const admin = await ctx.login("github-p1-draft-admin");
+    const entities = await ctx.seedLedgerEntities(admin);
+    const mcpPat = await ctx.createPat(admin);
+    const base = `/api/spaces/${admin.spaceId}/reimbursements`;
+
+    async function createDraft(title: string): Promise<string> {
+      const res = await ctx.post(
+        base,
+        {
+          title,
+          items: [{ order_item_id: entities.orderItemId, claimed_base_cents: 1_000 }],
+        },
+        admin,
+      );
+      expect(res.status, await res.clone().text()).toBe(201);
+      return (await res.json<{ reimbursement: ReimbursementRecord }>()).reimbursement.id;
+    }
+
+    // 1a. Draft with an UNUSED (still unexpired) MCP upload_ticket -> DELETE succeeds (204), ticket removed
+    const draftUnused = await createDraft("草稿-未使用票据");
+    const unusedTicketRes = await ctx.mcpCall(mcpPat, "tools/call", {
+      name: "request_attachment_upload",
+      arguments: { action: "create_ticket", target_type: "reimbursement", target_id: draftUnused },
+    });
+    expect(unusedTicketRes.status).toBe(200);
+    const unusedUrl = (
+      await unusedTicketRes.json<{ result: { structuredContent: CreateUploadTicketResult } }>()
+    ).result.structuredContent.upload_url;
+    const unusedRawTicket = new URL(unusedUrl).searchParams.get("ticket")!;
+
+    const delUnused = await ctx.del(`${base}/${draftUnused}`, admin);
+    expect(delUnused.status, await delUnused.clone().text()).toBe(204);
+    // Deleted ticket can no longer be inspected/claimed
+    const inspectAfterDel = await ctx.post(
+      "/api/web/files/inspect-ticket",
+      { ticket: unusedRawTicket },
+      admin,
+    );
+    expect(inspectAfterDel.status).toBe(404);
+
+    // 1b. Draft with an EXPIRED unused upload_ticket -> MCP manage_reimbursement delete succeeds
+    const draftExpired = await createDraft("草稿-已过期票据");
+    const expTicketRes = await ctx.mcpCall(mcpPat, "tools/call", {
+      name: "request_attachment_upload",
+      arguments: { action: "create_ticket", target_type: "reimbursement", target_id: draftExpired },
+    });
+    expect(expTicketRes.status).toBe(200);
+    ctx.seam.clock.advanceByMinutes(20);
+
+    const mcpDelExpired = await ctx.mcpCall(mcpPat, "tools/call", {
+      name: "manage_reimbursement",
+      arguments: { action: "delete", reimbursement_id: draftExpired },
+    });
+    expect(mcpDelExpired.status).toBe(200);
+    const mcpDelExpiredBody = await mcpDelExpired.json<{
+      result: { isError: boolean; structuredContent: { deleted_reimbursement_id: string } };
+    }>();
+    expect(mcpDelExpiredBody.result.isError).toBe(false);
+    expect(mcpDelExpiredBody.result.structuredContent.deleted_reimbursement_id).toBe(draftExpired);
+
+    // 1c. Draft with an abandoned pending upload -> DELETE succeeds (204), expires pending file & schedules GC
+    const draftPending = await createDraft("草稿-待确认预占");
+    const pendingPresign = await ctx.post(
+      "/api/web/files/presign",
+      {
+        space_id: admin.spaceId,
+        target_type: "reimbursement",
+        target_id: draftPending,
+        filename: "abandoned-invoice.pdf",
+        mime_type: "application/pdf",
+        size_bytes: PDF_BYTES.byteLength,
+      },
+      admin,
+    );
+    expect(pendingPresign.status).toBe(201);
+    const pendingData = await pendingPresign.json<PresignedUploadResponse>();
+    await ctx.storage.executePresignedPut(pendingData.upload.url, pendingData.upload.headers, PDF_BYTES);
+    const pendingStagingKey = `spaces/${admin.spaceId}/staging/${pendingData.file.id}`;
+    expect(ctx.storage.has(pendingStagingKey)).toBe(true);
+
+    const delPending = await ctx.del(`${base}/${draftPending}`, admin);
+    expect(delPending.status, await delPending.clone().text()).toBe(204);
+    const expiredPendingFile = await ctx.seam.db
+      .prepare("SELECT status FROM files WHERE id = ?")
+      .bind(pendingData.file.id)
+      .first<{ status: string }>();
+    expect(expiredPendingFile?.status).toBe("expired");
+    // Advance past PUT TTL + 5m grace -> GC cleans the staging object cleanly
+    ctx.seam.clock.advanceByMinutes(10);
+    const pendingGc = await runFileGc(ctx.seam.db, ctx.seam.clock, ctx.storage);
+    expect(pendingGc.succeeded).toBeGreaterThanOrEqual(1);
+    expect(ctx.storage.has(pendingStagingKey)).toBe(false);
+
+    // 2 & 3a. Draft with an ACTIVE attachment -> DELETE returns 409 reimbursement_has_attachments (Web + MCP);
+    // after deleting the active attachment (even before GC runs), DELETE succeeds (204) and GC still cleans R2!
+    const draftActive = await createDraft("草稿-已挂载发票");
+    const activePresign = await ctx.post(
+      "/api/web/files/presign",
+      {
+        space_id: admin.spaceId,
+        target_type: "reimbursement",
+        target_id: draftActive,
+        filename: "invoice.pdf",
+        mime_type: "application/pdf",
+        size_bytes: PDF_BYTES.byteLength,
+      },
+      admin,
+    );
+    expect(activePresign.status).toBe(201);
+    const activeData = await activePresign.json<PresignedUploadResponse>();
+    await ctx.storage.executePresignedPut(activeData.upload.url, activeData.upload.headers, PDF_BYTES);
+    expect((await ctx.post(`/api/web/files/${activeData.file.id}/confirm`, {}, admin)).status).toBe(200);
+    const activeFinalKey = `spaces/${admin.spaceId}/final/${activeData.file.id}`;
+    expect(ctx.storage.has(activeFinalKey)).toBe(true);
+
+    // Blocked via Web REST with explicit 409 reimbursement_has_attachments (NOT 500)
+    const blockedWeb = await ctx.del(`${base}/${draftActive}`, admin);
+    expect(blockedWeb.status).toBe(409);
+    expect((await blockedWeb.json<{ error: string }>()).error).toBe("reimbursement_has_attachments");
+
+    // Blocked via MCP with structured error reimbursement_has_attachments
+    const blockedMcp = await ctx.mcpCall(mcpPat, "tools/call", {
+      name: "manage_reimbursement",
+      arguments: { action: "delete", reimbursement_id: draftActive },
+    });
+    expect(blockedMcp.status).toBe(200);
+    const blockedMcpBody = await blockedMcp.json<{
+      result: { isError: boolean; structuredContent: { error: string } };
+    }>();
+    expect(blockedMcpBody.result.isError).toBe(true);
+    expect(blockedMcpBody.result.structuredContent.error).toBe("reimbursement_has_attachments");
+
+    // Delete the attachment -> historical upload_ticket(used_at IS NOT NULL) still references draftActive
+    expect((await ctx.del(`/api/web/files/${activeData.file.id}`, admin)).status).toBe(200);
+
+    // Now deleting the draft succeeds (204) even while file is still `deleting`, and GC finishes deleting R2!
+    const delAfterFileDelete = await ctx.del(`${base}/${draftActive}`, admin);
+    expect(delAfterFileDelete.status, await delAfterFileDelete.clone().text()).toBe(204);
+
+    await runFileGc(ctx.seam.db, ctx.seam.clock, ctx.storage);
+    expect(ctx.storage.has(activeFinalKey)).toBe(false);
+    const deletedFileRow = await ctx.seam.db
+      .prepare("SELECT status FROM files WHERE id = ?")
+      .bind(activeData.file.id)
+      .first<{ status: string }>();
+    expect(deletedFileRow?.status).toBe("deleted");
+
+    // 3b. Draft with an in-flight FINALIZING attachment -> blocked with 409 reimbursement_has_attachments
+    const draftFinalizing = await createDraft("草稿-定稿中附件");
+    const finPresign = await ctx.post(
+      "/api/web/files/presign",
+      {
+        space_id: admin.spaceId,
+        target_type: "reimbursement",
+        target_id: draftFinalizing,
+        filename: "inflight.jpg",
+        mime_type: "image/jpeg",
+        size_bytes: JPEG_BYTES.byteLength,
+      },
+      admin,
+    );
+    const finData = await finPresign.json<PresignedUploadResponse>();
+    await ctx.storage.executePresignedPut(finData.upload.url, finData.upload.headers, JPEG_BYTES);
+    ctx.storage.onCopyObject = async () => {
+      throw new ObjectStorageError("timeout", "in-flight copy stalled", 504);
+    };
+    expect((await ctx.post(`/api/web/files/${finData.file.id}/confirm`, {}, admin)).status).toBe(504);
+    ctx.storage.onCopyObject = undefined;
+
+    const blockedFin = await ctx.del(`${base}/${draftFinalizing}`, admin);
+    expect(blockedFin.status).toBe(409);
+    expect((await blockedFin.json<{ error: string }>()).error).toBe("reimbursement_has_attachments");
+
+    // After finalizing expires & GC marks it expired, deleting draft succeeds cleanly (204)
+    ctx.seam.clock.advanceByMinutes(5);
+    await runFileGc(ctx.seam.db, ctx.seam.clock, ctx.storage);
+    const delAfterFinExpired = await ctx.del(`${base}/${draftFinalizing}`, admin);
+    expect(delAfterFinExpired.status, await delAfterFinExpired.clone().text()).toBe(204);
+  });
 });

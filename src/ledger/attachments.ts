@@ -1942,6 +1942,131 @@ export async function runFileGc(
   };
 }
 
+export async function hasAttachmentsTables(db: D1Database): Promise<boolean> {
+  const row = await db
+    .prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'upload_tickets'")
+    .first<{ present: number }>();
+  return row?.present === 1;
+}
+
+/**
+ * Prepares atomic attachment cleanup statements and blocking guards when deleting a draft
+ * Reimbursement. Backward-compatible with 0001..0008 cumulative migration prefixes.
+ *
+ * - Blocks with `409 reimbursement_has_attachments` when any `file_links` row exists or any
+ *   ticket references an `active` or in-flight `finalizing` file.
+ * - Atomically expires abandoned `pending` files bound to this draft (scheduling delayed
+ *   `pending_expired` GC after `put_url_expires_at + grace`) and removes unclaimed or
+ *   non-active (`expired`/`deleting`/`deleted`) `upload_tickets` so `DELETE FROM reimbursements`
+ *   never hits `ON DELETE RESTRICT`.
+ */
+export async function prepareDraftReimbursementAttachmentDeletion(
+  db: D1Database,
+  clock: ClockPort,
+  spaceId: string,
+  reimbursementId: string,
+  attemptToken: string,
+): Promise<D1PreparedStatement[]> {
+  if (!(await hasAttachmentsTables(db))) {
+    return [];
+  }
+
+  const [blockingLink, blockingTicket, pendingFilesRes] = await Promise.all([
+    db
+      .prepare("SELECT id FROM file_links WHERE space_id = ? AND reimbursement_id = ? LIMIT 1")
+      .bind(spaceId, reimbursementId)
+      .first<{ id: string }>(),
+    db
+      .prepare(
+        `SELECT t.id
+         FROM upload_tickets t
+         JOIN files f ON f.space_id = t.space_id AND f.id = t.claimed_file_id
+         WHERE t.space_id = ? AND t.reimbursement_id = ? AND f.status IN ('active', 'finalizing')
+         LIMIT 1`,
+      )
+      .bind(spaceId, reimbursementId)
+      .first<{ id: string }>(),
+    db
+      .prepare(
+        `SELECT f.id, f.staging_r2_key, f.put_url_expires_at, f.version
+         FROM upload_tickets t
+         JOIN files f ON f.space_id = t.space_id AND f.id = t.claimed_file_id
+         WHERE t.space_id = ? AND t.reimbursement_id = ? AND f.status = 'pending'`,
+      )
+      .bind(spaceId, reimbursementId)
+      .all<{ id: string; staging_r2_key: string; put_url_expires_at: string; version: number }>(),
+  ]);
+
+  if (blockingLink || blockingTicket) {
+    throw new AuthError(409, "reimbursement_has_attachments");
+  }
+
+  const nowMs = clock.nowMs();
+  const nowIso = normalizeUtcTimestamp(nowMs);
+  const statements: D1PreparedStatement[] = [];
+
+  for (const file of pendingFilesRes.results) {
+    const gcAfterMs = Math.max(
+      nowMs,
+      Date.parse(file.put_url_expires_at) + PENDING_GC_GRACE_SECONDS * 1000,
+    );
+    const notBeforeAt = normalizeUtcTimestamp(gcAfterMs);
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO file_gc_jobs (
+             id, space_id, file_id, r2_key, reason, not_before_at, status,
+             attempt_count, max_attempts, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, 'pending_expired', ?, 'queued', 0, ?, ?, ?)
+           ON CONFLICT(r2_key) WHERE status IN ('queued', 'processing') DO NOTHING`,
+        )
+        .bind(
+          crypto.randomUUID(),
+          spaceId,
+          file.id,
+          file.staging_r2_key,
+          notBeforeAt,
+          GC_MAX_ATTEMPTS,
+          nowIso,
+          nowIso,
+        ),
+      db
+        .prepare(
+          `UPDATE files
+           SET status = 'expired', version = version + 1, last_write_token = ?
+           WHERE id = ? AND space_id = ? AND status = 'pending' AND version = ?`,
+        )
+        .bind(attemptToken, file.id, spaceId, file.version),
+    );
+  }
+
+  statements.push(
+    db
+      .prepare(
+        `DELETE FROM upload_tickets
+         WHERE space_id = ? AND reimbursement_id = ?
+           AND (
+             claimed_file_id IS NULL
+             OR EXISTS (
+               SELECT 1 FROM files f
+               WHERE f.space_id = upload_tickets.space_id
+                 AND f.id = upload_tickets.claimed_file_id
+                 AND f.status IN ('expired', 'deleting', 'deleted')
+             )
+           )`,
+      )
+      .bind(spaceId, reimbursementId),
+    batchGuardStatement(
+      db,
+      `NOT EXISTS (SELECT 1 FROM file_links WHERE space_id = ? AND reimbursement_id = ?)
+       AND NOT EXISTS (SELECT 1 FROM upload_tickets WHERE space_id = ? AND reimbursement_id = ?)`,
+      [spaceId, reimbursementId, spaceId, reimbursementId],
+    ),
+  );
+
+  return statements;
+}
+
 export async function listDeadLetterGcJobs(
   db: D1Database,
   limit = 100,
