@@ -1,6 +1,7 @@
 import { DEFAULT_SPACE_TIMEZONE, isValidCalendarDate, isValidIanaTimeZone } from "../platform/clock";
 import type { ClockPort } from "../platform/clock";
 import { batchGuardStatement } from "../platform/d1";
+import { buildDefaultCategorySeedStatements, hasCategoriesTable } from "../ledger/default-categories";
 import { hashToken, randomToken } from "./crypto";
 import { AuthError, guardedBatch, LIVE_WEB_SESSION } from "./identity";
 import type { WebSession } from "./identity";
@@ -171,6 +172,7 @@ export class Spaces {
     const { name, timezone, currency } = spaceSettings(input, true);
     const id = crypto.randomUUID();
     const now = this.clock.nowIso();
+    const seedCategories = await hasCategoriesTable(this.db);
     await guardedBatch(this.db, [
       this.sessionGuard(),
       this.db.prepare(`INSERT INTO spaces (
@@ -178,6 +180,7 @@ export class Spaces {
       ) VALUES (?, 'household', ?, ?, ?, ?, ?, ?)`).bind(id, name, timezone, currency, this.userId, now, now),
       this.db.prepare(`INSERT INTO space_members (space_id, user_id, role, joined_at) VALUES (?, ?, 'owner', ?)`)
         .bind(id, this.userId, now),
+      ...(seedCategories ? buildDefaultCategorySeedStatements(this.db, id, now) : []),
     ], new AuthError(401, "session_required"));
     return id;
   }

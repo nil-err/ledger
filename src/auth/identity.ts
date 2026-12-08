@@ -1,5 +1,6 @@
 import { batchGuardStatement, isBatchGuardConflictError } from "../platform/d1";
 import type { ClockPort } from "../platform/clock";
+import { buildDefaultCategorySeedStatements, hasCategoriesTable } from "../ledger/default-categories";
 import { hashToken, randomToken, secretsMatch } from "./crypto";
 import type { ExternalIdentity, OAuthProvider } from "./external-oauth";
 
@@ -164,6 +165,7 @@ export class Identity {
 
     if (!existing) {
       const personalSpace = crypto.randomUUID();
+      const seedCategories = await hasCategoriesTable(this.db);
       statements.push(
         this.db.prepare(`INSERT INTO users (id, display_name, is_admin, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?)`).bind(userId, identity.displayName.trim().slice(0, 120) || "Ledger 用户",
@@ -175,6 +177,7 @@ export class Identity {
         this.db.prepare(`INSERT INTO space_members (space_id, user_id, role, joined_at)
           VALUES (?, ?, 'owner', ?)`).bind(personalSpace, userId, nowIso),
         this.db.prepare("UPDATE users SET default_space_id = ? WHERE id = ?").bind(personalSpace, userId),
+        ...(seedCategories ? buildDefaultCategorySeedStatements(this.db, personalSpace, nowIso) : []),
       );
     } else if (bootstrap) {
       throw new AuthError(409, "bootstrap_closed");

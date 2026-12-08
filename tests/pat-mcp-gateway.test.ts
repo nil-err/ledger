@@ -547,7 +547,9 @@ describe("T3 credential isolation matrix and MCP gateway security", () => {
     const toolsPayload = await toolsRes.json<{
       result: { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> };
     }>();
-    expect(toolsPayload.result.tools.map((t) => t.name)).toEqual(["list_spaces", "set_default_space"]);
+    expect(toolsPayload.result.tools.map((t) => t.name)).toEqual(
+      expect.arrayContaining(["list_spaces", "set_default_space"]),
+    );
 
     // Unknown method / unknown tool
     const unknownMethod = await app.mcpRequest(

@@ -4,6 +4,7 @@ import { AuthError } from "./auth/identity";
 import { ProviderOAuth } from "./auth/external-oauth";
 import { registerIdentityRoutes, type WebEnv } from "./auth/routes";
 import { registerOAuthRoutes } from "./auth/oauth-routes";
+import { registerLedgerRoutes } from "./ledger/routes";
 import { registerMcpRoutes } from "./mcp/gateway";
 import { SystemClock } from "./platform/clock";
 
@@ -95,6 +96,7 @@ export function createApp(partialDeps: Partial<AppDeps> = {}): Hono<WebEnv> {
   });
   registerIdentityRoutes(app, deps);
   registerOAuthRoutes(app, deps);
+  registerLedgerRoutes(app, deps);
   registerMcpRoutes(app, deps);
 
   app.all("*", async (c) => {

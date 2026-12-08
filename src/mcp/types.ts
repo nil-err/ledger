@@ -27,7 +27,7 @@ export interface McpToolDefinition<TOutput extends Record<string, unknown> = Rec
   readonly name: string;
   readonly title: string;
   readonly description: string;
-  readonly requiredScope: LedgerScope;
+  readonly requiredScope: LedgerScope | ((args: Record<string, unknown>) => LedgerScope);
   readonly inputSchema: Record<string, unknown>;
   readonly annotations?: McpToolAnnotations;
   execute(args: Record<string, unknown>, ctx: McpToolContext): Promise<TOutput>;
