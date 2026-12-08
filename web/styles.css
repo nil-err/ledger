@@ -100,6 +100,7 @@ button.danger { color: var(--error); }
 .record-list .inline-edit { width: 100%; }
 .record-list .inline-edit summary { padding: .25rem 0; font-size: .86rem; }
 .record-list .inline-edit form { margin-top: .45rem; padding: .65rem; background: var(--bg); border-radius: .3rem; }
+.checkbox-field { display: flex; align-items: center; gap: .35rem; font-weight: 400; padding: .45rem 0; }
 .category-tree .category-child { padding-left: 1.5rem; }
 .archived-row { opacity: .72; }
 .space-list button { width: 100%; text-align: left; overflow-wrap: anywhere; margin-bottom: .35rem; }

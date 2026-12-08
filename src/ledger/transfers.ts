@@ -44,6 +44,53 @@ export interface TransferRecord {
   readonly updated_at: UtcTimestamp;
 }
 
+/**
+ * Whitelisted stable business fields persisted in `idempotency_records.response_json`.
+ * Explicitly excludes free-text fields (such as `note` or mutable account names) and
+ * any short-lived capability URLs or tokens (architecture §4.2).
+ */
+export interface CachedTransferSummary {
+  readonly id: string;
+  readonly space_id: string;
+  readonly from_account_id: string;
+  readonly to_account_id: string;
+  readonly transfer_type: TransferType;
+  readonly currency: string;
+  readonly amount_cents: number;
+  readonly base_amount_cents: number;
+  readonly fx_rate_num: number | null;
+  readonly fx_rate_den: number | null;
+  readonly fx_source: FxSource;
+  readonly transferred_on: CalendarDate;
+  readonly idempotency_key: string;
+  readonly import_batch_id: string | null;
+  readonly created_by_user_id: string;
+  readonly created_at: UtcTimestamp;
+  readonly updated_at: UtcTimestamp;
+}
+
+function toCachedTransferSummary(source: CachedTransferSummary): CachedTransferSummary {
+  return {
+    id: source.id,
+    space_id: source.space_id,
+    from_account_id: source.from_account_id,
+    to_account_id: source.to_account_id,
+    transfer_type: source.transfer_type,
+    currency: source.currency,
+    amount_cents: source.amount_cents,
+    base_amount_cents: source.base_amount_cents,
+    fx_rate_num: source.fx_rate_num,
+    fx_rate_den: source.fx_rate_den,
+    fx_source: source.fx_source,
+    transferred_on: source.transferred_on,
+    idempotency_key: source.idempotency_key,
+    import_batch_id: source.import_batch_id,
+    created_by_user_id: source.created_by_user_id,
+    created_at: source.created_at,
+    updated_at: source.updated_at,
+  };
+}
+
 interface TransferRow {
   id: string;
   space_id: string;
@@ -68,7 +115,7 @@ interface TransferRow {
 }
 
 interface StoredTransferResult {
-  readonly transfer: TransferRecord;
+  readonly transfer: CachedTransferSummary;
 }
 
 function parsePositiveSafeInt(value: unknown, errorCode: string): number {
@@ -200,7 +247,7 @@ export async function recordTransfer(
   ctx: ActorContext,
   requestedSpaceId: unknown,
   input: Record<string, unknown>,
-): Promise<{ space: ActiveSpace; transfer: TransferRecord; idempotent_replay: boolean }> {
+): Promise<{ space: ActiveSpace; transfer: CachedTransferSummary; idempotent_replay: boolean }> {
   const space = await resolveActiveSpace(ctx.db, ctx.userId, requestedSpaceId);
 
   const idempotencyKey = parseIdempotencyKey(input.idempotency_key);
@@ -271,13 +318,11 @@ export async function recordTransfer(
       const nowIso = ctx.clock.nowIso();
       const transferredOn = explicitTransferredOn ?? ctx.clock.todayInTimeZone(space.timezone);
 
-      const transfer: TransferRecord = {
+      const transfer = toCachedTransferSummary({
         id,
         space_id: space.id,
         from_account_id: fromAccountId,
         to_account_id: toAccountId,
-        from_account_name: fromAccount.name,
-        to_account_name: toAccount.name,
         transfer_type: transferType,
         currency,
         amount_cents: amountCents,
@@ -288,11 +333,10 @@ export async function recordTransfer(
         transferred_on: transferredOn,
         idempotency_key: idempotencyKey,
         import_batch_id: null,
-        note,
         created_by_user_id: ctx.userId,
         created_at: nowIso,
         updated_at: nowIso,
-      };
+      });
 
       const sanitizedResult: StoredTransferResult = { transfer };
 
@@ -306,13 +350,16 @@ export async function recordTransfer(
           batchGuardStatement(
             ctx.db,
             `EXISTS (
+               SELECT 1 FROM spaces
+               WHERE id = ? AND status = 'active' AND base_currency = ?
+             ) AND EXISTS (
                SELECT 1 FROM accounts
                WHERE space_id = ? AND id = ? AND account_kind = 'funding_account' AND is_archived = 0
              ) AND EXISTS (
                SELECT 1 FROM accounts
                WHERE space_id = ? AND id = ? AND account_kind = 'funding_account' AND is_archived = 0
              )`,
-            [space.id, fromAccountId, space.id, toAccountId],
+            [space.id, space.base_currency, space.id, fromAccountId, space.id, toAccountId],
           ),
           pruneExpiredIdempotencyStatement,
           ctx.db
@@ -348,9 +395,9 @@ export async function recordTransfer(
             .prepare(
               `UPDATE spaces
                SET base_currency_locked = 1, updated_at = ?
-               WHERE id = ? AND base_currency_locked = 0`,
+               WHERE id = ? AND base_currency = ? AND base_currency_locked = 0`,
             )
-            .bind(nowIso, space.id),
+            .bind(nowIso, space.id, space.base_currency),
           insertIdempotencyStatement(id, sanitizedResult),
         ],
       };

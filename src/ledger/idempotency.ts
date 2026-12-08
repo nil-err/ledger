@@ -22,6 +22,40 @@ interface IdempotencyRow {
   expires_at: string;
 }
 
+const FORBIDDEN_CACHED_RESPONSE_KEYS = new Set([
+  "note",
+  "reconcile_note",
+  "upload_ticket",
+  "upload_url",
+  "presigned_url",
+  "download_url",
+  "token",
+  "csrf_token",
+  "access_token",
+  "refresh_token",
+]);
+
+function assertSanitizedIdempotencyPayload(value: unknown, path = "$"): void {
+  if (value === null || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      assertSanitizedIdempotencyPayload(value[i], `${path}[${i}]`);
+    }
+    return;
+  }
+  for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+    if (FORBIDDEN_CACHED_RESPONSE_KEYS.has(key)) {
+      throw new Error(`Refusing to persist unsanitized field "${path}.${key}" in idempotency_records`);
+    }
+    assertSanitizedIdempotencyPayload(nested, `${path}.${key}`);
+  }
+}
+
+export function serializeSanitizedIdempotencyResponse(value: unknown): string {
+  assertSanitizedIdempotencyPayload(value);
+  return JSON.stringify(value);
+}
+
 export function parseIdempotencyKey(value: unknown): string {
   if (typeof value !== "string") {
     throw new AuthError(400, "invalid_idempotency_key");
@@ -187,8 +221,9 @@ export async function executeIdempotentCommand<TResult>(
         .bind(spaceId, scope, idempotencyKey, nowIso)
     : null;
 
-  const insertIdempotencyStatement = (resourceId: string, sanitizedResult: TResult): D1PreparedStatement =>
-    db
+  const insertIdempotencyStatement = (resourceId: string, sanitizedResult: TResult): D1PreparedStatement => {
+    const serializedResponse = serializeSanitizedIdempotencyResponse(sanitizedResult);
+    return db
       .prepare(
         `INSERT INTO idempotency_records (
            space_id, scope, idempotency_key, actor_user_id, credential_namespace,
@@ -203,11 +238,12 @@ export async function executeIdempotentCommand<TResult>(
         credentialNamespace,
         requestHash,
         resourceId,
-        JSON.stringify(sanitizedResult),
+        serializedResponse,
         importBatchId,
         nowIso,
         expiresAt,
       );
+  };
 
   const commit = await options.prepareCommit({
     insertIdempotencyStatement,

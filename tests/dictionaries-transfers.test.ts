@@ -1,7 +1,9 @@
 import { reset } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
 import { DEFAULT_CATEGORY_COUNT } from "../src/ledger/default-categories";
+import { serializeSanitizedIdempotencyResponse } from "../src/ledger/idempotency";
 import { isForeignKeysEnabled } from "../src/platform/d1";
+import { buildAccountUpdatePayload, centsToDecimalString } from "../web/account-payload";
 import { FakeExternalOAuth } from "./helpers/fake-external-oauth";
 import { createTestSeam } from "./helpers/seam";
 
@@ -1246,5 +1248,227 @@ describe("T5 MCP tools, Web CSRF/PAT isolation, and Space write barrier", () => 
     ]);
     expect(leaked[0]!.results[0]!.count).toBe(0);
     expect(leaked[1]!.results[0]!.count).toBe(0);
+  });
+
+  it("P1-1: rolls back first Transfer and refuses to lock mismatched Base Currency on concurrent Space currency change", async () => {
+    const app = await setupApp();
+    const owner = await app.login("owner", { bootstrap: true });
+    const householdId = await app.createHousehold(owner, {
+      name: "本位币竞态家庭",
+      base_currency: "CNY",
+    });
+    const base = `/api/spaces/${householdId}`;
+
+    const a1 = (
+      await (
+        await app.webRequest(
+          `${base}/accounts`,
+          "POST",
+          { account_kind: "funding_account", funding_subtype: "debit_card", name: "acct_demo_fx_1" },
+          owner,
+        )
+      ).json<{ account: AccountDto }>()
+    ).account;
+    const a2 = (
+      await (
+        await app.webRequest(
+          `${base}/accounts`,
+          "POST",
+          { account_kind: "funding_account", funding_subtype: "cash", name: "acct_demo_fx_2" },
+          owner,
+        )
+      ).json<{ account: AccountDto }>()
+    ).account;
+
+    // Simulate concurrent Space settings PATCH changing base_currency from CNY -> USD
+    // after recordTransfer computed same_currency=CNY and before its final D1 batch commits.
+    await app.db
+      .prepare(
+        `CREATE TRIGGER test_t5_base_currency_race AFTER INSERT ON _batch_guard
+         WHEN (SELECT base_currency FROM spaces WHERE id = '${householdId}') = 'CNY'
+         BEGIN
+           UPDATE spaces SET base_currency = 'USD' WHERE id = '${householdId}';
+         END`,
+      )
+      .run();
+
+    const res = await app.webRequest(
+      `${base}/transfers`,
+      "POST",
+      {
+        idempotency_key: "race-base-currency-001",
+        from_account_id: a1.id,
+        to_account_id: a2.id,
+        transfer_type: "bank_transfer",
+        currency: "CNY",
+        amount_cents: 500,
+      },
+      owner,
+    );
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "space_access_changed" });
+
+    // Entire batch rolled back: zero transfers, zero idempotency records, base_currency_locked stays 0
+    const [transfersCnt, idemCnt, spaceState] = await app.db.batch<{
+      count?: number;
+      base_currency?: string;
+      base_currency_locked?: number;
+    }>([
+      app.db.prepare("SELECT count(*) AS count FROM transfers WHERE space_id = ?").bind(householdId),
+      app.db.prepare("SELECT count(*) AS count FROM idempotency_records WHERE space_id = ?").bind(householdId),
+      app.db.prepare("SELECT base_currency, base_currency_locked FROM spaces WHERE id = ?").bind(householdId),
+    ]);
+    expect(transfersCnt!.results[0]!.count).toBe(0);
+    expect(idemCnt!.results[0]!.count).toBe(0);
+    expect(spaceState!.results[0]).toEqual({ base_currency: "CNY", base_currency_locked: 0 });
+  });
+
+  it("P1-2: preserves balance_snapshot_at when Web Account edit only renames or updates non-snapshot fields", async () => {
+    const app = await setupApp({ initialTime: "2026-06-01T00:00:00.000Z" });
+    const owner = await app.login("owner", { bootstrap: true });
+    const base = `/api/spaces/${owner.personalId}`;
+
+    const createRes = await app.webRequest(
+      `${base}/accounts`,
+      "POST",
+      {
+        account_kind: "funding_account",
+        funding_subtype: "debit_card",
+        name: "acct_demo_snap_old",
+        balance_snapshot_cents: 500,
+      },
+      owner,
+    );
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json<{ account: AccountDto }>()).account;
+    expect(created.balance_snapshot_cents).toBe(500);
+    expect(created.balance_snapshot_at).toBe("2026-06-01T00:00:00.000Z");
+
+    // Advance clock 14 days to June 15 (re-login since Web Session TTL is 7 days),
+    // then submit Web edit payload that only renames the account
+    app.clock.advanceByDays(14);
+    const ownerLater = await app.login("owner");
+    const renamePayload = buildAccountUpdatePayload(created, {
+      name: "acct_demo_snap_renamed",
+      currency: created.currency,
+      funding_subtype: "debit_card",
+      billing_day: "",
+      due_day: "",
+      balance_snapshot: centsToDecimalString(created.balance_snapshot_cents),
+      recalibrate_snapshot: false,
+    });
+    expect(Object.prototype.hasOwnProperty.call(renamePayload, "balance_snapshot_cents")).toBe(false);
+
+    const renameRes = await app.webRequest(`${base}/accounts/${created.id}`, "PATCH", renamePayload, ownerLater);
+    expect(renameRes.status).toBe(200);
+    const renamed = (await renameRes.json<{ account: AccountDto }>()).account;
+    expect(renamed.name).toBe("acct_demo_snap_renamed");
+    expect(renamed.balance_snapshot_cents).toBe(500);
+    expect(renamed.balance_snapshot_at).toBe("2026-06-01T00:00:00.000Z");
+
+    // Explicitly checking recalibrate_snapshot refreshes balance_snapshot_at even with same amount
+    const recalibratePayload = buildAccountUpdatePayload(renamed, {
+      name: renamed.name,
+      currency: renamed.currency,
+      funding_subtype: "debit_card",
+      balance_snapshot: centsToDecimalString(renamed.balance_snapshot_cents),
+      recalibrate_snapshot: true,
+    });
+    expect(recalibratePayload.balance_snapshot_cents).toBe(500);
+
+    const recalRes = await app.webRequest(`${base}/accounts/${created.id}`, "PATCH", recalibratePayload, ownerLater);
+    expect(recalRes.status).toBe(200);
+    const recalibrated = (await recalRes.json<{ account: AccountDto }>()).account;
+    expect(recalibrated.balance_snapshot_cents).toBe(500);
+    expect(recalibrated.balance_snapshot_at).toBe("2026-06-15T00:00:00.000Z");
+
+    // Clearing balance_snapshot clears both value and timestamp
+    const clearPayload = buildAccountUpdatePayload(recalibrated, {
+      name: recalibrated.name,
+      currency: recalibrated.currency,
+      funding_subtype: "debit_card",
+      balance_snapshot: "",
+      recalibrate_snapshot: false,
+    });
+    expect(clearPayload.balance_snapshot_cents).toBeNull();
+    const clearRes = await app.webRequest(`${base}/accounts/${created.id}`, "PATCH", clearPayload, ownerLater);
+    expect(clearRes.status).toBe(200);
+    const cleared = (await clearRes.json<{ account: AccountDto }>()).account;
+    expect(cleared.balance_snapshot_cents).toBeNull();
+    expect(cleared.balance_snapshot_at).toBeNull();
+  });
+
+  it("P1-3: stores only whitelisted structured Transfer fields in idempotency_records and excludes free-text note/URLs", async () => {
+    const app = await setupApp();
+    const owner = await app.login("owner", { bootstrap: true });
+    const base = `/api/spaces/${owner.personalId}`;
+
+    const a1 = (
+      await (
+        await app.webRequest(
+          `${base}/accounts`,
+          "POST",
+          { account_kind: "funding_account", funding_subtype: "debit_card", name: "acct_demo_idem_1" },
+          owner,
+        )
+      ).json<{ account: AccountDto }>()
+    ).account;
+    const a2 = (
+      await (
+        await app.webRequest(
+          `${base}/accounts`,
+          "POST",
+          { account_kind: "funding_account", funding_subtype: "stored_value", name: "acct_demo_idem_2" },
+          owner,
+        )
+      ).json<{ account: AccountDto }>()
+    ).account;
+
+    const syntheticUploadUrl = "https://ledger.example.com/upload?ticket=demo_one_time_ticket_xyz";
+    const body = {
+      idempotency_key: "idem-whitelist-001",
+      from_account_id: a1.id,
+      to_account_id: a2.id,
+      transfer_type: "top_up",
+      amount_cents: 15_000,
+      note: `凭证链接 ${syntheticUploadUrl}`,
+    };
+
+    const firstRes = await app.webRequest(`${base}/transfers`, "POST", body, owner);
+    expect(firstRes.status).toBe(201);
+    const first = await firstRes.json<{ transfer: Record<string, unknown>; idempotent_replay: boolean }>();
+    expect(first.idempotent_replay).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(first.transfer, "note")).toBe(false);
+
+    // Inspect raw D1 idempotency_records.response_json: must NOT contain free-text note or synthetic URL
+    const idemRow = await app.db
+      .prepare("SELECT response_json FROM idempotency_records WHERE space_id = ? AND idempotency_key = ?")
+      .bind(owner.personalId, "idem-whitelist-001")
+      .first<{ response_json: string }>();
+    expect(idemRow).toBeTruthy();
+    expect(idemRow!.response_json).not.toContain(syntheticUploadUrl);
+    expect(idemRow!.response_json).not.toContain("demo_one_time_ticket_xyz");
+    expect(idemRow!.response_json).not.toContain('"note"');
+
+    // Replay returns the exact same stable structured result
+    const replayRes = await app.webRequest(`${base}/transfers`, "POST", body, owner);
+    expect(replayRes.status).toBe(200);
+    const replayed = await replayRes.json<{ transfer: Record<string, unknown>; idempotent_replay: boolean }>();
+    expect(replayed.idempotent_replay).toBe(true);
+    expect(replayed.transfer).toEqual(first.transfer);
+
+    // The Transfer table itself still preserves note for listing queries
+    const listedRes = await app.webRequest(`${base}/transfers`, "GET", undefined, owner);
+    expect(listedRes.status).toBe(200);
+    const listed = (await listedRes.json<{ transfers: TransferDto[] }>()).transfers;
+    expect(listed[0]?.note).toBe(`凭证链接 ${syntheticUploadUrl}`);
+
+    // Idempotency serializer guardrail rejects unsanitized forbidden keys at runtime
+    expect(() =>
+      serializeSanitizedIdempotencyResponse({ transfer: { id: "t1", note: syntheticUploadUrl } }),
+    ).toThrow(/unsanitized field/);
+    expect(() =>
+      serializeSanitizedIdempotencyResponse({ upload_ticket: "demo_ticket" }),
+    ).toThrow(/unsanitized field/);
   });
 });

@@ -1,5 +1,13 @@
-export type AccountKind = "payment_channel" | "funding_account";
-export type FundingSubtype = "debit_card" | "credit_card" | "cash" | "stored_value" | "other";
+import {
+  buildAccountUpdatePayload,
+  centsToDecimalString,
+  parseDecimalToCents,
+  parseOptionalDay,
+  type AccountKind,
+  type FundingSubtype,
+} from "./account-payload";
+
+export type { AccountKind, FundingSubtype };
 export type TransferType = "bank_transfer" | "credit_repayment" | "top_up" | "withdrawal" | "other";
 
 export interface SpaceSummary {
@@ -146,48 +154,12 @@ function selectInput<T extends string>(name: string, entries: readonly (readonly
   return select;
 }
 
-function parseDecimalToCents(raw: string, allowNegative: boolean): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const match = /^(-)?(\d+)(?:\.(\d{1,2}))?$/.exec(trimmed);
-  if (!match) throw new Error("请输入最多两位小数的数字金额（例如 128.50）。");
-  const negative = Boolean(match[1]);
-  if (negative && !allowNegative) throw new Error("金额必须为正数。");
-  const whole = BigInt(match[2]!);
-  const frac = BigInt((match[3] ?? "").padEnd(2, "0"));
-  const absCents = whole * 100n + frac;
-  const signed = negative ? -absCents : absCents;
-  if (signed < BigInt(-Number.MAX_SAFE_INTEGER) || signed > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new Error("金额超出允许范围。");
-  }
-  return Number(signed);
-}
-
 function formatCents(cents: number, currency: string): string {
   const negative = cents < 0;
   const abs = Math.abs(cents);
   const whole = Math.floor(abs / 100);
   const frac = String(abs % 100).padStart(2, "0");
   return `${currency} ${negative ? "-" : ""}${whole.toLocaleString("en-US")}.${frac}`;
-}
-
-function centsToDecimalString(cents: number | null): string {
-  if (cents === null) return "";
-  const negative = cents < 0;
-  const abs = Math.abs(cents);
-  const whole = Math.floor(abs / 100);
-  const frac = String(abs % 100).padStart(2, "0");
-  return `${negative ? "-" : ""}${whole}.${frac}`;
-}
-
-function parseOptionalDay(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const num = Number(trimmed);
-  if (!Number.isSafeInteger(num) || num < 1 || num > 31) {
-    throw new Error("账单日 / 还款日须为 1–31 的整数。");
-  }
-  return num;
 }
 
 async function runButton(
@@ -429,6 +401,12 @@ export function accountsPanel(
         editDueInput.max = "31";
         const editSnapshotInput = textInput("balance_snapshot", centsToDecimalString(acct.balance_snapshot_cents));
         editSnapshotInput.placeholder = "留空则清除快照";
+        const recalibrateInput = node("input");
+        recalibrateInput.type = "checkbox";
+        recalibrateInput.name = "recalibrate_snapshot";
+        recalibrateInput.value = "1";
+        const recalibrateLabel = node("label", undefined, "checkbox-field");
+        recalibrateLabel.append(recalibrateInput, document.createTextNode("重新校准快照时间"));
 
         const editBillField = field("账单日", editBillingInput);
         const editDueField = field("还款日", editDueInput);
@@ -445,28 +423,25 @@ export function accountsPanel(
           editBillField,
           editDueField,
           field("余额校准快照", editSnapshotInput),
+          recalibrateLabel,
         );
       }
 
       editor.append(
         formBlock("保存修改", editFields, deps, async (values) => {
-          const payload: Record<string, unknown> = {
-            name: String(values.get("name") ?? "").trim(),
-            currency: String(values.get("currency") ?? acct.currency).trim().toUpperCase(),
-          };
-          if (acct.account_kind === "funding_account") {
-            const nextSub = String(values.get("funding_subtype")) as FundingSubtype;
-            payload.funding_subtype = nextSub;
-            if (nextSub === "credit_card") {
-              payload.billing_day = parseOptionalDay(String(values.get("billing_day") ?? ""));
-              payload.due_day = parseOptionalDay(String(values.get("due_day") ?? ""));
-            } else {
-              payload.billing_day = null;
-              payload.due_day = null;
-            }
-            const rawSnap = String(values.get("balance_snapshot") ?? "").trim();
-            payload.balance_snapshot_cents = rawSnap ? parseDecimalToCents(rawSnap, true) : null;
-          }
+          const payload = buildAccountUpdatePayload(acct, {
+            name: String(values.get("name") ?? ""),
+            currency: String(values.get("currency") ?? acct.currency),
+            ...(acct.account_kind === "funding_account"
+              ? {
+                  funding_subtype: String(values.get("funding_subtype") ?? acct.funding_subtype ?? "other") as FundingSubtype,
+                  billing_day: String(values.get("billing_day") ?? ""),
+                  due_day: String(values.get("due_day") ?? ""),
+                  balance_snapshot: String(values.get("balance_snapshot") ?? ""),
+                  recalibrate_snapshot: values.get("recalibrate_snapshot") === "1",
+                }
+              : {}),
+          });
           await deps.api(`${base}/${acct.id}`, "PATCH", payload);
           await deps.reload("账户信息已更新。");
         }),
