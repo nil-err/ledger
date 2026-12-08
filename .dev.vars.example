@@ -6,7 +6,7 @@
 BOOTSTRAP_SECRET=replace-with-random-hex-secret
 
 # Signing key for OAuth 2.1 access tokens (T4+)
-JWT_SIGNING_KEY=replace-with-random-base64url-secret
+JWT_SIGNING_SECRET=replace-with-random-base64url-secret
 
 # Optional third-party OAuth providers (T2+)
 GITHUB_OAUTH_CLIENT_ID=replace-with-github-oauth-client-id
