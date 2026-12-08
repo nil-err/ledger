@@ -15,6 +15,7 @@ import {
   type ActorContext,
 } from "../../ledger/dictionaries";
 import { listTransfers, recordTransfer, TRANSFER_TYPES } from "../../ledger/transfers";
+import { purchaseInputSchema, recordPurchase } from "../../ledger/purchases";
 import type { McpToolContext, McpToolDefinition, McpToolRegistry } from "../types";
 
 const DICTIONARY_ACTIONS = [
@@ -459,4 +460,18 @@ export const recordTransferTool: McpToolDefinition = {
 export function registerLedgerTools(registry: McpToolRegistry): void {
   registry.register(manageLedgerDictionariesTool);
   registry.register(recordTransferTool);
+  registry.register({
+    name: "record_purchase",
+    title: "Record Purchase",
+    description: "Record one Payment, one Order, and at least one Order Item atomically. All amounts and ratios use currency minor units. Supply an idempotency key to safely retry a command.",
+    requiredScope: "ledger:write",
+    inputSchema: purchaseInputSchema,
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    execute: (args, ctx) => recordPurchase(toActorContext(ctx), args),
+  });
 }

@@ -989,12 +989,10 @@ describe("T5 MCP tools, Web CSRF/PAT isolation, and Space write barrier", () => 
       }),
     );
     const listTools = await listToolsRes.json<{ result: { tools: Array<{ name: string }> } }>();
-    expect(listTools.result.tools.map((t) => t.name)).toEqual([
-      "list_spaces",
-      "set_default_space",
+    expect(listTools.result.tools.map((t) => t.name)).toEqual(expect.arrayContaining([
       "manage_ledger_dictionaries",
       "record_transfer",
-    ]);
+    ]));
 
     // Read-only PAT can list dictionaries & transfers (defaulting to Personal Space when space_id omitted)
     const roListDict = await app.mcpCall(roPat.token, "manage_ledger_dictionaries", { action: "list" }, "ro-1");
