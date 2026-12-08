@@ -10,6 +10,7 @@ import {
 import type { WebEnv } from "../auth/routes";
 import type { AppDeps } from "../env";
 import { McpToolRegistry } from "./types";
+import { registerLedgerTools } from "./tools/ledger";
 import { registerSpaceTools } from "./tools/spaces";
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18"] as const;
@@ -22,9 +23,45 @@ type McpContext = Context<WebEnv>;
 
 const TOOL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   invalid_arguments: "Invalid tool arguments.",
+  invalid_action: "Unsupported tool action.",
   invalid_space_id: "space_id must be a non-empty string.",
   space_access_required: "Target Space is unavailable or User lacks active Membership.",
   space_access_changed: "Space status, Membership, or credential state changed during update.",
+  invalid_account_id: "Account identifier must be a non-empty string.",
+  invalid_account_name: "Account name must be 1 to 120 characters.",
+  invalid_account_kind: "account_kind must be payment_channel or funding_account and cannot be changed.",
+  invalid_funding_subtype: "Funding Account requires a valid funding_subtype; Payment Channel must omit it.",
+  invalid_currency: "currency must be a 3-letter uppercase ISO code.",
+  invalid_billing_schedule: "billing_day and due_day must be integers 1-31 on credit_card Funding Accounts only.",
+  invalid_balance_snapshot: "Balance snapshot must be a safe integer in cents with a valid UTC timestamp on a Funding Account.",
+  invalid_archive_flag: "is_archived must be a boolean.",
+  missing_account_updates: "Provide at least one Account field to update.",
+  account_not_found: "Account was not found in the target Space.",
+  account_name_exists: "An Account with the same account_kind and name already exists in this Space.",
+  account_in_use: "Account is referenced by historical ledger records; archive it instead of deleting.",
+  account_archived: "Archived Funding Accounts cannot be used for new Transfers.",
+  funding_account_required: "Transfers require two active Funding Accounts in the same Space, not Payment Channels.",
+  same_transfer_account: "from_account_id and to_account_id must be different Funding Accounts.",
+  invalid_category_id: "Category identifier must be a non-empty string.",
+  invalid_category_name: "Category name must be 1 to 120 characters.",
+  invalid_category_level: "Category level must be 1 or 2 and cannot be changed.",
+  invalid_category_parent: "Level-2 Category requires an existing level-1 parent Category in the same Space.",
+  category_max_depth_exceeded: "Categories are strictly two-level; a level-2 Category cannot be a parent.",
+  invalid_sort_order: "sort_order must be an integer.",
+  missing_category_updates: "Provide at least one Category field to update.",
+  category_not_found: "Category was not found in the target Space.",
+  category_name_exists: "A Category with the same name already exists under this parent in this Space.",
+  category_in_use: "Category has child Categories or historical references; archive it instead of deleting.",
+  invalid_idempotency_key: "idempotency_key must be a non-empty string up to 128 characters.",
+  idempotency_conflict: "idempotency_key was already used with a different request payload.",
+  idempotency_forbidden: "idempotency_key belongs to another User or credential namespace.",
+  invalid_transfer_type: "transfer_type must be bank_transfer, credit_repayment, top_up, withdrawal, or other.",
+  invalid_amount: "amount_cents must be a positive safe integer.",
+  invalid_fx_conversion: "Cross-currency Transfer requires valid integer fx_rate_num/fx_rate_den or base_amount_cents.",
+  invalid_calendar_date: "Date must be a valid Gregorian calendar date in YYYY-MM-DD format.",
+  invalid_date_range: "from_on must be less than or equal to to_on.",
+  invalid_limit: "limit must be an integer between 1 and 200.",
+  invalid_note: "note must be a string up to 500 characters.",
 };
 
 function parseValidOrigin(value: string): string | null {
@@ -112,6 +149,7 @@ async function recordLastUsed(
 export function createDefaultMcpRegistry(): McpToolRegistry {
   const registry = new McpToolRegistry();
   registerSpaceTools(registry);
+  registerLedgerTools(registry);
   return registry;
 }
 
@@ -254,16 +292,21 @@ export function registerMcpRoutes(
         return c.json(jsonRpcError(id, -32602, `Unknown tool: ${params.name}`), 200);
       }
 
-      if (!auth.principal.scopes.includes(tool.requiredScope)) {
+      const requiredScope =
+        typeof tool.requiredScope === "function"
+          ? tool.requiredScope(rawArgs ?? {})
+          : tool.requiredScope;
+
+      if (!auth.principal.scopes.includes(requiredScope)) {
         c.header(
           "WWW-Authenticate",
           buildWwwAuthenticate(publicOrigin, {
             error: "insufficient_scope",
-            scope: tool.requiredScope,
+            scope: requiredScope,
           }),
         );
         return c.json(
-          jsonRpcError(id, -32003, `Insufficient scope: requires ${tool.requiredScope}`),
+          jsonRpcError(id, -32003, `Insufficient scope: requires ${requiredScope}`),
           403,
         );
       }

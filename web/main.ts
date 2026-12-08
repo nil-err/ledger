@@ -1,3 +1,13 @@
+import {
+  accountsPanel,
+  categoriesPanel,
+  DICTIONARY_ERRORS,
+  transfersPanel,
+  type AccountItem,
+  type CategoryTreeItem,
+  type TransferItem,
+} from "./dictionaries";
+
 interface Space {
   id: string;
   kind: "personal" | "household";
@@ -76,6 +86,7 @@ const errors = new Map(Object.entries({
   invalid_pat_expiration: "令牌过期时间无效或早于当前时间。",
   pat_not_found: "未找到该个人访问令牌。",
   credential_not_allowed: "此接口仅允许通过网页会话访问。",
+  ...DICTIONARY_ERRORS,
 }));
 const dateTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
 
@@ -482,11 +493,14 @@ async function renderSettings(view: Me, join: AuthOptions) {
   const base = selected ? "/api/spaces/" + selected.id : "";
   const household = selected?.kind === "household";
   const owner = selected?.role === "owner";
-  const [members, householdInvites, signupInvites, pats] = await Promise.all([
+  const [members, householdInvites, signupInvites, pats, accountData, categoryData, transferData] = await Promise.all([
     household ? api<{ members: Member[] }>(base + "/members") : null,
     household && owner ? api<{ invites: Invite[] }>(base + "/invites") : null,
     view.user.is_admin ? api<{ invites: Invite[] }>("/api/admin/invites") : null,
     api<{ tokens: PatToken[] }>("/api/tokens"),
+    selected ? api<{ accounts: AccountItem[] }>(base + "/accounts?include_archived=true") : null,
+    selected ? api<{ tree: CategoryTreeItem[] }>(base + "/categories?include_archived=true") : null,
+    selected ? api<{ transfers: TransferItem[] }>(base + "/transfers?limit=20") : null,
   ]);
 
   account.replaceChildren(node("span", view.user.display_name), action("退出登录", async () => {
@@ -531,6 +545,17 @@ async function renderSettings(view: Me, join: AuthOptions) {
     column.append(details);
     if (members) column.append(membersPanel(selected, members.members));
     if (householdInvites) column.append(invitePanel("家庭空间邀请码", base + "/invites", householdInvites.invites, true));
+    const dictDeps = {
+      api,
+      inform,
+      reload,
+      formatDateTime: (iso: string) => dateTime.format(new Date(iso)),
+    };
+    if (accountData) column.append(accountsPanel(selected, accountData.accounts, dictDeps));
+    if (categoryData) column.append(categoriesPanel(selected, categoryData.tree, dictDeps));
+    if (accountData && transferData) {
+      column.append(transfersPanel(selected, accountData.accounts, transferData.transfers, dictDeps));
+    }
   }
   if (signupInvites) column.append(invitePanel("注册邀请码", "/api/admin/invites", signupInvites.invites, false));
   column.append(patPanel(pats.tokens));
