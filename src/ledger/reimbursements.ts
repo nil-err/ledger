@@ -13,6 +13,7 @@ import {
   OptimisticLockConflictError,
   runWithOptimisticLockRetry,
 } from "../platform/d1";
+import { prepareDraftReimbursementAttachmentDeletion } from "./attachments";
 import { resolveActiveSpace, type ActorContext } from "./dictionaries";
 import { executeIdempotentCommand, parseIdempotencyKey } from "./idempotency";
 import { safeMinorUnits } from "./purchase-amounts";
@@ -2693,6 +2694,13 @@ export async function deleteReimbursement(
 
         const nowIso = ctx.clock.nowIso();
         const nextVersion = existing.version + 1;
+        const attachmentCleanupStatements = await prepareDraftReimbursementAttachmentDeletion(
+          ctx.db,
+          ctx.clock,
+          space.id,
+          reimbursementId,
+          attemptToken,
+        );
         const statements: D1PreparedStatement[] = [
           ctx.credentialGuard(),
           spaceWriteGuard(ctx.db, space.id, ctx.userId),
@@ -2717,6 +2725,7 @@ export async function deleteReimbursement(
               space.id, reimbursementId, reimbursementId,
             ],
           ),
+          ...attachmentCleanupStatements,
           ctx.db
             .prepare(`DELETE FROM reimbursement_items WHERE space_id = ? AND reimbursement_id = ?`)
             .bind(space.id, reimbursementId),
@@ -2725,7 +2734,21 @@ export async function deleteReimbursement(
             .bind(space.id, reimbursementId),
         ];
 
-        await guardedBatch(ctx.db, statements, conflictError);
+        try {
+          await guardedBatch(ctx.db, statements, conflictError);
+        } catch (error) {
+          if (error instanceof AuthError) throw error;
+          const errText =
+            error instanceof Error
+              ? error.cause instanceof Error
+                ? `${error.message} | ${error.cause.message}`
+                : error.message
+              : String(error);
+          if (errText.includes("FOREIGN KEY constraint failed")) {
+            throw new AuthError(409, "reimbursement_in_use");
+          }
+          throw error;
+        }
         return {
           space_id: space.id,
           deleted_reimbursement_id: reimbursementId,

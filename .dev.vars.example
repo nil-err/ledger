@@ -15,7 +15,9 @@ GOOGLE_OAUTH_CLIENT_ID=replace-with-google-oauth-client-id
 GOOGLE_OAUTH_CLIENT_SECRET=replace-with-google-oauth-client-secret
 
 # Optional R2 S3-compatible presigning credentials (T10+)
+R2_S3_ENDPOINT=https://00000000000000000000000000000000.r2.cloudflarestorage.com
 R2_ACCOUNT_ID=00000000000000000000000000000000
+R2_BUCKET_NAME=ledger-attachments-example
 R2_ACCESS_KEY_ID=replace-with-r2-access-key-id
 R2_SECRET_ACCESS_KEY=replace-with-r2-secret-access-key
-R2_BUCKET_NAME=ledger-attachments-example
+SPACE_STORAGE_QUOTA_BYTES=536870912

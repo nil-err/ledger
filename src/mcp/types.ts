@@ -20,6 +20,7 @@ export interface McpToolContext {
   readonly db: D1Database;
   readonly clock: ClockPort;
   readonly principal: Principal;
+  readonly publicOrigin: string;
   credentialGuard(): D1PreparedStatement;
 }
 

@@ -1,4 +1,5 @@
 import { centsToDecimalString, parseDecimalToCents } from "./account-payload";
+import { createAttachmentSection } from "./attachments";
 import type { AccountItem } from "./dictionaries";
 import type { OverviewMember, OverviewSpace } from "./overview";
 
@@ -150,6 +151,7 @@ export const REIMBURSEMENT_ERRORS: Readonly<Record<string, string>> = {
   reimbursement_claim_exceeds_net: "申报金额超过明细剩余可报销净额，请先调整申报额。",
   reimbursement_has_payouts: "已有打款流水的报销单不可退回草稿。",
   reimbursement_in_use: "该报销单已被冲抵或打款记录引用，无法删除。",
+  reimbursement_has_attachments: "该报销单仍挂载附件或存在定稿中的附件，请先删除附件后再删除草稿。",
   payout_exceeds_claimed: "累计打款额超过该明细申报金额。",
   reimbursement_write_conflict: "报销单或关联记录已被并发修改，请刷新后重试。",
   adjustment_exceeds_over_reimbursed: "调整金额超过当前未预留的超额余额。",
@@ -1110,6 +1112,23 @@ export async function buildReimbursementsPage(params: {
       }
       inBox.append(ul);
       body.append(inBox);
+    }
+
+    // Direct-to-R2 invoice/receipt attachments for this Reimbursement
+    const attachmentsSection = createAttachmentSection({
+      spaceId: selectedSpace.id,
+      targets: [{ targetType: "reimbursement", targetId: reimb.id, label: "报销单附件" }],
+      title: "发票与报销附件",
+      deps,
+    });
+    body.append(attachmentsSection.element);
+    details.addEventListener("toggle", () => {
+      if (details.open) {
+        void attachmentsSection.ensureLoaded();
+      }
+    });
+    if (details.open) {
+      void attachmentsSection.ensureLoaded();
     }
 
     details.append(summaryEl, body);
