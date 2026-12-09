@@ -20,7 +20,9 @@ Single-context repo:
 │   ├── adr/
 │   │   ├── 0001-space-first-multitenancy-and-d1-auth.md
 │   │   ├── 0002-order-items-as-single-accounting-source.md
-│   │   └── 0003-decoupled-r2-presigned-attachments.md
+│   │   ├── 0003-decoupled-r2-presigned-attachments.md
+│   │   ├── 0004-multi-source-statements-and-payment-legs.md
+│   │   └── 0005-incomes-beneficiaries-and-unmatched-refunds.md
 │   └── architecture.md
 └── src/
 ```

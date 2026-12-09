@@ -1,8 +1,8 @@
 # Ledger 技术架构蓝图
 
-本文档沉淀 `nil-err/ledger` 经多轮需求访谈与两轮独立架构评审后的完整技术蓝图，涵盖系统架构、认证与浏览器安全边界、D1 原子并发契约、完整 `STRICT` SQLite Schema（按分期迁移前缀可独立运行）、核心状态机与计算口径、深模块边界与测试 Seam、14 个 MCP 深工具契约、极简 Web 看板职责及 4 阶段 16 个垂直切片交付路线图。
+本文档沉淀 `nil-err/ledger` 经多轮需求访谈、两轮独立架构评审及真实多平台账单数据模型增强（Q1–Q12）后的完整技术蓝图，涵盖系统架构、认证与浏览器安全边界、D1 原子并发与迁移安全契约、完整 `STRICT` SQLite Schema（含已上线基线 `0001..0009` 与增量演进 `0010`/`0011`/`0012`/`0013`）、核心状态机与计算口径、深模块边界与测试 Seam、15 个 MCP 深工具契约（全量 `< 1.8KB` 精简 Schema）、极简 Web 看板职责及含 Phase 2.5（M0–M2）的 19 个垂直切片交付路线图。
 
-> 阅读前置：领域术语以仓库根目录 [GLOSSARY.md](../GLOSSARY.md) 为唯一权威词汇表；不可逆架构取舍详见 [docs/adr/](adr/)。
+> 阅读前置：领域术语以仓库根目录 [GLOSSARY.md](../GLOSSARY.md) 为唯一权威词汇表；不可逆架构取舍与 ADR 演进关系详见 [docs/adr/](adr/)（其中 [ADR-0004](adr/0004-multi-source-statements-and-payment-legs.md) 与 [ADR-0005](adr/0005-incomes-beneficiaries-and-unmatched-refunds.md) 显式扩展/修正了 [ADR-0002](adr/0002-order-items-as-single-accounting-source.md)）。
 
 ---
 
@@ -21,7 +21,7 @@
   - 全系统金额与汇率比率统一使用整数存储（SQLite `STRICT` `INTEGER` 且受限于 JS 安全整数范围 `[-9007199254740991, 9007199254740991]`）。跨币种折算与分摊在 Worker 内部使用 `BigInt` 整数比率精确运算，验证结果落入 JS 安全整数范围后转回 `number` 传入 D1 binding（不直接向 D1 binding 传 `BigInt`）。
   - 每个 **Space** 配置独立 **Base Currency**（默认 `CNY`；产生首笔账务记录时同批冻结 `base_currency_locked = 1`）与默认 IANA 时区（默认 `Asia/Shanghai`，写入前按 `Intl.DateTimeFormat` 校验合法性）。
   - **日期与时间戳命名与严格解析约定**：
-    - 业务本地日期统一命名为 `*_on`（如 `paid_on`、`ordered_on`、`refunded_on`、`transferred_on`、`purchased_on`、`opened_on`、`finished_on`、`occurred_on`、`settled_on`、`disposed_on`），格式 `YYYY-MM-DD`，省略时按空间当前 IANA 时区回填，严禁使用 UTC 日期直接回填。**空间修改默认时区仅影响后续新记账与相对“今日”的计算，绝不追溯改写历史 `*_on` 本地日期。**
+    - 业务本地日期统一命名为 `*_on`（如 `paid_on`、`ordered_on`、`refunded_on`、`transferred_on`、`received_on`、`purchased_on`、`opened_on`、`finished_on`、`occurred_on`、`settled_on`、`disposed_on`），格式 `YYYY-MM-DD`，省略时按空间当前 IANA 时区回填，严禁使用 UTC 日期直接回填。**空间修改默认时区仅影响后续新记账与相对“今日”的计算，绝不追溯改写历史 `*_on` 本地日期。**
     - 审计时间戳统一命名为 `*_at`，存储固定 3 位毫秒精度的 UTC ISO-8601 字符串且以 `Z` 结尾（`YYYY-MM-DDTHH:MM:SS.sssZ`）。
     - **应用层严格校验**：DDL 中的 `GLOB` / `LIKE '%Z'` 仅作粗粒度形态兜底；应用层写入前必须对全部 `*_on` 做严格公历合法性校验（如拒绝 `2026-02-30`、月份 `13`）并对全部 `*_at` 归一化为固定 24 字符毫秒精度 UTC `Z` 文本，保证文本字典序比较与时间序严格一致。
 
@@ -30,10 +30,10 @@
 - 彻底放弃 Notion 同步层，不维护任何外部笔记双向同步。
 - 不开放公网自助注册，不自建邮箱发信（SMTP）与密码找回流程。
 - 不使用 Cloudflare KV 存储 OAuth 授权码、Refresh Token、吊销状态或 DCR 客户端（规避免费版 1,000 写/天上限与最终一致性）。
-- 不在 **Household Space** 内叠加记录级 `private/shared` 可见性字段；一期不做 `viewer` 只读角色，也不做行级“仅允许修改自己记录”锁。
-- 一期不做成员间 AA 欠款清算（Splitwise），仅保留 `payer_user_id` 与 `claimant_user_id` 支持按人筛选与汇总。
+- 不在 **Household Space** 内叠加记录级 `private/shared` 可见性字段；一期不做 `viewer` 只读角色，也不做行级“仅允许修改自己记录”锁（空间级 **Beneficiary** 与 **Settlement Role** 仅用于消费归属与筛选分组，不构成行级可见性 ACL）。
+- 一期不做成员间 AA 欠款清算（Splitwise），但保留 `payer_user_id`、`claimant_user_id`、`recipient_user_id`、`beneficiary_id` 及 `incomes(income_type = 'shared_recovery')` 支持按人筛选汇总与实收 AA/代付回款记录。
 - 不做强复式记账与账户余额实时强制对平（保留两层账户字典与可选余额校准快照）。
-- 不在 Cloudflare Worker 内代理大文件传输或执行图片压缩。
+- 不在 Cloudflare Worker 内代理大文件传输、执行图片压缩，也不在 Worker 服务端解密微信加密 `.xlsx` 或全量解析超大 `GB18030` `.csv`（均由本地 CLI 解密转码并按小分片经 PAT 上传）。
 
 ---
 
@@ -45,13 +45,13 @@
 flowchart TB
     subgraph Clients["客户端入口"]
         MCPClient["远程 AI Agent<br/>(Streamable HTTP MCP + OAuth 2.1)"]
-        LocalClient["本地 CLI / iOS 快捷指令 / 导入脚本<br/>(Bearer PAT)"]
+        LocalClient["本地 CLI / iOS 快捷指令 / 账单解析导入器<br/>(Bearer PAT, 本地解密 .xlsx / GB18030 .csv 分片上传)"]
         Browser["极简 Web 看板<br/>(Static Assets + Same-Origin Session)"]
     end
 
     subgraph Edge["Cloudflare Worker (Hono)"]
         EdgeGuard["Origin / CSRF / Rate Limit / Auth Guard<br/>(JWT / PAT / Session + Live space_members)"]
-        MCPSurface["MCP Transport Surface<br/>(Stateless Streamable HTTP, 14 Deep Tools)"]
+        MCPSurface["MCP Transport Surface<br/>(Stateless Streamable HTTP, 15 Deep Tools < 1.8KB)"]
         APISurface["HTTP / Web API Surface<br/>(REST + OAuth 2.1 + Admin + Presign)"]
 
         subgraph Core["Deep Domain Modules (单命令聚合提交)"]
@@ -159,13 +159,16 @@ flowchart TB
 1. 入口鉴权解析出 `user_id` 与目标 `space_id`（入参优先，否则回退 `users.default_space_id`）。
 2. **最终写入屏障（Closing TOCTOU）**：不仅在请求入口检查 `space_members` 与 `spaces.status = 'active'`，**所有空间内写命令在最终提交的 `db.batch()` 内都必须附带 `_batch_guard` 断言**：
    `EXISTS(SELECT 1 FROM spaces s JOIN space_members sm ON sm.space_id = s.id WHERE s.id = :space_id AND s.status = 'active' AND sm.user_id = :actor_id)`（管理操作附加 `AND sm.role = 'owner'`），彻底消除「读 `active` 后空间开始解散再落盘写入」的竞态窗口。新用户凭家庭邀请码注册时尚无 `Membership`，按 §2.2 在邀请码核销同批单独执行目标空间 `spaces.status = 'active'` 断言。
-3. **成员角色归属写入校验与历史保留**：写入或修改 `payments.payer_user_id`、`reimbursements.claimant_user_id` 时在同批 `_batch_guard` 中校验该用户当前属于 `space_members(space_id, user_id)`；成员后续退出或被移除后，历史记录完整保留其 `user_id`（外键指向 `users(id) ON DELETE RESTRICT`）。
+3. **成员角色归属写入校验与历史保留**：写入或修改 `payments.payer_user_id`、`reimbursements.claimant_user_id`、`incomes.recipient_user_id`、`beneficiaries.linked_user_id` 时在同批 `_batch_guard` 中校验该用户当前属于 `space_members(space_id, user_id)`；成员后续退出或被移除后，历史记录完整保留其 `user_id`（外键指向 `users(id) ON DELETE RESTRICT`）。
 
 ---
 
-## 3. 完整 D1 SQLite `STRICT` Schema 蓝图（按增量迁移前缀对齐）
+## 3. 完整 D1 SQLite `STRICT` Schema 蓝图（已上线基线 `0001..0009` + 增量演进 `0010..0013`）
 
-> 说明：以下 5 段 DDL 严格按增量迁移依赖顺序编排（每张表标注所属 Ticket `-- [Migration: T<N>]`），既可整体执行，也保证任意分期前缀（如 `T1..T5`、`T1..T10`、`T1..T12`、`T1..T13`）均可独立建表并完成首个真实写入，绝不出现缺失父表的 `no such table` 错误。全表启用 `STRICT`、`PRAGMA foreign_keys = ON`，空间内引用一律使用复合外键 `(space_id, ref_id)`，财务历史表一律 `ON DELETE RESTRICT`。
+> 说明：
+> 1. **已合并迁移不可变铁律**：仓库 `migrations/0001..0009`（对应 T1–T11）已合入 `main` 并部署上线，**严禁修改任何已合并的 `0001..0009` 文件**；§3.1–§3.4 为基线设计快照（以 `migrations/0001..0009` 实际 SQL 为线上基线真相）。
+> 2. **向前增量演进**：真实多平台账单模型增强通过 `0010_m1_bill_model_core.sql`（§3.5，M1）与 `0011_m2_multi_source_import.sql`（§3.6，M2）向前迁移；Phase 3 固定资产与消耗品表位于 §3.7（`0012` / `0013`，直接复用 M1 的 `categories.direction` 与 `incomes.asset_sale_proceeds`，不依赖 `0011`）。
+> 3. 全表启用 `STRICT`、`PRAGMA foreign_keys = ON`，空间内引用一律使用复合外键 `(space_id, ref_id)`，财务历史表一律 `ON DELETE RESTRICT`。涉及改 `CHECK` / `NOT NULL` / 复合 FK 的重建严格遵循 §4.7 的 D1 6 步安全重建协议。
 
 ### 3.1 底座、身份、OAuth 2.1 与多空间表（T1–T4）
 
@@ -889,16 +892,907 @@ CREATE INDEX idx_upload_tickets_order_item ON upload_tickets(space_id, order_ite
 CREATE INDEX idx_upload_tickets_reimb ON upload_tickets(space_id, reimbursement_id) WHERE reimbursement_id IS NOT NULL;
 ```
 
-### 3.5 固定资产、资产附件关联与日用消耗品表（T12–T13）
+### 3.5 核心账务模型增强增量迁移（M1：`0010_m1_bill_model_core.sql`）
+
+> 本迁移严格基于已合并的 `migrations/0001..0009` 向前演进：在单一 D1 迁移事务顶部开启 `PRAGMA defer_foreign_keys = ON;`，按 §4.7 验证过的 6 步重建协议（`_tmp_<t> -> DROP <t> -> CREATE <t> -> INSERT INTO <t> -> DROP _tmp_<t>`）安全重建需扩展 `CHECK` / 放宽 `NOT NULL` / 增加复合 FK 的 7 张表（`accounts`、`categories`、`transfers`、`idempotency_records`、`payments`、`order_items`、`refunds`），新增 `beneficiaries`、`payment_legs`、`incomes` 三张一级表，并确定性回填历史 `payments` 的主资金腿与渠道优惠腿。
 
 ```sql
--- [Migration: T12] 固定资产（原始购入成本不可变 + 退款成本累计派生净成本）与资产附件专用关联表
+PRAGMA defer_foreign_keys = ON;
+
+-- [Migration: M1 / 0010] 1. 重建 accounts：funding_subtype 扩展 'investment'（Q6）
+-- 入向外键：transfers(from/to)、payments(channel/funding)、reimbursement_payouts(reimbursed_account)
+CREATE TABLE _tmp_accounts (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  account_kind TEXT NOT NULL,
+  funding_subtype TEXT,
+  currency TEXT NOT NULL,
+  billing_day INTEGER,
+  due_day INTEGER,
+  balance_snapshot_cents INTEGER,
+  balance_snapshot_at TEXT,
+  is_archived INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+) STRICT;
+
+INSERT INTO _tmp_accounts
+SELECT id, space_id, name, account_kind, funding_subtype, currency, billing_day, due_day,
+       balance_snapshot_cents, balance_snapshot_at, is_archived, created_at, updated_at
+FROM accounts;
+
+DROP TABLE accounts;
+
+CREATE TABLE accounts (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE RESTRICT,
+  name TEXT NOT NULL,
+  account_kind TEXT NOT NULL CHECK (account_kind IN ('payment_channel', 'funding_account')),
+  funding_subtype TEXT,
+  currency TEXT NOT NULL DEFAULT 'CNY' CHECK (length(currency) = 3),
+  billing_day INTEGER CHECK (billing_day IS NULL OR (billing_day BETWEEN 1 AND 31)),
+  due_day INTEGER CHECK (due_day IS NULL OR (due_day BETWEEN 1 AND 31)),
+  balance_snapshot_cents INTEGER CHECK (
+    balance_snapshot_cents IS NULL OR
+    (balance_snapshot_cents BETWEEN -9007199254740991 AND 9007199254740991)
+  ),
+  balance_snapshot_at TEXT CHECK (balance_snapshot_at IS NULL OR balance_snapshot_at LIKE '%Z'),
+  is_archived INTEGER NOT NULL DEFAULT 0 CHECK (is_archived IN (0, 1)),
+  created_at TEXT NOT NULL CHECK (created_at LIKE '%Z'),
+  updated_at TEXT NOT NULL CHECK (updated_at LIKE '%Z'),
+  CHECK (
+    (account_kind = 'payment_channel'
+      AND funding_subtype IS NULL
+      AND billing_day IS NULL
+      AND due_day IS NULL
+      AND balance_snapshot_cents IS NULL
+      AND balance_snapshot_at IS NULL) OR
+    (account_kind = 'funding_account'
+      AND funding_subtype IS NOT NULL
+      AND funding_subtype IN ('debit_card', 'credit_card', 'cash', 'stored_value', 'investment', 'other')
+      AND (funding_subtype = 'credit_card' OR (billing_day IS NULL AND due_day IS NULL)))
+  ),
+  CHECK ((balance_snapshot_cents IS NULL) = (balance_snapshot_at IS NULL)),
+  UNIQUE (space_id, id, account_kind),
+  UNIQUE (space_id, account_kind, name)
+) STRICT;
+
+INSERT INTO accounts
+SELECT id, space_id, name, account_kind, funding_subtype, currency, billing_day, due_day,
+       balance_snapshot_cents, balance_snapshot_at, is_archived, created_at, updated_at
+FROM _tmp_accounts;
+
+DROP TABLE _tmp_accounts;
+
+CREATE INDEX idx_accounts_space_kind ON accounts(space_id, account_kind, is_archived, name);
+
+-- [Migration: M1 / 0010] 2. 重建 categories：增加 direction ('expense'/'income') 与同向自引用复合外键（Q1）
+-- 入向外键：categories 自引用、order_items(category_id)
+CREATE TABLE _tmp_categories (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL,
+  level INTEGER NOT NULL,
+  parent_id TEXT,
+  parent_level INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  sort_order INTEGER NOT NULL,
+  is_archived INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+) STRICT;
+
+INSERT INTO _tmp_categories
+SELECT id, space_id, level, parent_id, parent_level, name, sort_order, is_archived, created_at, updated_at
+FROM categories;
+
+DROP TABLE categories;
+
+CREATE TABLE categories (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE RESTRICT,
+  direction TEXT NOT NULL DEFAULT 'expense' CHECK (direction IN ('expense', 'income')),
+  level INTEGER NOT NULL CHECK (level IN (1, 2)),
+  parent_id TEXT,
+  parent_level INTEGER NOT NULL DEFAULT 1 CHECK (parent_level = 1),
+  name TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  is_archived INTEGER NOT NULL DEFAULT 0 CHECK (is_archived IN (0, 1)),
+  created_at TEXT NOT NULL CHECK (created_at LIKE '%Z'),
+  updated_at TEXT NOT NULL CHECK (updated_at LIKE '%Z'),
+  CHECK (
+    (level = 1 AND parent_id IS NULL) OR
+    (level = 2 AND parent_id IS NOT NULL AND parent_id != id)
+  ),
+  UNIQUE (space_id, id),
+  UNIQUE (space_id, id, level),
+  UNIQUE (space_id, id, direction),
+  UNIQUE (space_id, id, level, direction),
+  FOREIGN KEY (space_id, parent_id, parent_level, direction)
+    REFERENCES categories(space_id, id, level, direction) ON DELETE RESTRICT
+) STRICT;
+
+INSERT INTO categories (
+  id, space_id, direction, level, parent_id, parent_level, name, sort_order, is_archived, created_at, updated_at
+)
+SELECT id, space_id, 'expense', level, parent_id, parent_level, name, sort_order, is_archived, created_at, updated_at
+FROM _tmp_categories
+ORDER BY level ASC, id ASC;
+
+DROP TABLE _tmp_categories;
+
+-- 同空间内允许支出树与收入树各自存在同名分类（如"其他"/"红包"）
+CREATE UNIQUE INDEX uq_categories_space_dir_parent_name
+  ON categories(space_id, direction, COALESCE(parent_id, ''), name);
+CREATE INDEX idx_categories_parent ON categories(space_id, parent_id);
+CREATE INDEX idx_categories_space_dir ON categories(space_id, direction, is_archived, sort_order);
+
+-- [Migration: M1 / 0010] 3. 重建 transfers：扩展 investment_purchase / investment_redeem（Q6，零入向外键）
+CREATE TABLE _tmp_transfers (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL,
+  from_account_id TEXT NOT NULL,
+  to_account_id TEXT NOT NULL,
+  funding_account_kind TEXT NOT NULL,
+  transfer_type TEXT NOT NULL,
+  currency TEXT NOT NULL,
+  amount_cents INTEGER NOT NULL,
+  base_amount_cents INTEGER NOT NULL,
+  fx_rate_num INTEGER,
+  fx_rate_den INTEGER,
+  fx_source TEXT,
+  transferred_on TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  import_batch_id TEXT,
+  version INTEGER NOT NULL,
+  manually_edited_at TEXT,
+  note TEXT,
+  created_by_user_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+) STRICT;
+
+INSERT INTO _tmp_transfers SELECT * FROM transfers;
+DROP TABLE transfers;
+
+CREATE TABLE transfers (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE RESTRICT,
+  from_account_id TEXT NOT NULL,
+  to_account_id TEXT NOT NULL,
+  funding_account_kind TEXT NOT NULL DEFAULT 'funding_account' CHECK (funding_account_kind = 'funding_account'),
+  transfer_type TEXT NOT NULL CHECK (
+    transfer_type IN ('bank_transfer', 'credit_repayment', 'top_up', 'withdrawal', 'investment_purchase', 'investment_redeem', 'other')
+  ),
+  currency TEXT NOT NULL CHECK (length(currency) = 3),
+  amount_cents INTEGER NOT NULL CHECK (amount_cents > 0 AND amount_cents <= 9007199254740991),
+  base_amount_cents INTEGER NOT NULL CHECK (base_amount_cents > 0 AND base_amount_cents <= 9007199254740991),
+  fx_rate_num INTEGER CHECK (fx_rate_num IS NULL OR (fx_rate_num BETWEEN 1 AND 9007199254740991)),
+  fx_rate_den INTEGER CHECK (fx_rate_den IS NULL OR (fx_rate_den BETWEEN 1 AND 9007199254740991)),
+  fx_source TEXT CHECK (fx_source IS NULL OR fx_source IN ('same_currency', 'actual_settlement', 'manual_ratio')),
+  transferred_on TEXT NOT NULL CHECK (transferred_on GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+  idempotency_key TEXT NOT NULL,
+  import_batch_id TEXT,
+  version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+  manually_edited_at TEXT CHECK (manually_edited_at IS NULL OR manually_edited_at LIKE '%Z'),
+  note TEXT,
+  created_by_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  created_at TEXT NOT NULL CHECK (created_at LIKE '%Z'),
+  updated_at TEXT NOT NULL CHECK (updated_at LIKE '%Z'),
+  CHECK (from_account_id != to_account_id),
+  CHECK ((fx_rate_num IS NULL) = (fx_rate_den IS NULL)),
+  UNIQUE (space_id, id),
+  UNIQUE (space_id, idempotency_key),
+  FOREIGN KEY (space_id, from_account_id, funding_account_kind) REFERENCES accounts(space_id, id, account_kind) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, to_account_id, funding_account_kind) REFERENCES accounts(space_id, id, account_kind) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, import_batch_id) REFERENCES import_batches(space_id, id) ON DELETE RESTRICT
+) STRICT;
+
+INSERT INTO transfers SELECT * FROM _tmp_transfers;
+DROP TABLE _tmp_transfers;
+
+CREATE INDEX idx_transfers_space_on ON transfers(space_id, transferred_on);
+CREATE INDEX idx_transfers_from_acct ON transfers(space_id, from_account_id);
+CREATE INDEX idx_transfers_to_acct ON transfers(space_id, to_account_id);
+CREATE INDEX idx_transfers_batch ON transfers(space_id, import_batch_id) WHERE import_batch_id IS NOT NULL;
+
+-- [Migration: M1 / 0010] 4. 重建 idempotency_records：扩展 record_income 与 import_batch_chunk（零入向外键）
+CREATE TABLE _tmp_idempotency_records (
+  space_id TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  actor_user_id TEXT NOT NULL,
+  credential_namespace TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  status TEXT NOT NULL,
+  resource_id TEXT NOT NULL,
+  response_json TEXT NOT NULL,
+  import_batch_id TEXT,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+) STRICT;
+
+INSERT INTO _tmp_idempotency_records SELECT * FROM idempotency_records;
+DROP TABLE idempotency_records;
+
+CREATE TABLE idempotency_records (
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE RESTRICT,
+  scope TEXT NOT NULL CHECK (scope IN (
+    'record_purchase',
+    'record_refund',
+    'record_transfer',
+    'record_income',
+    'record_reimbursement_payout',
+    'log_consumable_event',
+    'import_batch_draft',
+    'import_batch_chunk'
+  )),
+  idempotency_key TEXT NOT NULL,
+  actor_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  credential_namespace TEXT NOT NULL CHECK (credential_namespace IN ('web', 'mcp_oauth', 'pat')),
+  request_hash TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'completed' CHECK (status = 'completed'),
+  resource_id TEXT NOT NULL,
+  response_json TEXT NOT NULL,
+  import_batch_id TEXT,
+  created_at TEXT NOT NULL CHECK (created_at LIKE '%Z'),
+  expires_at TEXT NOT NULL CHECK (expires_at LIKE '%Z'),
+  PRIMARY KEY (space_id, scope, idempotency_key),
+  FOREIGN KEY (space_id, import_batch_id) REFERENCES import_batches(space_id, id) ON DELETE RESTRICT
+) STRICT;
+
+INSERT INTO idempotency_records SELECT * FROM _tmp_idempotency_records;
+DROP TABLE _tmp_idempotency_records;
+
+CREATE INDEX idx_idempotency_batch ON idempotency_records(space_id, import_batch_id) WHERE import_batch_id IS NOT NULL;
+CREATE INDEX idx_idempotency_expiry ON idempotency_records(expires_at);
+
+-- [Migration: M1 / 0010] 5. 新增空间级消费人/受益人字典 beneficiaries（Q9）
+CREATE TABLE beneficiaries (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE RESTRICT,
+  name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+  linked_user_id TEXT REFERENCES users(id) ON DELETE RESTRICT,
+  default_category_id TEXT,
+  default_category_direction TEXT NOT NULL DEFAULT 'expense' CHECK (default_category_direction = 'expense'),
+  is_archived INTEGER NOT NULL DEFAULT 0 CHECK (is_archived IN (0, 1)),
+  created_at TEXT NOT NULL CHECK (created_at LIKE '%Z'),
+  updated_at TEXT NOT NULL CHECK (updated_at LIKE '%Z'),
+  UNIQUE (space_id, id),
+  UNIQUE (space_id, name),
+  FOREIGN KEY (space_id, default_category_id, default_category_direction)
+    REFERENCES categories(space_id, id, direction) ON DELETE RESTRICT
+) STRICT;
+
+CREATE UNIQUE INDEX uq_beneficiaries_space_user
+  ON beneficiaries(space_id, linked_user_id)
+  WHERE linked_user_id IS NOT NULL;
+CREATE INDEX idx_beneficiaries_space ON beneficiaries(space_id, is_archived, name);
+
+-- [Migration: M1 / 0010] 6. 重建 payments：funding_account_id 可空 + 亲属卡/明细完备度/立减未拆标记（Q2, Q4, Q7, Q9）
+-- 入向外键：orders(payment_id)、file_links(payment_id)、upload_tickets(payment_id)
+CREATE TABLE _tmp_payments (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL,
+  channel_account_id TEXT,
+  channel_account_kind TEXT NOT NULL,
+  funding_account_id TEXT NOT NULL,
+  funding_account_kind TEXT NOT NULL,
+  payer_user_id TEXT,
+  external_payment_no TEXT,
+  idempotency_key TEXT NOT NULL,
+  currency TEXT NOT NULL,
+  amount_cents INTEGER NOT NULL,
+  base_amount_cents INTEGER NOT NULL,
+  fx_rate_num INTEGER,
+  fx_rate_den INTEGER,
+  fx_source TEXT NOT NULL,
+  platform_discount_cents INTEGER NOT NULL,
+  platform_fee_cents INTEGER NOT NULL,
+  paid_at TEXT NOT NULL,
+  paid_on TEXT NOT NULL,
+  reconcile_status TEXT NOT NULL,
+  reconcile_note TEXT,
+  import_batch_id TEXT,
+  version INTEGER NOT NULL,
+  last_write_token TEXT NOT NULL,
+  manually_edited_at TEXT,
+  created_by_user_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+) STRICT;
+
+INSERT INTO _tmp_payments SELECT * FROM payments;
+DROP TABLE payments;
+
+CREATE TABLE payments (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE RESTRICT,
+  channel_account_id TEXT,
+  channel_account_kind TEXT NOT NULL DEFAULT 'payment_channel' CHECK (channel_account_kind = 'payment_channel'),
+  -- 单主腿冗余缓存：恰有 1 条 funding_account 腿时非空；0 条（零自费或待补资金账户）或 >=2 条（混合支付）时置 NULL
+  funding_account_id TEXT,
+  funding_account_kind TEXT NOT NULL DEFAULT 'funding_account' CHECK (funding_account_kind = 'funding_account'),
+  payer_user_id TEXT REFERENCES users(id) ON DELETE RESTRICT,
+  settlement_role TEXT NOT NULL DEFAULT 'self' CHECK (settlement_role IN ('self', 'family_card', 'proxy_pay')),
+  beneficiary_id TEXT,
+  detail_status TEXT NOT NULL DEFAULT 'detailed' CHECK (detail_status IN ('detailed', 'summary_only')),
+  promo_unsplit INTEGER NOT NULL DEFAULT 0 CHECK (promo_unsplit IN (0, 1)),
+  external_payment_no TEXT,
+  idempotency_key TEXT NOT NULL,
+  currency TEXT NOT NULL CHECK (length(currency) = 3),
+  amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0 AND amount_cents <= 9007199254740991),
+  base_amount_cents INTEGER NOT NULL CHECK (base_amount_cents >= 0 AND base_amount_cents <= 9007199254740991),
+  fx_rate_num INTEGER CHECK (fx_rate_num IS NULL OR (fx_rate_num BETWEEN 1 AND 9007199254740991)),
+  fx_rate_den INTEGER CHECK (fx_rate_den IS NULL OR (fx_rate_den BETWEEN 1 AND 9007199254740991)),
+  fx_source TEXT NOT NULL CHECK (fx_source IN ('same_currency', 'actual_settlement', 'manual_ratio')),
+  platform_discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (platform_discount_cents >= 0 AND platform_discount_cents <= 9007199254740991),
+  platform_fee_cents INTEGER NOT NULL DEFAULT 0 CHECK (platform_fee_cents >= 0 AND platform_fee_cents <= 9007199254740991),
+  paid_at TEXT NOT NULL CHECK (paid_at LIKE '%Z'),
+  paid_on TEXT NOT NULL CHECK (paid_on GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+  reconcile_status TEXT NOT NULL DEFAULT 'reconciled' CHECK (reconcile_status IN ('reconciled', 'needs_review', 'draft_import')),
+  reconcile_note TEXT,
+  import_batch_id TEXT,
+  version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+  last_write_token TEXT NOT NULL DEFAULT '',
+  manually_edited_at TEXT CHECK (manually_edited_at IS NULL OR manually_edited_at LIKE '%Z'),
+  created_by_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  created_at TEXT NOT NULL CHECK (created_at LIKE '%Z'),
+  updated_at TEXT NOT NULL CHECK (updated_at LIKE '%Z'),
+  CHECK ((fx_rate_num IS NULL) = (fx_rate_den IS NULL)),
+  UNIQUE (space_id, id),
+  UNIQUE (space_id, idempotency_key),
+  FOREIGN KEY (space_id, channel_account_id, channel_account_kind) REFERENCES accounts(space_id, id, account_kind) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, funding_account_id, funding_account_kind) REFERENCES accounts(space_id, id, account_kind) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, beneficiary_id) REFERENCES beneficiaries(space_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, import_batch_id) REFERENCES import_batches(space_id, id) ON DELETE RESTRICT
+) STRICT;
+
+INSERT INTO payments (
+  id, space_id, channel_account_id, channel_account_kind, funding_account_id, funding_account_kind,
+  payer_user_id, settlement_role, beneficiary_id, detail_status, promo_unsplit,
+  external_payment_no, idempotency_key, currency, amount_cents, base_amount_cents,
+  fx_rate_num, fx_rate_den, fx_source, platform_discount_cents, platform_fee_cents,
+  paid_at, paid_on, reconcile_status, reconcile_note, import_batch_id,
+  version, last_write_token, manually_edited_at, created_by_user_id, created_at, updated_at
+)
+SELECT
+  id, space_id, channel_account_id, channel_account_kind,
+  CASE WHEN amount_cents > 0 THEN funding_account_id ELSE NULL END,
+  funding_account_kind,
+  payer_user_id, 'self', NULL, 'detailed', 0,
+  external_payment_no, idempotency_key, currency, amount_cents, base_amount_cents,
+  fx_rate_num, fx_rate_den, fx_source, platform_discount_cents, platform_fee_cents,
+  paid_at, paid_on, reconcile_status, reconcile_note, import_batch_id,
+  version, last_write_token, manually_edited_at, created_by_user_id, created_at, updated_at
+FROM _tmp_payments;
+
+DROP TABLE _tmp_payments;
+
+CREATE UNIQUE INDEX uq_payments_external_no
+  ON payments(space_id, COALESCE(channel_account_id, ''), external_payment_no)
+  WHERE external_payment_no IS NOT NULL;
+CREATE INDEX idx_payments_space_on ON payments(space_id, paid_on);
+CREATE INDEX idx_payments_reconcile ON payments(space_id, reconcile_status);
+CREATE INDEX idx_payments_channel ON payments(space_id, channel_account_id) WHERE channel_account_id IS NOT NULL;
+CREATE INDEX idx_payments_funding ON payments(space_id, funding_account_id) WHERE funding_account_id IS NOT NULL;
+CREATE INDEX idx_payments_batch ON payments(space_id, import_batch_id) WHERE import_batch_id IS NOT NULL;
+CREATE INDEX idx_payments_payer ON payments(payer_user_id) WHERE payer_user_id IS NOT NULL;
+CREATE INDEX idx_payments_creator ON payments(created_by_user_id);
+CREATE INDEX idx_payments_beneficiary ON payments(space_id, beneficiary_id) WHERE beneficiary_id IS NOT NULL;
+CREATE INDEX idx_payments_role_detail ON payments(space_id, settlement_role, detail_status, paid_on);
+
+-- [Migration: M1 / 0010] 7. 新增多资金源与非自费优惠构成子表 payment_legs（Q4, Q7）并回填历史主腿/渠道优惠腿
+CREATE TABLE payment_legs (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE RESTRICT,
+  payment_id TEXT NOT NULL,
+  leg_type TEXT NOT NULL CHECK (
+    leg_type IN ('funding_account', 'channel_promo', 'bank_promo', 'prepaid_benefit', 'third_party_covered')
+  ),
+  funding_account_id TEXT,
+  funding_account_kind TEXT NOT NULL DEFAULT 'funding_account' CHECK (funding_account_kind = 'funding_account'),
+  amount_cents INTEGER NOT NULL CHECK (amount_cents > 0 AND amount_cents <= 9007199254740991),
+  base_amount_cents INTEGER CHECK (
+    base_amount_cents IS NULL OR (base_amount_cents >= 0 AND base_amount_cents <= 9007199254740991)
+  ),
+  label TEXT,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL CHECK (created_at LIKE '%Z'),
+  updated_at TEXT NOT NULL CHECK (updated_at LIKE '%Z'),
+  CHECK (
+    (leg_type = 'funding_account' AND funding_account_id IS NOT NULL AND base_amount_cents IS NOT NULL) OR
+    (leg_type != 'funding_account' AND funding_account_id IS NULL)
+  ),
+  UNIQUE (space_id, id),
+  FOREIGN KEY (space_id, payment_id) REFERENCES payments(space_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, funding_account_id, funding_account_kind) REFERENCES accounts(space_id, id, account_kind) ON DELETE RESTRICT
+) STRICT;
+
+-- 同一支付下同一资金账户至多存在一条 funding_account 腿；非资金腿允许叠加多条优惠/权益
+CREATE UNIQUE INDEX uq_payment_legs_funding_acct
+  ON payment_legs(space_id, payment_id, funding_account_id)
+  WHERE leg_type = 'funding_account' AND funding_account_id IS NOT NULL;
+CREATE INDEX idx_payment_legs_payment ON payment_legs(space_id, payment_id, sort_order);
+CREATE INDEX idx_payment_legs_funding ON payment_legs(space_id, funding_account_id) WHERE funding_account_id IS NOT NULL;
+
+INSERT INTO payment_legs (
+  id, space_id, payment_id, leg_type, funding_account_id, funding_account_kind,
+  amount_cents, base_amount_cents, label, sort_order, created_at, updated_at
+)
+SELECT
+  'mig0010_fund_' || p.id, p.space_id, p.id, 'funding_account', p.funding_account_id, 'funding_account',
+  p.amount_cents, p.base_amount_cents, NULL, 0, p.created_at, p.updated_at
+FROM payments p
+WHERE p.funding_account_id IS NOT NULL AND p.amount_cents > 0;
+
+INSERT INTO payment_legs (
+  id, space_id, payment_id, leg_type, funding_account_id, funding_account_kind,
+  amount_cents, base_amount_cents, label, sort_order, created_at, updated_at
+)
+SELECT
+  'mig0010_promo_' || p.id, p.space_id, p.id, 'channel_promo', NULL, 'funding_account',
+  p.platform_discount_cents,
+  CASE WHEN p.currency = s.base_currency THEN p.platform_discount_cents ELSE NULL END,
+  NULL, 1, p.created_at, p.updated_at
+FROM payments p
+JOIN spaces s ON s.id = p.space_id
+WHERE p.platform_discount_cents > 0;
+
+-- [Migration: M1 / 0010] 8. 重建 order_items：增加 beneficiary_id 与支出方向分类复合外键（Q1, Q9）
+-- 入向外键：allocation_adjustments、refunds、reimbursement_items、file_links、upload_tickets
+CREATE TABLE _tmp_order_items (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL,
+  order_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  category_id TEXT NOT NULL,
+  accounting_type TEXT NOT NULL,
+  quantity INTEGER NOT NULL,
+  gross_order_cents INTEGER NOT NULL,
+  allocated_discount_cents INTEGER NOT NULL,
+  allocated_shipping_cents INTEGER NOT NULL,
+  allocated_order_cents INTEGER NOT NULL,
+  allocated_payment_cents INTEGER NOT NULL,
+  allocated_base_cents INTEGER NOT NULL,
+  refund_basis_anchor_order_cents INTEGER NOT NULL,
+  refund_basis_anchor_base_cents INTEGER NOT NULL,
+  allocation_frozen INTEGER NOT NULL,
+  is_estimated INTEGER NOT NULL,
+  reconcile_status TEXT NOT NULL,
+  import_batch_id TEXT,
+  version INTEGER NOT NULL,
+  manually_edited_at TEXT,
+  note TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+) STRICT;
+
+INSERT INTO _tmp_order_items SELECT * FROM order_items;
+DROP TABLE order_items;
+
+CREATE TABLE order_items (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE RESTRICT,
+  order_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  category_id TEXT NOT NULL,
+  category_direction TEXT NOT NULL DEFAULT 'expense' CHECK (category_direction = 'expense'),
+  beneficiary_id TEXT,                                   -- 为空时继承父 payments.beneficiary_id
+  accounting_type TEXT NOT NULL CHECK (
+    accounting_type IN ('daily_expense', 'asset_purchase', 'consumable_purchase', 'reimbursable_advance')
+  ),
+  quantity INTEGER NOT NULL DEFAULT 1 CHECK (quantity >= 1 AND quantity <= 1000000),
+  gross_order_cents INTEGER NOT NULL CHECK (gross_order_cents >= 0 AND gross_order_cents <= 9007199254740991),
+  allocated_discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (allocated_discount_cents >= 0 AND allocated_discount_cents <= 9007199254740991),
+  allocated_shipping_cents INTEGER NOT NULL DEFAULT 0 CHECK (allocated_shipping_cents >= 0 AND allocated_shipping_cents <= 9007199254740991),
+  allocated_order_cents INTEGER NOT NULL CHECK (allocated_order_cents >= 0 AND allocated_order_cents <= 9007199254740991),
+  allocated_payment_cents INTEGER NOT NULL CHECK (allocated_payment_cents >= 0 AND allocated_payment_cents <= 9007199254740991),
+  allocated_base_cents INTEGER NOT NULL CHECK (allocated_base_cents >= 0 AND allocated_base_cents <= 9007199254740991),
+  refund_basis_anchor_order_cents INTEGER NOT NULL DEFAULT 0 CHECK (
+    refund_basis_anchor_order_cents >= 0 AND refund_basis_anchor_order_cents <= allocated_order_cents
+  ),
+  refund_basis_anchor_base_cents INTEGER NOT NULL DEFAULT 0 CHECK (
+    refund_basis_anchor_base_cents >= 0 AND refund_basis_anchor_base_cents <= allocated_base_cents
+  ),
+  allocation_frozen INTEGER NOT NULL DEFAULT 0 CHECK (allocation_frozen IN (0, 1)),
+  is_estimated INTEGER NOT NULL DEFAULT 0 CHECK (is_estimated IN (0, 1)),
+  reconcile_status TEXT NOT NULL DEFAULT 'reconciled' CHECK (reconcile_status IN ('reconciled', 'needs_review', 'draft_import')),
+  import_batch_id TEXT,
+  version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+  manually_edited_at TEXT CHECK (manually_edited_at IS NULL OR manually_edited_at LIKE '%Z'),
+  note TEXT,
+  created_at TEXT NOT NULL CHECK (created_at LIKE '%Z'),
+  updated_at TEXT NOT NULL CHECK (updated_at LIKE '%Z'),
+  UNIQUE (space_id, id),
+  FOREIGN KEY (space_id, order_id) REFERENCES orders(space_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, category_id, category_direction) REFERENCES categories(space_id, id, direction) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, beneficiary_id) REFERENCES beneficiaries(space_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, import_batch_id) REFERENCES import_batches(space_id, id) ON DELETE RESTRICT
+) STRICT;
+
+INSERT INTO order_items (
+  id, space_id, order_id, title, category_id, category_direction, beneficiary_id,
+  accounting_type, quantity, gross_order_cents, allocated_discount_cents, allocated_shipping_cents,
+  allocated_order_cents, allocated_payment_cents, allocated_base_cents,
+  refund_basis_anchor_order_cents, refund_basis_anchor_base_cents,
+  allocation_frozen, is_estimated, reconcile_status, import_batch_id,
+  version, manually_edited_at, note, created_at, updated_at
+)
+SELECT
+  id, space_id, order_id, title, category_id, 'expense', NULL,
+  accounting_type, quantity, gross_order_cents, allocated_discount_cents, allocated_shipping_cents,
+  allocated_order_cents, allocated_payment_cents, allocated_base_cents,
+  refund_basis_anchor_order_cents, refund_basis_anchor_base_cents,
+  allocation_frozen, is_estimated, reconcile_status, import_batch_id,
+  version, manually_edited_at, note, created_at, updated_at
+FROM _tmp_order_items;
+
+DROP TABLE _tmp_order_items;
+
+CREATE INDEX idx_order_items_order ON order_items(space_id, order_id);
+CREATE INDEX idx_order_items_category ON order_items(space_id, category_id);
+CREATE INDEX idx_order_items_reporting ON order_items(space_id, reconcile_status, accounting_type, category_id);
+CREATE INDEX idx_order_items_batch ON order_items(space_id, import_batch_id) WHERE import_batch_id IS NOT NULL;
+CREATE INDEX idx_order_items_beneficiary ON order_items(space_id, beneficiary_id) WHERE beneficiary_id IS NOT NULL;
+
+-- [Migration: M1 / 0010] 9. 重建 refunds：支持 matched/candidate/unmatched 三态、可空 order_item_id 与独立乐观锁（Q3, Q10，零入向外键）
+CREATE TABLE _tmp_refunds (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL,
+  order_item_id TEXT NOT NULL,
+  currency TEXT NOT NULL,
+  amount_cents INTEGER NOT NULL,
+  principal_base_cents INTEGER NOT NULL,
+  base_amount_cents INTEGER NOT NULL,
+  fx_gain_loss_base_cents INTEGER NOT NULL,
+  fx_rate_num INTEGER,
+  fx_rate_den INTEGER,
+  fx_source TEXT NOT NULL,
+  refunded_on TEXT NOT NULL,
+  external_refund_no TEXT,
+  idempotency_key TEXT NOT NULL,
+  import_batch_id TEXT,
+  note TEXT,
+  created_by_user_id TEXT NOT NULL,
+  created_at TEXT NOT NULL
+) STRICT;
+
+INSERT INTO _tmp_refunds SELECT * FROM refunds;
+DROP TABLE refunds;
+
+CREATE TABLE refunds (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE RESTRICT,
+  match_status TEXT NOT NULL DEFAULT 'matched' CHECK (match_status IN ('matched', 'candidate', 'unmatched')),
+  order_item_id TEXT,                                    -- matched 时必填，candidate/unmatched 时必须 NULL
+  candidate_order_item_id TEXT,                          -- 仅 candidate（唯一启发式命中）时非空，供待核对一键确认
+  channel_account_id TEXT,
+  channel_account_kind TEXT NOT NULL DEFAULT 'payment_channel' CHECK (channel_account_kind = 'payment_channel'),
+  destination_account_id TEXT,                           -- 退款实际入账资金账户（可空）
+  destination_account_kind TEXT NOT NULL DEFAULT 'funding_account' CHECK (destination_account_kind = 'funding_account'),
+  counterparty_name TEXT,
+  original_external_order_no TEXT,                       -- 规范化原单号（如去 _1 后缀），供后续补导历史账单自动回挂
+  currency TEXT NOT NULL CHECK (length(currency) = 3),
+  amount_cents INTEGER NOT NULL CHECK (amount_cents > 0 AND amount_cents <= 9007199254740991),
+  principal_base_cents INTEGER NOT NULL CHECK (principal_base_cents >= 0 AND principal_base_cents <= 9007199254740991),
+  base_amount_cents INTEGER NOT NULL CHECK (base_amount_cents >= 0 AND base_amount_cents <= 9007199254740991),
+  fx_gain_loss_base_cents INTEGER NOT NULL DEFAULT 0 CHECK (
+    fx_gain_loss_base_cents = base_amount_cents - principal_base_cents AND
+    fx_gain_loss_base_cents BETWEEN -9007199254740991 AND 9007199254740991
+  ),
+  fx_rate_num INTEGER CHECK (fx_rate_num IS NULL OR (fx_rate_num BETWEEN 1 AND 9007199254740991)),
+  fx_rate_den INTEGER CHECK (fx_rate_den IS NULL OR (fx_rate_den BETWEEN 1 AND 9007199254740991)),
+  fx_source TEXT NOT NULL CHECK (fx_source IN ('same_currency', 'actual_settlement', 'manual_ratio')),
+  refunded_on TEXT NOT NULL CHECK (refunded_on GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+  external_refund_no TEXT,
+  reconcile_status TEXT NOT NULL DEFAULT 'reconciled' CHECK (reconcile_status IN ('reconciled', 'needs_review', 'draft_import')),
+  reconcile_note TEXT,
+  idempotency_key TEXT NOT NULL,
+  import_batch_id TEXT,
+  version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+  last_write_token TEXT NOT NULL DEFAULT '',
+  manually_edited_at TEXT CHECK (manually_edited_at IS NULL OR manually_edited_at LIKE '%Z'),
+  note TEXT,
+  created_by_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  created_at TEXT NOT NULL CHECK (created_at LIKE '%Z'),
+  updated_at TEXT NOT NULL CHECK (updated_at LIKE '%Z'),
+  CHECK ((fx_rate_num IS NULL) = (fx_rate_den IS NULL)),
+  CHECK (
+    (match_status = 'matched' AND order_item_id IS NOT NULL AND candidate_order_item_id IS NULL) OR
+    (match_status = 'candidate' AND order_item_id IS NULL AND candidate_order_item_id IS NOT NULL AND reconcile_status != 'reconciled') OR
+    (match_status = 'unmatched' AND order_item_id IS NULL AND candidate_order_item_id IS NULL)
+  ),
+  UNIQUE (space_id, id),
+  UNIQUE (space_id, idempotency_key),
+  FOREIGN KEY (space_id, order_item_id) REFERENCES order_items(space_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, candidate_order_item_id) REFERENCES order_items(space_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, channel_account_id, channel_account_kind) REFERENCES accounts(space_id, id, account_kind) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, destination_account_id, destination_account_kind) REFERENCES accounts(space_id, id, account_kind) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, import_batch_id) REFERENCES import_batches(space_id, id) ON DELETE RESTRICT
+) STRICT;
+
+INSERT INTO refunds (
+  id, space_id, match_status, order_item_id, candidate_order_item_id,
+  channel_account_id, channel_account_kind, destination_account_id, destination_account_kind,
+  counterparty_name, original_external_order_no,
+  currency, amount_cents, principal_base_cents, base_amount_cents, fx_gain_loss_base_cents,
+  fx_rate_num, fx_rate_den, fx_source, refunded_on, external_refund_no,
+  reconcile_status, reconcile_note, idempotency_key, import_batch_id,
+  version, last_write_token, manually_edited_at, note, created_by_user_id, created_at, updated_at
+)
+SELECT
+  id, space_id, 'matched', order_item_id, NULL,
+  NULL, 'payment_channel', NULL, 'funding_account',
+  NULL, NULL,
+  currency, amount_cents, principal_base_cents, base_amount_cents, fx_gain_loss_base_cents,
+  fx_rate_num, fx_rate_den, fx_source, refunded_on, external_refund_no,
+  CASE
+    WHEN EXISTS (
+      SELECT 1 FROM import_batches ib
+      WHERE ib.space_id = _tmp_refunds.space_id
+        AND ib.id = _tmp_refunds.import_batch_id
+        AND ib.status = 'draft'
+    ) THEN 'draft_import'
+    ELSE 'reconciled'
+  END,
+  NULL, idempotency_key, import_batch_id,
+  1, '', NULL, note, created_by_user_id, created_at, created_at
+FROM _tmp_refunds;
+
+DROP TABLE _tmp_refunds;
+
+-- 分离已匹配与孤儿态外部退款单号唯一索引，规避 SQLite NULL != NULL 导致孤儿退款重复入库
+CREATE UNIQUE INDEX uq_refunds_matched_external_no
+  ON refunds(space_id, order_item_id, external_refund_no)
+  WHERE order_item_id IS NOT NULL AND external_refund_no IS NOT NULL;
+CREATE UNIQUE INDEX uq_refunds_unmatched_external_no
+  ON refunds(space_id, COALESCE(channel_account_id, ''), external_refund_no)
+  WHERE order_item_id IS NULL AND external_refund_no IS NOT NULL;
+CREATE INDEX idx_refunds_item ON refunds(space_id, order_item_id) WHERE order_item_id IS NOT NULL;
+CREATE INDEX idx_refunds_candidate ON refunds(space_id, candidate_order_item_id) WHERE candidate_order_item_id IS NOT NULL;
+CREATE INDEX idx_refunds_match_review ON refunds(space_id, match_status, reconcile_status, refunded_on);
+CREATE INDEX idx_refunds_orig_order_no ON refunds(space_id, original_external_order_no) WHERE original_external_order_no IS NOT NULL;
+CREATE INDEX idx_refunds_space_on ON refunds(space_id, refunded_on);
+CREATE INDEX idx_refunds_batch ON refunds(space_id, import_batch_id) WHERE import_batch_id IS NOT NULL;
+CREATE INDEX idx_refunds_creator ON refunds(created_by_user_id);
+
+-- [Migration: M1 / 0010] 10. 新增一级收入与非退款回款表 incomes（Q1, Q6, Q7）
+CREATE TABLE incomes (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE RESTRICT,
+  income_type TEXT NOT NULL CHECK (
+    income_type IN ('real_income', 'asset_sale_proceeds', 'shared_recovery', 'investment_income')
+  ),
+  category_id TEXT NOT NULL,
+  category_direction TEXT NOT NULL DEFAULT 'income' CHECK (category_direction = 'income'),
+  channel_account_id TEXT,
+  channel_account_kind TEXT NOT NULL DEFAULT 'payment_channel' CHECK (channel_account_kind = 'payment_channel'),
+  -- 导入缺失入账账户时允许为空，但硬件约束必须处于 needs_review 或 draft_import
+  destination_account_id TEXT,
+  destination_account_kind TEXT NOT NULL DEFAULT 'funding_account' CHECK (destination_account_kind = 'funding_account'),
+  recipient_user_id TEXT REFERENCES users(id) ON DELETE RESTRICT,
+  beneficiary_id TEXT,
+  counterparty_name TEXT NOT NULL CHECK (length(trim(counterparty_name)) > 0),
+  title TEXT NOT NULL CHECK (length(trim(title)) > 0),
+  linked_order_item_id TEXT,                             -- 仅 shared_recovery 可选关联原支出 Order Item
+  currency TEXT NOT NULL CHECK (length(currency) = 3),
+  amount_cents INTEGER NOT NULL CHECK (amount_cents > 0 AND amount_cents <= 9007199254740991),
+  base_amount_cents INTEGER NOT NULL CHECK (base_amount_cents >= 0 AND base_amount_cents <= 9007199254740991),
+  fx_rate_num INTEGER CHECK (fx_rate_num IS NULL OR (fx_rate_num BETWEEN 1 AND 9007199254740991)),
+  fx_rate_den INTEGER CHECK (fx_rate_den IS NULL OR (fx_rate_den BETWEEN 1 AND 9007199254740991)),
+  fx_source TEXT NOT NULL CHECK (fx_source IN ('same_currency', 'actual_settlement', 'manual_ratio')),
+  received_at TEXT NOT NULL CHECK (received_at LIKE '%Z'),
+  received_on TEXT NOT NULL CHECK (received_on GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+  external_income_no TEXT,
+  reconcile_status TEXT NOT NULL DEFAULT 'reconciled' CHECK (reconcile_status IN ('reconciled', 'needs_review', 'draft_import')),
+  reconcile_note TEXT,
+  idempotency_key TEXT NOT NULL,
+  import_batch_id TEXT,
+  version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+  last_write_token TEXT NOT NULL DEFAULT '',
+  manually_edited_at TEXT CHECK (manually_edited_at IS NULL OR manually_edited_at LIKE '%Z'),
+  note TEXT,
+  created_by_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  created_at TEXT NOT NULL CHECK (created_at LIKE '%Z'),
+  updated_at TEXT NOT NULL CHECK (updated_at LIKE '%Z'),
+  CHECK ((fx_rate_num IS NULL) = (fx_rate_den IS NULL)),
+  CHECK (linked_order_item_id IS NULL OR income_type = 'shared_recovery'),
+  CHECK (reconcile_status != 'reconciled' OR destination_account_id IS NOT NULL),
+  UNIQUE (space_id, id),
+  UNIQUE (space_id, id, income_type),                    -- 供 T12 assets.disposal_income_id 硬约束指向 asset_sale_proceeds
+  UNIQUE (space_id, idempotency_key),
+  FOREIGN KEY (space_id, category_id, category_direction) REFERENCES categories(space_id, id, direction) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, channel_account_id, channel_account_kind) REFERENCES accounts(space_id, id, account_kind) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, destination_account_id, destination_account_kind) REFERENCES accounts(space_id, id, account_kind) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, beneficiary_id) REFERENCES beneficiaries(space_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, linked_order_item_id) REFERENCES order_items(space_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, import_batch_id) REFERENCES import_batches(space_id, id) ON DELETE RESTRICT
+) STRICT;
+
+CREATE UNIQUE INDEX uq_incomes_external_no
+  ON incomes(space_id, COALESCE(channel_account_id, ''), external_income_no)
+  WHERE external_income_no IS NOT NULL;
+CREATE INDEX idx_incomes_space_on ON incomes(space_id, received_on);
+CREATE INDEX idx_incomes_reporting ON incomes(space_id, reconcile_status, income_type, category_id, received_on);
+CREATE INDEX idx_incomes_dest_acct ON incomes(space_id, destination_account_id) WHERE destination_account_id IS NOT NULL;
+CREATE INDEX idx_incomes_linked_item ON incomes(space_id, linked_order_item_id) WHERE linked_order_item_id IS NOT NULL;
+CREATE INDEX idx_incomes_batch ON incomes(space_id, import_batch_id) WHERE import_batch_id IS NOT NULL;
+CREATE INDEX idx_incomes_beneficiary ON incomes(space_id, beneficiary_id) WHERE beneficiary_id IS NOT NULL;
+CREATE INDEX idx_incomes_recipient ON incomes(recipient_user_id) WHERE recipient_user_id IS NOT NULL;
+```
+
+### 3.6 多源原始账单对账层与 50,000 行分片导入增量迁移（M2：`0011_m2_multi_source_import.sql`）
+
+> 本迁移在 `0010` 之上使用 §4.7 的 6 步重建协议放宽 `import_batches.row_count` 上限至 `50,000` 并引入可续传分片状态机，同时新增 `source_records` 与 N:M 6 目标映射表 `source_record_links`（与 `file_links` 同构）。
+
+```sql
+PRAGMA defer_foreign_keys = ON;
+
+-- [Migration: M2 / 0011] 1. 重建 import_batches：上限扩至 50,000 行 + 分片预览与可续传 commit/rollback 状态机（Q11）
+-- 入向外键：idempotency_records、transfers、payments、orders、order_items、refunds、incomes
+CREATE TABLE _tmp_import_batches (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL,
+  created_by_user_id TEXT NOT NULL,
+  source_platform TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  status TEXT NOT NULL,
+  row_count INTEGER NOT NULL,
+  needs_review_count INTEGER NOT NULL,
+  version INTEGER NOT NULL,
+  last_write_token TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  committed_at TEXT,
+  rolled_back_at TEXT
+) STRICT;
+
+INSERT INTO _tmp_import_batches SELECT * FROM import_batches;
+DROP TABLE import_batches;
+
+CREATE TABLE import_batches (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE RESTRICT,
+  created_by_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  source_platform TEXT NOT NULL CHECK (length(trim(source_platform)) > 0 AND length(source_platform) <= 64),
+  source_layer TEXT NOT NULL DEFAULT 'payer_channel' CHECK (
+    source_layer IN ('ecommerce', 'consumer_channel', 'payer_channel', 'bank_statement')
+  ),
+  filename TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('draft', 'committing', 'committed', 'rolling_back', 'rolled_back')),
+  row_count INTEGER NOT NULL DEFAULT 0 CHECK (row_count >= 0 AND row_count <= 50000),
+  chunk_count INTEGER NOT NULL DEFAULT 0 CHECK (chunk_count >= 0),
+  needs_review_count INTEGER NOT NULL DEFAULT 0 CHECK (needs_review_count >= 0),
+  ignored_count INTEGER NOT NULL DEFAULT 0 CHECK (ignored_count >= 0),
+  conflict_count INTEGER NOT NULL DEFAULT 0 CHECK (conflict_count >= 0),
+  enriched_count INTEGER NOT NULL DEFAULT 0 CHECK (enriched_count >= 0),
+  processed_count INTEGER NOT NULL DEFAULT 0 CHECK (processed_count >= 0 AND processed_count <= row_count),
+  version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+  last_write_token TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL CHECK (created_at LIKE '%Z'),
+  committed_at TEXT CHECK (committed_at IS NULL OR committed_at LIKE '%Z'),
+  rolled_back_at TEXT CHECK (rolled_back_at IS NULL OR rolled_back_at LIKE '%Z'),
+  UNIQUE (space_id, id)
+) STRICT;
+
+INSERT INTO import_batches (
+  id, space_id, created_by_user_id, source_platform, source_layer, filename,
+  status, row_count, chunk_count, needs_review_count, ignored_count, conflict_count, enriched_count, processed_count,
+  version, last_write_token, created_at, committed_at, rolled_back_at
+)
+SELECT
+  id, space_id, created_by_user_id, source_platform, 'payer_channel', filename,
+  status, row_count, 0, needs_review_count, 0, 0, 0,
+  CASE WHEN status IN ('committed', 'rolled_back') THEN row_count ELSE 0 END,
+  version, last_write_token, created_at, committed_at, rolled_back_at
+FROM _tmp_import_batches;
+
+DROP TABLE _tmp_import_batches;
+
+CREATE INDEX idx_import_batches_space ON import_batches(space_id, status, created_at);
+
+-- [Migration: M2 / 0011] 2. 新增多源原始账单行表 source_records（Q5, Q8, Q11）
+CREATE TABLE source_records (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE RESTRICT,
+  import_batch_id TEXT,
+  source_platform TEXT NOT NULL CHECK (length(trim(source_platform)) > 0 AND length(source_platform) <= 64),
+  source_layer TEXT NOT NULL CHECK (
+    source_layer IN ('ecommerce', 'consumer_channel', 'payer_channel', 'bank_statement')
+  ),
+  source_row_key TEXT NOT NULL CHECK (length(trim(source_row_key)) > 0),
+  external_trade_no TEXT,
+  merchant_order_no TEXT,
+  bank_ref_no TEXT,
+  occurred_at TEXT CHECK (occurred_at IS NULL OR occurred_at LIKE '%Z'),
+  occurred_on TEXT NOT NULL CHECK (occurred_on GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+  direction TEXT NOT NULL CHECK (direction IN ('expense', 'income', 'refund', 'transfer', 'neutral')),
+  currency TEXT NOT NULL CHECK (length(currency) = 3),
+  amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0 AND amount_cents <= 9007199254740991),
+  counterparty_name TEXT,
+  raw_status TEXT,
+  raw_payload_json TEXT NOT NULL,
+  disposition TEXT NOT NULL DEFAULT 'pending' CHECK (
+    disposition IN ('pending', 'linked', 'enriched', 'ignored', 'conflict')
+  ),
+  disposition_reason TEXT,
+  planned_action_json TEXT,                              -- 草稿态暂存对已有提交记录的补全/校准/回挂计划，commit 时原子应用
+  version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+  last_write_token TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL CHECK (created_at LIKE '%Z'),
+  updated_at TEXT NOT NULL CHECK (updated_at LIKE '%Z'),
+  UNIQUE (space_id, id),
+  UNIQUE (space_id, source_platform, source_row_key),
+  FOREIGN KEY (space_id, import_batch_id) REFERENCES import_batches(space_id, id) ON DELETE RESTRICT
+) STRICT;
+
+CREATE INDEX idx_source_records_batch ON source_records(space_id, import_batch_id, disposition) WHERE import_batch_id IS NOT NULL;
+CREATE INDEX idx_source_records_disposition ON source_records(space_id, disposition, occurred_on);
+CREATE INDEX idx_source_records_trade_no ON source_records(space_id, external_trade_no) WHERE external_trade_no IS NOT NULL;
+CREATE INDEX idx_source_records_merchant_no ON source_records(space_id, merchant_order_no) WHERE merchant_order_no IS NOT NULL;
+CREATE INDEX idx_source_records_bank_ref ON source_records(space_id, bank_ref_no) WHERE bank_ref_no IS NOT NULL;
+CREATE INDEX idx_source_records_match_window ON source_records(space_id, occurred_on, amount_cents, direction);
+
+-- [Migration: M2 / 0011] 3. 新增多源原始行 N:M 目标关联表 source_record_links（Q5, Q8，与 file_links 同构）
+CREATE TABLE source_record_links (
+  id TEXT PRIMARY KEY,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE RESTRICT,
+  source_record_id TEXT NOT NULL,
+  link_role TEXT NOT NULL CHECK (
+    link_role IN ('primary', 'enrichment', 'settlement_calibration', 'conflict_target')
+  ),
+  payment_id TEXT,
+  order_id TEXT,
+  order_item_id TEXT,
+  refund_id TEXT,
+  transfer_id TEXT,
+  income_id TEXT,
+  created_at TEXT NOT NULL CHECK (created_at LIKE '%Z'),
+  CHECK (
+    (payment_id IS NOT NULL) +
+    (order_id IS NOT NULL) +
+    (order_item_id IS NOT NULL) +
+    (refund_id IS NOT NULL) +
+    (transfer_id IS NOT NULL) +
+    (income_id IS NOT NULL) = 1
+  ),
+  UNIQUE (space_id, id),
+  FOREIGN KEY (space_id, source_record_id) REFERENCES source_records(space_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, payment_id) REFERENCES payments(space_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, order_id) REFERENCES orders(space_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, order_item_id) REFERENCES order_items(space_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, refund_id) REFERENCES refunds(space_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, transfer_id) REFERENCES transfers(space_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, income_id) REFERENCES incomes(space_id, id) ON DELETE RESTRICT
+) STRICT;
+
+CREATE UNIQUE INDEX uq_src_links_payment ON source_record_links(space_id, source_record_id, payment_id) WHERE payment_id IS NOT NULL;
+CREATE UNIQUE INDEX uq_src_links_order ON source_record_links(space_id, source_record_id, order_id) WHERE order_id IS NOT NULL;
+CREATE UNIQUE INDEX uq_src_links_order_item ON source_record_links(space_id, source_record_id, order_item_id) WHERE order_item_id IS NOT NULL;
+CREATE UNIQUE INDEX uq_src_links_refund ON source_record_links(space_id, source_record_id, refund_id) WHERE refund_id IS NOT NULL;
+CREATE UNIQUE INDEX uq_src_links_transfer ON source_record_links(space_id, source_record_id, transfer_id) WHERE transfer_id IS NOT NULL;
+CREATE UNIQUE INDEX uq_src_links_income ON source_record_links(space_id, source_record_id, income_id) WHERE income_id IS NOT NULL;
+
+CREATE INDEX idx_src_links_source ON source_record_links(space_id, source_record_id);
+CREATE INDEX idx_src_links_payment ON source_record_links(space_id, payment_id) WHERE payment_id IS NOT NULL;
+CREATE INDEX idx_src_links_order ON source_record_links(space_id, order_id) WHERE order_id IS NOT NULL;
+CREATE INDEX idx_src_links_order_item ON source_record_links(space_id, order_item_id) WHERE order_item_id IS NOT NULL;
+CREATE INDEX idx_src_links_refund ON source_record_links(space_id, refund_id) WHERE refund_id IS NOT NULL;
+CREATE INDEX idx_src_links_transfer ON source_record_links(space_id, transfer_id) WHERE transfer_id IS NOT NULL;
+CREATE INDEX idx_src_links_income ON source_record_links(space_id, income_id) WHERE income_id IS NOT NULL;
+```
+
+### 3.7 固定资产、资产附件关联与日用消耗品表（T12–T13：`0012` / `0013`）
+
+```sql
+-- [Migration: T12 / 0012] 固定资产（复用 M1 支出分类与 incomes.asset_sale_proceeds）与资产附件专用关联表
 CREATE TABLE assets (
   id TEXT PRIMARY KEY,
   space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE RESTRICT,
   order_item_id TEXT,                                    -- NULL 表示无订单补录旧物
   name TEXT NOT NULL,
   category_id TEXT NOT NULL,
+  category_direction TEXT NOT NULL DEFAULT 'expense' CHECK (category_direction = 'expense'),
   purchased_on TEXT NOT NULL CHECK (purchased_on GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
   -- 原始不可变购入成本：NULL 表示旧物成本未知，0 表示明确免费/零元购
   purchase_base_cents INTEGER CHECK (purchase_base_cents IS NULL OR (purchase_base_cents >= 0 AND purchase_base_cents <= 9007199254740991)),
@@ -912,6 +1806,9 @@ CREATE TABLE assets (
   status TEXT NOT NULL DEFAULT 'in_use' CHECK (status IN ('in_use', 'idle', 'sold', 'retired', 'returned')),
   disposed_on TEXT CHECK (disposed_on IS NULL OR disposed_on GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
   disposal_proceeds_base_cents INTEGER CHECK (disposal_proceeds_base_cents IS NULL OR (disposal_proceeds_base_cents >= 0 AND disposal_proceeds_base_cents <= 9007199254740991)),
+  -- 可选关联二手售出回款 Income（硬件约束仅限 income_type = 'asset_sale_proceeds' 且仅 status = 'sold' 时非空）
+  disposal_income_id TEXT,
+  disposal_income_type TEXT NOT NULL DEFAULT 'asset_sale_proceeds' CHECK (disposal_income_type = 'asset_sale_proceeds'),
   version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
   last_write_token TEXT NOT NULL DEFAULT '',
   note TEXT,
@@ -919,16 +1816,21 @@ CREATE TABLE assets (
   updated_at TEXT NOT NULL CHECK (updated_at LIKE '%Z'),
   CHECK (
     (status IN ('sold', 'retired', 'returned') AND disposed_on IS NOT NULL) OR
-    (status IN ('in_use', 'idle') AND disposed_on IS NULL AND disposal_proceeds_base_cents IS NULL)
+    (status IN ('in_use', 'idle') AND disposed_on IS NULL AND disposal_proceeds_base_cents IS NULL AND disposal_income_id IS NULL)
   ),
+  CHECK (disposal_income_id IS NULL OR status = 'sold'),
   UNIQUE (space_id, id),
   FOREIGN KEY (space_id, order_item_id) REFERENCES order_items(space_id, id) ON DELETE RESTRICT,
-  FOREIGN KEY (space_id, category_id) REFERENCES categories(space_id, id) ON DELETE RESTRICT
+  FOREIGN KEY (space_id, category_id, category_direction) REFERENCES categories(space_id, id, direction) ON DELETE RESTRICT,
+  FOREIGN KEY (space_id, disposal_income_id, disposal_income_type) REFERENCES incomes(space_id, id, income_type) ON DELETE RESTRICT
 ) STRICT;
 
 CREATE UNIQUE INDEX uq_assets_order_item
   ON assets(space_id, order_item_id)
   WHERE order_item_id IS NOT NULL;
+CREATE UNIQUE INDEX uq_assets_disposal_income
+  ON assets(space_id, disposal_income_id)
+  WHERE disposal_income_id IS NOT NULL;
 
 CREATE TABLE asset_file_links (
   id TEXT PRIMARY KEY,
@@ -957,12 +1859,13 @@ CREATE TABLE asset_upload_tickets (
   FOREIGN KEY (space_id, asset_id) REFERENCES assets(space_id, id) ON DELETE RESTRICT
 ) STRICT;
 
--- [Migration: T13] 日用消耗品与库存事件日志
+-- [Migration: T13 / 0013] 日用消耗品与库存事件日志
 CREATE TABLE consumables (
   id TEXT PRIMARY KEY,
   space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE RESTRICT,
   name TEXT NOT NULL,
   category_id TEXT NOT NULL,
+  category_direction TEXT NOT NULL DEFAULT 'expense' CHECK (category_direction = 'expense'),
   unit TEXT NOT NULL DEFAULT '件',
   stock_qty INTEGER NOT NULL DEFAULT 0 CHECK (stock_qty >= 0 AND stock_qty <= 1000000),
   active_open_qty INTEGER NOT NULL DEFAULT 0 CHECK (active_open_qty IN (0, 1)),
@@ -977,7 +1880,7 @@ CREATE TABLE consumables (
   updated_at TEXT NOT NULL CHECK (updated_at LIKE '%Z'),
   CHECK ((active_open_qty = 0) OR (opened_on IS NOT NULL)),
   UNIQUE (space_id, id),
-  FOREIGN KEY (space_id, category_id) REFERENCES categories(space_id, id) ON DELETE RESTRICT
+  FOREIGN KEY (space_id, category_id, category_direction) REFERENCES categories(space_id, id, direction) ON DELETE RESTRICT
 ) STRICT;
 
 CREATE TABLE consumable_logs (
@@ -1020,17 +1923,17 @@ CREATE INDEX idx_consumable_logs_order_item ON consumable_logs(space_id, order_i
 
 ---
 
-## 4. D1 原子并发契约、关键状态机与计算口径
+## 4. D1 原子并发契约、迁移安全策略、关键状态机与计算口径
 
 ### 4.1 Cloudflare D1 原子读改写与跨聚合乐观锁契约
 
 Workers D1 binding 拒绝应用层发送 `BEGIN` / `COMMIT` / `ROLLBACK`，仅支持以单条 SQL 或 `db.batch([...])` 原子提交预装语句批（批内任一语句违背约束即整批回滚）。系统强制遵循以下规则：
 
-1. **单一命令原子收敛**：所有跨记录/跨模块写操作（「合并支付分摊重算」「退款 + 资产净成本 + 多报销单超额重算」「草稿批次冲突检测 + 清理 + 回滚」「附件 `files` 写入 + ticket 认领 + 配额预占」）必须收敛在**同一应用命令的单次 `db.batch()`** 内。
+1. **单一命令原子收敛**：所有跨记录/跨模块写操作（「合并支付分摊重算 + 多腿同步」「退款/孤儿退款回挂 + 资产净成本 + 多报销单超额重算」「跨源补全/银行立减校准」「草稿批次冲突检测 + 清理 + 回滚」「附件 `files` 写入 + ticket 认领 + 配额预占」）必须收敛在**同一应用命令的单次 `db.batch()`** 内；任意首笔财务写入（`payments` / `transfers` / `incomes`）同批置 `spaces.base_currency_locked = 1`。
 2. **统一空间写入屏障**：全部空间内写命令在 `db.batch()` 顶部附带 `_batch_guard` 断言 `spaces.status = 'active'` 且调用者在 `space_members` 中具备所需角色。
 3. **跨聚合共享版本锁（防写偏）**：
-   - `payments.version` + `payments.last_write_token` 作为整个 Payment 家族（`payments` / `orders` / `order_items` / `refunds` / `allocation_adjustments`）的共享版本根。
-   - 当一条命令同时读取并影响多个聚合根（例如 `record_refund` 或 `adjustFrozenAllocation` 同时涉及 `payments`、受影响的全部 `reimbursements`、关联 `assets` 或 `consumables`），**必须在同一 `db.batch()` 顶部对每一个被读取的聚合根执行条件 `version + 1` + 写入本次 `attempt_id`，并在 `_batch_guard` 中联合断言全部聚合根的 `last_write_token = :attempt_id`**。任一聚合根被并发修改（如同时发生报销打款或资产处置），整批回滚并在命令层执行最多 3 次重读重算重试（耗尽返回 `409 Conflict`）。
+   - `payments.version` + `payments.last_write_token` 作为整个 Payment 家族（`payments` / `payment_legs` / `orders` / `order_items` / `allocation_adjustments`）的共享版本根；脱离父 `Payment` 独立存在的孤儿/候选 `refunds`、独立一级表 `incomes`、原始对账行 `source_records` 与导入批次 `import_batches` 各自维护独立 `version` + `last_write_token`。
+   - 当一条命令同时读取并影响多个聚合根（例如 `record_refund`、孤儿退款 `link_orphan_refund`、`adjustFrozenAllocation` 或多源批量 `bank_promo` 校准同时涉及 `payments`、`refunds`、受影响的全部 `reimbursements`、关联 `assets` 或 `consumables`），**必须在同一 `db.batch()` 顶部对每一个被读取的聚合根执行条件 `version + 1` + 写入本次 `attempt_id`，并在 `_batch_guard` 中联合断言全部聚合根的 `last_write_token = :attempt_id`**。任一聚合根被并发修改（如同时发生报销打款、资产处置或人工编辑），整批回滚并在命令层执行最多 3 次重读重算重试（耗尽返回 `409 Conflict`）。
 
 ### 4.2 命令级幂等、合并支付勾稽与分摊冻结规则
 
@@ -1040,8 +1943,10 @@ Workers D1 binding 拒绝应用层发送 `BEGIN` / `COMMIT` / `ROLLBACK`，仅�
    - **首次并发冲突重读**：两路并发首次请求同键竞态时，后到者捕获 `UNIQUE(space_id, scope, idempotency_key)` 冲突后重读已提交的 `idempotency_records`，校验主体与 `request_hash`（一致返回原结果，不一致返 `409`）。
    - **保留期与草稿撤销清理**：默认 7 天滚动过期清理（`expires_at`）；属于某 `draft` `import_batch_id` 的幂等记录在草稿撤销同批一并删除，避免撤销后重新导入返回已删实体。
 2. **显式完整 `ON CONFLICT` 契约**：
-   - 分类：`ON CONFLICT(space_id, COALESCE(parent_id, ''), name) DO NOTHING`
+   - 分类（M1 升级后）：`ON CONFLICT(space_id, direction, COALESCE(parent_id, ''), name) DO NOTHING`（M1 之前基线为 `ON CONFLICT(space_id, COALESCE(parent_id, ''), name)`）。
    - 带外部单号支付：`ON CONFLICT(space_id, COALESCE(channel_account_id, ''), external_payment_no) WHERE external_payment_no IS NOT NULL DO UPDATE SET updated_at = excluded.updated_at RETURNING id`（原地复用 `payment.id`；空渠道查询统一用 `COALESCE(channel_account_id, '') = COALESCE(?, '')`）。
+   - 带外部单号收入：`ON CONFLICT(space_id, COALESCE(channel_account_id, ''), external_income_no) WHERE external_income_no IS NOT NULL DO NOTHING`。
+   - 原始账单行去重（M2）：`ON CONFLICT(space_id, source_platform, source_row_key) DO NOTHING`。
 3. **分摊冻结与显式审计更正**：
    - 存在任意 `refunds` 或父报销单 `status != 'draft'` 的 `reimbursement_items` 时，自动置 `order_items.allocation_frozen = 1`。普通增删改兄弟订单禁止改写任何冻结明细的 3 个分摊字段；剩余可分摊额仅分配给未冻结明细，无法吸收时标 `reconcile_status = 'needs_review'`。
    - 显式更正冻结明细须写入 `allocation_adjustments`，且在同批 `_batch_guard` 中**同时强制校验两条下限并固化退款计价锚点**：
@@ -1119,7 +2024,7 @@ stateDiagram-v2
 ### 4.5 固定资产与消耗品生命周期规则
 
 - **固定资产（`assets`）**：
-  - 保留原始不可变 `purchase_base_cents`（`NULL` 未知 vs `0` 免费），退款增量累计在 `refunded_base_cents`；净持有成本 `net_cost_base_cents = max(0, purchase_base_cents - refunded_base_cents - COALESCE(disposal_proceeds_base_cents, 0))`。
+  - 保留原始不可变 `purchase_base_cents`（`NULL` 未知 vs `0` 免费），退款增量累计在 `refunded_base_cents`；二手出售处置（`status = 'sold'`）可直接关联或同步生成 M1 的 `incomes(income_type = 'asset_sale_proceeds')` 并写入 `disposal_income_id`（硬件复合 FK 保证仅指向 `asset_sale_proceeds`），同步维护 `disposal_proceeds_base_cents`；净持有成本 `net_cost_base_cents = max(0, purchase_base_cents - refunded_base_cents - COALESCE(disposal_proceeds_base_cents, 0))`。
   - **日均持有成本分母规则**（当 `purchase_base_cents IS NOT NULL` 且 `status != 'returned'`）：
     - 截止日 `end_on`：`status IN ('sold', 'retired')` 取 `disposed_on`；`status IN ('in_use', 'idle')` 取当前空间时区今日。
     - 持有天数 `holding_days = MAX(1, julianday(end_on) - julianday(purchased_on) + 1)`（购入当日即计 1 天，避免除零）；`daily_holding_cost_cents = net_cost_base_cents / holding_days`。
@@ -1135,18 +2040,140 @@ stateDiagram-v2
 
 ### 4.6 草稿批次撤销与空间解散清理
 
-- **仅 `draft` 批次支持物理撤销**：单批上限 200 行，写入与删除按**逐行或小块参数化语句（每条 SQL ≤ 100 绑定参数，适配 D1 限额）**装入单次 `db.batch()` 执行。
-- **冲突清单与 FK 完全一致**：
-  - 系统分摊重算仅递增 `version`，用户手工编辑同步写入 `manually_edited_at`，据此准确区分系统重算与人工改动。
-  - 撤销前同批先清理指向本批次且**已过期/未使用**的 `upload_tickets` / `asset_upload_tickets`（及其已过期的 `pending` 预占），再原子核查全部阻塞引用：`manually_edited_at IS NOT NULL`、跨批次 `orders`、无/异批次子 `order_items`、外部批次 `refunds`、`allocation_adjustments`、`reimbursement_items`、`assets`、`consumable_logs`、`file_links`、`asset_file_links` 及未过期 `upload_tickets` / `asset_upload_tickets`；命中任一即整批中止并返回可定位冲突清单。
-  - 无冲突时按逆 FK 序删除 `refunds` → `order_items` → `orders` → `payments` → `transfers`，**同批删除关联 `idempotency_records`**，再置 `import_batches.status = 'rolled_back'`。
+- **仅 `draft`（及未完结的 `rolling_back`）批次支持物理撤销**：
+  - 小批次（`row_count <= 200`）按每条 SQL ≤ 100 绑定参数装入单次 `db.batch()` 一次完成 `draft -> rolled_back`；
+  - 大批次（M2 扩至 `row_count <= 50,000`）采用**冲突预检锁定 + 有界分片可续传撤销**：首步在同一 `db.batch()` 内原子复核零冲突并把 `import_batches.status` 由 `draft` 切换为 `rolling_back`（立即阻断新分片上传、人工编辑、附件挂载与 `commit`，彻底消除 TOCTOU），随后按 50–100 行/批分片逆 FK 序删除直至归零并置 `rolled_back`（详见 §4.9）。
+- **冲突清单与 FK 完全一致（涵盖 M1/M2/T12/T13 全表）**：
+  - 系统分摊重算仅递增 `version`，用户手工编辑同步写入 `manually_edited_at`，据此准确区分系统重算与人工改动；草稿态对既有已提交记录的补全/校准/回挂仅暂存于 `source_records.planned_action_json`，绝不在 `draft` 阶段就地修改历史已提交实体。
+  - 撤销前同批先清理指向本批次且**已过期/未使用**的 `upload_tickets` / `asset_upload_tickets`（及其已过期的 `pending` 预占），再原子核查全部阻塞引用：本批次 `payments`/`orders`/`order_items`/`refunds`/`incomes`/`transfers` 任一 `manually_edited_at IS NOT NULL`、跨批次 `orders`、无/异批次子 `order_items`、外部批次 `refunds`（含 `order_item_id` 与 `candidate_order_item_id` 双列）、外部批次 `incomes(linked_order_item_id)`、外部批次 `source_record_links`、`allocation_adjustments`、`reimbursement_items`、`assets`（含 `order_item_id` 与 `disposal_income_id`）、`consumable_logs`、`file_links`、`asset_file_links` 及未过期 `upload_tickets` / `asset_upload_tickets`；命中任一即中止并返回可定位冲突清单。
+  - 无冲突时严格按逆 FK 序删除本批次归属行：`source_record_links` → `source_records` → `incomes` → `refunds` → `payment_legs` → `order_items` → `orders` → `payments` → `transfers` → `idempotency_records`，最后置 `import_batches.status = 'rolled_back'`。
 - **空间解散与可恢复 GC 队列（含 `finalizing` 排空与迟到写入复扫）**：
-  1. 管理员/`owner` 发起解散 → `spaces.status = 'deleting'`（凭借 §2.5 写入屏障与 §2.2 邀请码空间活跃屏障，立刻拦截所有普通写、附件 confirm 发布及家庭邀请码核销）。
+  1. 管理员/`owner` 发起解散 → `spaces.status = 'deleting'`（凭借 §2.5 写入屏障与 §2.2 邀请码空间活跃屏障，立刻拦截所有普通写、附件 confirm 发布、分片导入及家庭邀请码核销）。
   2. confirm 阶段 2 的 `CopyObject` 严格绑定短请求超时（`AbortSignal.timeout(15s)` 配合 Workers 请求硬上限）；计算 `drain_after = MAX(put_url_expires_at, confirm_started_at) + grace`（`grace >= 5m`，远大于单次请求超时与重传窗口），并将全部空间 R2 对象键（包含 `staging_r2_key` 与所有已写入的 `final_r2_key`，统一采用 `spaces/{space_id}/` 前缀）入队 `file_gc_jobs`（`uq_file_gc_active_key` 活跃去重）。
   3. GC Worker 通过 `claim_token` + `leased_until` 租约领取到期任务（处理中崩溃超租约可被安全重领；超 `max_attempts` 进入 `dead_letter` 触发告警并支持管理员手工重试），扫描超期 `finalizing` 原子置 `expired` 后幂等清理暂存键与未发布定稿键，且**绝不删除普通运行期处于 `status = 'active'` 的定稿键**。针对 R2 `CopyObject` 源条件检查与目标提交非原子可能引发的极罕见迟到写入：
      - **普通超期 `finalizing` 回收**：首次删除完成后不立即丢弃追踪，自动追加一条带延迟 `not_before_at = now + 15m` 的 `reason = 'verify_delete'` 二次确认删除任务，再次对未发布 `final_r2_key`（前提仍为 `files.status != 'active'`）执行幂等 `DELETE`；
      - **空间解散前缀复扫**：在全部 `pending` / `finalizing` 排空、所有 `file_gc_jobs` 均为 `done` 且超过 `drain_after` 后，**在执行最终 D1 删除前**对 R2 执行一次 `prefix = "spaces/{space_id}/"` 列举复扫；若发现任何迟到对象即继续入队删除并复扫，直至前缀列表为空且超过最大在途窗口。
-  4. 前缀复扫确认全空后，按严格逆 FK 序清理数据库（含过期 `upload_tickets`、`file_gc_jobs`、`invite_code_redemptions`、`invite_codes`）。将 `users.default_space_id = :space_id` 的用户回退至其 **Personal Space**，然后删除 `space_members` 和 `spaces`。
+  4. 前缀复扫确认全空后，按严格逆 FK 序清理数据库（涵盖全部 M1/M2/T12/T13 表）：
+     `asset_upload_tickets` → `asset_file_links` → `upload_tickets` → `file_links` → `file_gc_jobs` → `files` → `reimbursement_offset_applications` → `reimbursement_adjustments` → `reimbursement_payouts` → `reimbursement_items` → `reimbursements` → `source_record_links` → `source_records` → `consumable_logs` → `consumables` → `assets` → `allocation_adjustments` → `incomes` → `refunds` → `payment_legs` → `order_items` → `orders` → `payments` → `transfers` → `idempotency_records` → `import_batches` → `beneficiaries` → `categories`（先 `level = 2` 再 `level = 1`）→ `accounts` → `invite_code_redemptions` → `invite_codes`。随后将 `users.default_space_id = :space_id` 的用户回退至其 **Personal Space**，最后删除 `space_members` 和 `spaces`。
+
+### 4.7 D1 SQLite 安全迁移与外键重建协议（`0010` / `0011` 硬约束）
+
+Cloudflare D1（远程 `wrangler d1 migrations apply` 与本地 `workerd` `db.batch([...])`）均在**隐式单事务**内执行单个迁移文件，且拒绝应用层手动发 `BEGIN`/`COMMIT`：
+
+1. **`ALTER TABLE ... ADD COLUMN` 优先原则**：仅追加可空或带常量默认值的标量列、且无需变更 `CHECK` / `NOT NULL` / 复合外键时，一律优先使用无重建的 `ALTER TABLE ... ADD COLUMN`。
+2. **必须重建表时的三条致命陷阱（已在真实 `workerd` D1 实测复现）**：
+   - **陷阱 A（`PRAGMA foreign_keys = OFF` 失效）**：SQLite 在事务内部无视 `PRAGMA foreign_keys = OFF`；D1 迁移始终在隐式事务中执行，因此该写法直接失效并触发 `FOREIGN KEY constraint failed`。
+   - **陷阱 B（`ALTER TABLE old RENAME TO old_bak` 改写子表 FK）**：SQLite 3.26+ 默认 `legacy_alter_table = OFF`，将父表改名会自动把全部子表的 `REFERENCES old` 改写为 `REFERENCES old_bak`，删掉 `old_bak` 后所有子表外键永久损坏。
+   - **陷阱 C（`PRAGMA defer_foreign_keys = ON` + `CREATE new -> INSERT -> DROP old -> RENAME new TO old` 在非空库提交爆炸）**：当子表已有引用行时，`DROP TABLE old` 会让 SQLite 把事务级未决外键计数 `nDeferredCons` 累加 `+N`，而后续 `ALTER TABLE new RENAME TO old` 属于纯 DDL、**不会扣减 `nDeferredCons`**，导致事务在提交瞬间仍以 `FOREIGN KEY constraint failed` 整批回滚（即使此时 `PRAGMA foreign_key_check` 为空）！
+3. **经实测验证的 D1 6 步安全重建协议**（仅在全库外键均为 `ON DELETE RESTRICT`、零 `ON DELETE CASCADE` / `ON DELETE SET NULL` 前提下安全成立——本仓全部 `0001..0009` 均满足）：
+   ```sql
+   PRAGMA defer_foreign_keys = ON;
+   -- 1) 建无外键临时中转表 _tmp_<t> 并复制存量数据
+   CREATE TABLE _tmp_<t> (...) STRICT;
+   INSERT INTO _tmp_<t> SELECT ... FROM <t>;
+   -- 2) 删除旧表（defer_foreign_keys=ON 挂起子表 RESTRICT 校验并记 +N；无 CASCADE 故零子行丢失）
+   DROP TABLE <t>;
+   -- 3) 以原表名新建目标 Schema（新 CHECK / 可空性 / 复合 FK）
+   CREATE TABLE <t> (...);
+   -- 4) 从 _tmp_<t> 显式回灌数据（逐行 INSERT 触发 SQLite 核销全部子表挂起 FK 计数 -N -> 0！）
+   INSERT INTO <t> (...) SELECT ... FROM _tmp_<t>;
+   -- 5) 清理中转表并重建 <t> 上的全部二级/部分唯一索引
+   DROP TABLE _tmp_<t>;
+   CREATE INDEX ...;
+   ```
+   - `src/platform/d1.ts` 的 `applyMigrations` 仅过滤 `PRAGMA foreign_keys = ON`，会原样保留 `PRAGMA defer_foreign_keys = ON` 在 `db.batch()` 顶部执行，并在事务提交后自动复位为 `0`，同时保持 `PRAGMA foreign_keys = 1` 不变；远程 `wrangler d1 migrations apply --remote` 行为一致。
+4. **`0010` / `0011` 需重建表与入向外键引用链全量核对**：
+
+| 迁移 | 重建表 | 必须重建原因 | `0001..前序迁移` 中所有入向外键（全为 `ON DELETE RESTRICT`） | 回填 / 特殊注意事项 |
+| --- | --- | --- | --- | --- |
+| `0010` (M1) | `accounts` | `funding_subtype` CHECK 扩 `investment` | `transfers(from/to)`、`payments(channel/funding)`、`reimbursement_payouts(reimbursed_account)` | 保留全部列与 `UNIQUE(space_id, id, account_kind)` |
+| `0010` (M1) | `categories` | 新增 `direction`、同向自引用复合 FK 与 `UNIQUE(space_id, id, direction)` | `categories` 自引用、`order_items(category_id)` | 存量统一回填 `direction = 'expense'`，按 `ORDER BY level ASC, id ASC` 回灌；索引升级为 `uq_categories_space_dir_parent_name` |
+| `0010` (M1) | `transfers` | `transfer_type` CHECK 扩理财申购/赎回 | 无入向外键 | 原样回灌并重建 4 个索引 |
+| `0010` (M1) | `idempotency_records` | `scope` CHECK 扩 `record_income`、`import_batch_chunk` | 无入向外键 | 原样回灌并重建 2 个索引（沿用 `0008` 先例） |
+| `0010` (M1) | `payments` | 放宽 `funding_account_id` 为可空、增 `settlement_role`/`beneficiary_id`/`detail_status`/`promo_unsplit` 及复合 FK | `orders(payment_id)`、`file_links(payment_id)`、`upload_tickets(payment_id)` | 先建 `beneficiaries`；存量 `amount_cents = 0` 的 `funding_account_id` 归一置 `NULL`；紧接建 `payment_legs` 并确定性回填主腿与 `channel_promo` 腿 |
+| `0010` (M1) | `order_items` | 增 `beneficiary_id` 复合 FK 与 `category_direction = 'expense'` 复合 FK | `allocation_adjustments`、`refunds`、`reimbursement_items`、`file_links`、`upload_tickets` | 存量回填 `category_direction = 'expense'`、`beneficiary_id = NULL` |
+| `0010` (M1) | `refunds` | 放宽 `order_item_id` 为可空、增 `match_status`/`candidate_order_item_id`/通道入账列与独立乐观锁 | 无入向外键 | 存量置 `match_status = 'matched'`；若归属 `import_batches.status = 'draft'` 则保留 `reconcile_status = 'draft_import'`，否则 `'reconciled'`；拆双部分唯一外部单号索引 |
+| `0011` (M2) | `import_batches` | 放宽 `row_count <= 50000` CHECK、扩 `status` 与分片计数列 | `idempotency_records`、`transfers`、`payments`、`orders`、`order_items`、`refunds`、`incomes`（共 7 张表） | 存量 `committed`/`rolled_back` 回填 `processed_count = row_count`，`draft` 置 `0` |
+
+5. **强制迁移验收测试点（M1 与 M2 交付必过）**：
+   - **空库测试**：从零顺序跑通 `0001..0010`（M1）与 `0001..0011`（M2），并验证新约束正向写入与跨空间/跨方向/越界反例全部按预期拒绝。
+   - **非空升级测试（防 FK 爆炸硬门禁）**：在真实本地 `workerd`/Miniflare D1 上先执行 `0001..0009` 并向**上方表格每一张入向子表**写入至少 1 条关联数据（含 `categories` 二级树、`payments` 含 `platform_discount_cents > 0` 与 `amount_cents = 0`、`refunds` 含 `draft` 批次行），随后执行 `0010`（及 M2 跑 `0011`），强制断言：① 迁移零异常提交；② `PRAGMA foreign_key_check` 返回空集；③ `PRAGMA foreign_keys = 1` 且 `PRAGMA defer_foreign_keys = 0`；④ 全部子表行数零丢失且 `payment_legs` 回填准确；⑤ 迁移后向任一子表插入非法父 ID 仍被 `FOREIGN KEY constraint failed` 拦截。
+   - **生产变更门禁**：对线上 D1 执行 `wrangler d1 migrations apply --remote` 前必须先执行一次全量 SQL 导出快照备份。
+
+### 4.8 多腿资金支付、收入、亲属卡/受益人与孤儿退款口径（Q1–Q4, Q6–Q7, Q9–Q10）
+
+1. **多腿资金支付与自有资金实付口径（`payment_legs` + `payments`，Q4 & Q7）**：
+   - **实付锚定规则**：消费实付金额严格定义为**自有资金实际流出额**，即 `payments.amount_cents = SUM(payment_legs.amount_cents WHERE leg_type = 'funding_account')`、`payments.base_amount_cents = SUM(payment_legs.base_amount_cents WHERE leg_type = 'funding_account')`（天然对齐银行账单实扣）。
+   - **单主腿缓存同步规则**：
+     - 恰有 **1 条** `funding_account` 腿 → `payments.funding_account_id` 自动同步为该腿的 `funding_account_id`（保持既有单资金账户读/写接口 100% 兼容）；
+     - 有 **0 条**（全额由红包/权益卡/医保覆盖的零自费单，或导入缺失资金账户的待补单）或 **≥ 2 条**（混合支付如零钱+零钱通）→ `payments.funding_account_id` 置 `NULL`，查询与统计穿透 `payment_legs`。
+   - **零自费与空资金账户准入约束**（`_batch_guard` 与领域层共同校验）：
+     - `reconcile_status = 'reconciled'` 时，必须满足：① `payments.amount_cents == SUM(funding_account 腿金额)` 且 `payments.base_amount_cents == SUM(funding_account 腿本位币金额)`；② `amount_cents > 0` 时至少存在 1 条 `funding_account` 腿；③ `amount_cents = 0` 时须存在至少 1 条非自费腿（`channel_promo` / `bank_promo` / `prepaid_benefit` / `third_party_covered`）或全部 `order_items.gross_order_cents = 0`（免费 0 元单）。
+     - 处于 `draft_import` 或 `needs_review` 时，允许 `funding_account_id IS NULL` 且暂缺 `funding_account` 腿（如账单支付方式为空），待审核补齐后方可转为 `reconciled`。
+   - **非自费优惠腿与 `platform_discount_cents` 防双扣契约**：
+     - `payments.platform_discount_cents` 同步缓存全部非自费腿（`channel_promo` + `bank_promo` + `prepaid_benefit` + `third_party_covered`）在支付币下的合计额；既有单资金账户调用方仅传 `platform_discount_cents > 0` 时，后端自动合成 1 条 `channel_promo` 腿；显式传 `payment_legs` 时拒绝与非自费腿之和矛盾的 `platform_discount_cents`。由此既有公式 `expected_payment = convertedOrdersNet - platform_discount_cents + platform_fee_cents` 与 `SUM(order_items.allocated_payment_cents) == payments.amount_cents` 完全守恒、绝不双扣，商品原价（`gross_order_cents`）与非自费抵扣腿（`payment_legs`）同时完整保留可查。
+   - **未拆分银行立减标记（`promo_unsplit = 1`）**：渠道账单提示含银行立减但未明示具体立减额时置 `promo_unsplit = 1`（不强行进 `needs_review` 淹没队列）；待银行账单导入命中后按 §4.9 自动扣减 `funding_account` 腿、新增 `bank_promo` 腿、重算未冻结明细并清零 `promo_unsplit = 0`。
+   - **按资金账户筛选规则**：`query_ledger` / `get_spending_summary` 传入 `funding_account_id` 时匹配 `payments.funding_account_id = :id OR EXISTS (SELECT 1 FROM payment_legs pl WHERE pl.space_id = payments.space_id AND pl.payment_id = payments.id AND pl.leg_type = 'funding_account' AND pl.funding_account_id = :id)`；对混合多腿支付，按资金账户筛选支出汇总时按该账户资金腿占该笔支付全部资金腿的比例（最大余数法）折算归属额，避免多资金账户筛选之和超过总实付。
+
+2. **亲属卡 / 亲情卡 / 亲友代付、受益人继承与明细完备度（Q2 & Q9）**：
+   - 亲属卡/代付交易统一留在付款所在 **Space**，通过 `payments.settlement_role`（`self` / `family_card` / `proxy_pay`）与空间级 `beneficiaries` 标识消费人。
+   - **消费人继承公式**：每条明细的有效消费人为 `effective_beneficiary_id = COALESCE(order_items.beneficiary_id, payments.beneficiary_id)`；合单内部分 SKU 归属他人时可在单条 `order_item` 单独覆写。
+   - **`detail_status = 'summary_only'` 非淹没队列原则**：付款方导入亲属卡占位摘要行时，建 `payments(settlement_role = 'family_card', beneficiary_id = <家人>, detail_status = 'summary_only', reconcile_status = 'reconciled')` 及 1 条占位 `order` + 1 条占位 `order_item`（默认分类取 `beneficiary.default_category_id`，`is_estimated = 0`），**不强行进入 `needs_review`**；后续导入家人账单或电商账单命中同商户单号时，由 M2 在同一 `payment_id` 上原地补全真实商户名与多条 `order_items` 并置 `detail_status = 'detailed'`，绝不重复建 `Payment` 或双计支出。
+
+3. **外部收入、理财流转与收支结余口径（Q1 & Q6）**：
+   - **理财本金 vs 收益严格分流**：投资账户（`accounts.funding_subtype = 'investment'`）与储蓄卡/余额间的本金申购与赎回全部记入 `transfers(transfer_type IN ('investment_purchase', 'investment_redeem'))`，严格不计收支；落袋分红/利息/赎回净收益记入 `incomes(income_type = 'investment_income')`。
+   - **`shared_recovery` 不改写原商单成本**：他人 AA/代付回款记入 `incomes(income_type = 'shared_recovery')`，可选填 `linked_order_item_id` 追溯原消费明细，但**不减少原 `order_items.allocated_base_cents`、不触发 `allocation_frozen`、不触发雇主报销超额重算**（避免与商户退款语义混淆）。
+   - **`get_spending_summary` 向后兼容与新增口径**：
+     - 原有全部支出、分类占比、`fx_gain_loss_base_cents`、两口径报销扣减与 `needs_review` 字段保持向后兼容；
+     - 同步返回区间内（按 `received_on` 归期，排除 `draft_import`，受 `exclude_needs_review` 控制）收入汇总：`total_income_base_cents`、按 4 类 `income_type` 拆解（`real_income_base_cents`、`investment_income_base_cents`、`shared_recovery_base_cents`、`asset_sale_proceeds_base_cents`）、收入二级分类占比（`income_by_category`）及 `income_needs_review_count` / `income_needs_review_base_cents`；
+     - 新增收支结余字段：`net_balance_base_cents = total_income_base_cents - total_net_expense_base_cents`（并单列 `operating_income_base_cents = real_income_base_cents + investment_income_base_cents` 便于区分经常性收入与闲置变现/AA 回款）；
+     - 新增按 `settlement_role` 与 `beneficiary_id`（按 `COALESCE(order_items.beneficiary_id, payments.beneficiary_id)`）的筛选入参与分组汇总 `by_settlement_role` / `by_beneficiary`。
+
+4. **孤儿 / 跨年退款三梯队匹配、回挂状态机与报表口径（Q3 & Q10）**：
+
+```mermaid
+stateDiagram-v2
+    [*] --> matched: Tier 1 精确单号命中唯一明细
+    [*] --> candidate: Tier 2 启发式命中唯一候选 (reconcile_status=needs_review)
+    [*] --> unmatched: Tier 2 多候选 / Tier 3 无原单或跨年 (reconcile_status=needs_review)
+    candidate --> matched: 人工确认或历史补导精确命中 (link_orphan_refund)
+    candidate --> unmatched: 人工驳回错误候选
+    unmatched --> matched: 补导历史账单命中或手工回挂 (link_orphan_refund)
+    unmatched --> unmatched: 人工确认为永久跨期孤儿 (reconcile_status=reconciled，仍可日后回挂)
+```
+
+   - **三梯队自动匹配规则（Q10）**：
+     - **Tier 1（精确单号 → `matched`）**：规范化原单号（如支付宝退款单号去除 `_1`/`_2` 后缀匹配 `payments.external_payment_no` / `orders.external_order_no`，或微信同商户单号匹配 `orders.external_order_no`）精确命中同空间已提交订单：若该订单恰有 1 条 `Order Item` 且币种一致、金额 ≤ 剩余可退原币额，自动置 `match_status = 'matched'` 并执行完整 T7/T9/T12/T13 联动；若命中多 SKU 订单且仅 1 条明细剩余可退额等于退款额，降级置 `candidate` 待确认，否则置 `unmatched` + `needs_review` 附候选提示。
+     - **Tier 2（启发式唯一候选 → `candidate`）**：同空间、同 `channel_account_id`（若有）、规范化交易对方匹配 `orders.merchant_name`、原单原始状态含退款痕迹（如 `source_records.raw_status` 含“退款”）、同币种且 `refund.amount_cents <= 剩余可退原币额`、`refunded_on >= paid_on`（默认回溯 180 天）。**仅当满足条件的候选 `Order Item` 恰好为 1 条时**才置 `match_status = 'candidate'` + `candidate_order_item_id` 并进待核对确认；命中 ≥ 2 条候选一律不猜测，直接置 `match_status = 'unmatched'` 进待核对。
+     - **Tier 3（跨年 / 无原单 → `unmatched`）**：0 候选时直接置 `match_status = 'unmatched'`、`order_item_id = NULL`、`reconcile_status = 'needs_review'`，保留入账账户/通道/外部单号/规范化原单号/交易对方/日期/金额；暂以 `principal_base_cents = base_amount_cents`、`fx_gain_loss_base_cents = 0` 入库。
+   - **孤儿回挂（`link_orphan_refund`）原子联动**：手工确认候选/回挂或后续补导历史账单自动命中时，在同一 `db.batch()` 内同时锁住 `refunds.version`、目标 `payments.version`、关联 `reimbursements.version` 及（若已迁移）`assets`/`consumables` 版本，校验原币可退上限，按 §4.3 锚点剩余池累计差值法重算 `principal_base_cents` 与 `fx_gain_loss_base_cents`，置 `match_status = 'matched'`、`order_item_id = :target`、`candidate_order_item_id = NULL`、`reconcile_status = 'reconciled'`，自动冻结 `order_items.allocation_frozen = 1` 并触发多报销单 LIFO 超额与资产/消耗品联动。
+   - **报表双口径与可负净支出**：
+     - `matched` 退款沿用既有 T8/T9 原单口径（按原 `payment.paid_on` 扣减明细净支出并单列汇差）；
+     - `unmatched` 与 `candidate` 退款（排除 `draft_import`；若 `exclude_needs_review = true` 则仅纳入已人工确认 `reconcile_status = 'reconciled'` 的跨期孤儿退款）按 `refunds.refunded_on` 归入当期，单列 `unmatched_refunds_base_cents` 并从总净支出扣减：`total_net_expense_base_cents = item_level_net_expense_base_cents - unmatched_refunds_base_cents`（当月跨年大额退款大于当月消费时，允许 `total_net_expense_base_cents` 为有符号负整数；当查询按 `category_id`/`accounting_type`/`beneficiary_id` 等仅存在于明细层的条件过滤时，`unmatched_refunds_base_cents = 0`）。
+
+### 4.9 多源原始账单对账层、分层权威、人工修改锁与 50,000 行分片导入状态机（Q5, Q8, Q11）
+
+1. **多源原始记录与 N:M 映射（`source_records` + `source_record_links`）**：
+   - 所有导入行（含微信/支付宝 `交易关闭`、`已关闭`、`芝麻免押下单`、`解冻` 等非财务噪声行）统一落入 `source_records` 保留完整 `raw_payload_json` 与规范化索引键（`external_trade_no` / `merchant_order_no` / `bank_ref_no`）；噪声行标 `direction = 'neutral'`、`disposition = 'ignored'`（绝不生成财务记录，同时参与 `(space_id, source_platform, source_row_key)` 永久防重）。
+   - `source_record_links` 以 6 列显式可空目标 + 恰 1 列非空 CHECK + 复合 FK 支撑全部 N:M 场景：
+     - **1 银行合并扣款 ↔ N 支付宝同秒子单**：1 条银行 `source_record` 创建 N 条 `link_role = 'settlement_calibration'` 指向 N 条 `payment_id`；
+     - **1 支付 ↔ N 电商 SKU**：1 条或 N 条电商 `source_record` 关联同一 `payment_id` / `order_id` 及各 `order_item_id`；
+     - **1 亲属卡占位 ↔ 1 家人消费明细**：付款方行 `link_role = 'primary'` + 家人行 `link_role = 'enrichment'` 共同指向同一 `payment_id`。
+2. **分层权威矩阵与人工/冻结锁保护（Q8）**：
+
+| 数据维度 | 分层权威优先级（由高到低） | 允许自动生效前提 | 触发冲突锁条件与处置 |
+| --- | --- | --- | --- |
+| **商品明细层**（商户名、多 SKU 拆分、商品标题/原价） | `ecommerce`（电商账单） > `consumer_channel`（消费方通道账单） > `payer_channel`（付款方通道账单） > `bank_statement` | 目标 `payments`/`orders`/`order_items` 均满足 `manually_edited_at IS NULL` 且 `allocation_frozen = 0` | 命中任一人工修改或冻结标志：绝不静默覆盖，原行置 `disposition = 'conflict'` + 写 `link_role = 'conflict_target'`，推入待核对队列 |
+| **资金实扣 / 立减 / 外币入账层**（实扣额、`bank_promo`、外币 `base_amount_cents`） | `bank_statement`（银行账单） > `payer_channel` / `consumer_channel`（支付通道账单） > `ecommerce`（电商账单） | 目标 `payments` 与其全部 `order_items` 均满足 `manually_edited_at IS NULL` 且 `allocation_frozen = 0`（且银行实扣额 ≤ 原资金腿之和、匹配无歧义） | 若目标已人工修改、存在已冻结明细（实付变动须人工走 T7 `allocation_adjustments`）、或银行实扣大于原额/多组合歧义：一律落 `conflict` 进待核对队列 |
+
+   - **1 银行合并扣款 ↔ N 子单 `bank_promo` 分摊**：当 1 条银行实扣匹配 N 条未锁定且未冻结的通道 `payments` 且 `bank_debit < SUM(pre_funding_legs)` 时，总差额 `total_bank_promo = SUM(pre_funding_legs) - bank_debit` 按既有确定性最大余数法（权重为各子单原资金腿金额，同余按 `payment.id ASC`）分配到 N 条支付的 `bank_promo` 腿，同步重算各子单未冻结 `order_items` 并清除 `promo_unsplit = 0`。
+3. **50,000 行本地 CLI 解析、分片上传与可续传 `commit` / `rollback` 状态机（Q11）**：
+   - **本地 CLI 预处理**：微信加密 `.xlsx` 解密与支付宝 `GB18030` `.csv` 解码全部在本地 CLI 执行，输出规范化 JSON 分片（每片 50–100 行，单行带确定性 `source_row_key`），通过 PAT 调用 `/api/imports/batches` 建批次与 `/api/imports/batches/:id/chunks` 逐片上传（支持断点续传；单批累计 `row_count <= 50,000`）。
+   - **双重幂等防重**：分片级由 `idempotency_records(scope = 'import_batch_chunk', idempotency_key = '<batch_id>:<chunk_index>')` 防重放，行级由 `source_records UNIQUE(space_id, source_platform, source_row_key)` 跨分片、跨重叠账期自动去重（仅净新增行计入本批 `row_count`）。
+   - **草稿零污染历史原则**：分片写入 `draft` 阶段，仅将**本批全新实体**物化为 `reconcile_status = 'draft_import'`（对全部正式报表不可见）；所有涉及修改既有已提交记录的操作（亲属卡明细补全、银行立减校准、既有孤儿退款回挂、Tier-1 退款挂接既有已提交明细）仅写入 `source_records.planned_action_json` 供整批预览统计，**绝不在 `draft` 阶段改写已提交记录**，确保 `rollback` 绝对安全可逆。
+   - **有界可续传 `commit` / `rollback`**：
+     - `row_count <= 200` 且无大量跨单校准时，单次调用即可原子完成 `draft -> committed` 或 `draft -> rolled_back`；
+     - 大批次（`row_count > 200`，最高 50,000 行）先原子迁入过渡态 `committing` / `rolling_back`（`rolling_back` 进入前通过聚合 SQL 复核零冲突，进入后立即阻断外部编辑/新分片），随后由 CLI 或 Web 持续调用幂等推进接口（每次处理 50–100 行，满足 Cloudflare Workers 10ms CPU 与 D1 100 绑定参数上限，返回 `{ status, processed_count, row_count }`），直至全部处理完毕迁入终态 `committed` / `rolled_back`；`committing` 期间若某既有目标在草稿后被人工修改或冻结，乐观锁校验自动将该 `source_record` 降级为 `disposition = 'conflict'` 进待核对而不中止整批。
 
 ---
 
@@ -1157,18 +2184,20 @@ stateDiagram-v2
 | Module | 核心职责 | Interface 概览 | 依赖分类 |
 | --- | --- | --- | --- |
 | **Auth & Tenancy Module** | 原子首启、邀请码令牌核销、第三方 OAuth（`state`/`nonce`）、OAuth 2.1（RFC 8707/9728、单向 Refresh 家族、两层 DCR 与安全清理）、PAT、全路径 CSRF 与空间写入屏障 | `resolvePrincipal`, `assertSpaceAccess`, `bootstrapAdmin`, `redeemInvite`, `handleOAuth*`, `managePat`, `manageSpace` | D1 + `ExternalOAuthPort` + `ClockPort` |
-| **Ledger Core Module** | 字典初始化、脱敏命令幂等、合并支付原地复用、冻结分摊与双下限显式调整、BigInt 比率折算、累计差值退款本金与汇差、多维查询与本位币汇总 | `manageDictionaries`, `recordPurchase`, `recordRefund`, `recordTransfer`, `adjustFrozenAllocation`, `queryLedger`, `getSpendingSummary`, `resolveReviewItem` | D1 + `ClockPort` |
+| **Ledger Core Module** | 字典初始化（两层账户含 `investment`、双方向二级分类、`beneficiaries`）、脱敏命令幂等、合并支付原地复用、多腿 `payment_legs` 实付锚定、冻结分摊与双下限显式调整、BigInt 比率折算、累计差值退款本金与汇差、三态孤儿退款回挂、四类 `incomes`、多维查询与收支结余汇总 | `manageDictionaries`, `recordPurchase`, `recordRefund`, `recordTransfer`, `recordIncome`, `adjustFrozenAllocation`, `queryLedger`, `getSpendingSummary`, `resolveReviewItem` | D1 + `ClockPort` |
 | **Reimbursement Module** | `reimbursement_payouts` 流水、LIFO 超额归属、`reimbursement_adjustments` 复合 FK 冲抵与防环、两口径有效扣减 | `createOrUpdateReimbursement`, `recordPayout`, `recordAdjustment`, `planRefundReimbursementImpact`, `listReimbursements` | D1 + `ClockPort` |
-| **Asset & Consumable Module** | 不可变原购入成本 + 合法退款迁移；消耗品单一购入去重、单件在用事件机与退货库存校验 | `manageAsset`, `listAssetsWithMetrics`, `manageConsumable`, `logConsumableEvent` | D1 + `ClockPort` |
+| **Asset & Consumable Module** | 不可变原购入成本 + 合法退款迁移 + 关联 `incomes.asset_sale_proceeds` 处置回款；消耗品单一购入去重、单件在用事件机与退货库存校验 | `manageAsset`, `listAssetsWithMetrics`, `manageConsumable`, `logConsumableEvent` | D1 + `ClockPort` |
 | **Attachment Module** | 先写 `pending` `files` 再绑 ticket/PAT 持久目标、配额预占、ETag 条件复制定稿、魔数校验、租约式 `file_gc_jobs` | `createUploadTicket`, `requestPresignedUpload`, `confirmUpload`, `requestPresignedDownload`, `runFileGc`, `listAttachments` | D1 + `ObjectStoragePort` + `ClockPort` |
-| **Import & Export Module** | ≤ 200 行分块参数化草稿导入、冲突感知原子撤销与幂等清理、全量 JSON+CSV 导出、空间解散编排 | `importBatchDraft`, `commitImportBatch`, `rollbackImportBatch`, `exportSpaceData`, `dissolveSpace` | D1 + `ClockPort` |
-| **Transport Surfaces** | Hono 路由（`Origin`/Fetch Metadata/CSRF/Rate Limit + Web/Admin/OAuth/MCP） | `createApp(deps)` → `fetch(Request)` | 组合上述 6 个深模块 |
+| **Import & Export Module** | `source_records` + N:M `source_record_links`、≤ 50,000 行分片草稿上传、分层权威补全与 `bank_promo` 校准、三梯队退款匹配、冲突感知可续传 `commit`/`rollback`、全量 JSON+CSV 导出、空间解散编排 | `createImportBatch`, `ingestImportChunk`, `previewImportBatch`, `commitImportBatch`, `rollbackImportBatch`, `resolveSourceConflict`, `exportSpaceData`, `dissolveSpace` | D1 + `ClockPort` |
+| **Transport Surfaces** | Hono 路由（`Origin`/Fetch Metadata/CSRF/Rate Limit + Web/Admin/OAuth/MCP，含全部 MCP 工具 `< 1.8KB` Schema 门禁） | `createApp(deps)` → `fetch(Request)` | 组合上述 6 个深模块 |
 
 ### 5.2 核心测试 Seam 提案（供 `to-spec` 前确认）
 
 1. **主外部测试 Seam（1 个）**：`createApp(deps).fetch(request)` 运行于 **workerd / Miniflare（Wrangler 本地 D1 binding）**。
    - 真实执行分期迁移前缀（每张 Ticket 必以其累计迁移前缀跑通首个真实写入）与真实 `db.batch()`；
-   - 通过单命令外部接口验证并发冲突回滚（邀请码最后名额竞争、Refresh 并发轮换与重用吊销、空间解散与写入竞态、跨聚合乐观锁冲突、GC 崩溃重领与重复清理）。
+   - **非空库升级迁移 Seam（M1 / M2 必过）**：在真实本地 D1 先跑 `0001..0009` 并向全部入向引用子表写入合成数据，再跑 `0010`（及 `0011`）验收零 FK 报错、`PRAGMA foreign_key_check` 为空、历史 `payment_legs` 回填准确；
+   - **MCP Schema 体积回归门禁（M0 必过）**：直接请求 `/mcp` `tools/list`，断言全部注册工具序列化 `inputSchema` 严格 `< 1,800` 字节；
+   - 通过单命令外部接口验证并发冲突回滚（邀请码最后名额竞争、Refresh 并发轮换与重用吊销、空间解散与写入竞态、跨聚合乐观锁冲突、孤儿退款并发回挂、多源导入人工锁冲突保护、GC 崩溃重领与重复清理）；所有多源账单测试夹具一律使用虚构脱敏合成数据。
 2. **3 个真实外部 Port（领域 Fake + 独立 Adapter 契约测试）**：
    - **`ObjectStoragePort`**：领域测试用内存 Fake；独立 **R2 Adapter 契约测试**针对真实 Cloudflare R2 验收 SigV4、`Content-Length`、`If-None-Match: *`、ETag `CopySourceIfMatch` 与浏览器 CORS。
    - **`ExternalOAuthPort`**：领域测试用可控 Fake IdP；独立 **IdP & MCP 契约测试**验收真实 GitHub/Google 回调（含 OIDC `nonce`）与 MCP RFC 8707/9728 Discovery。
@@ -1177,26 +2206,39 @@ stateDiagram-v2
 
 ---
 
-## 6. 高内聚 MCP 深工具清单（14 个）
+## 6. 高内聚 MCP 深工具清单（15 个）与 Schema `< 1.8KB` 精简约束
 
-所有工具通过无状态 Streamable HTTP MCP 暴露，校验 `aud = MCP_RESOURCE_URI`、`scope` 与实时 `space_members`，均接受可选 `space_id`（缺省取默认空间）：
+所有工具通过无状态 Streamable HTTP MCP 暴露，校验 `aud = MCP_RESOURCE_URI`、`scope` 与实时 `space_members`，均接受可选 `space_id`（缺省取默认空间）。
+
+### 6.1 MCP Tool Schema `< 1.8KB` 精简铁律（M0 硬门禁）
+
+为兼容 AGY CLI / Orca 对 MCP 工具的直调加载阈值（避免工具因 `inputSchema` 膨胀被降级为延迟发现），全仓所有已注册及后续新增 MCP 工具必须强制满足：
+
+1. **硬体积上限**：单个工具的 JSON 序列化 `inputSchema` 严格满足 `Buffer.byteLength(JSON.stringify(tool.inputSchema), "utf8") < 1800`（实测 T1–T11 既有工具如 `manage_reimbursement`、`resolve_review_item`、`manage_ledger_dictionaries`、`record_transfer`、`record_purchase`、`query_ledger` 均已超限，由 **M0** 统一先压降至安全水位）。
+2. **精简规则（不降低运行时校验强度）**：
+   - 将简明操作语义与条件必填规则收敛在工具顶层 `description`（一句话说明各 `action` 意图）；
+   - `inputSchema` 内保留 `type`、`enum`、`required`、`additionalProperties: false` 与嵌套对象/数组结构，剔除冗长的逐字段英文 `description` 及重复的 `minLength` / `maxLength` / `minimum` / `maximum` / `pattern` 样板元数据（全部严格边界、公历日期、安全整数与跨字段规则继续由 TypeScript 领域处理器强制校验并返回明确 400 错误码）。
+3. **自动化回归门禁**：M0 在测试套件中固化 `tools/list` Schema 字节数断言测试，任何后续 PR（M1/M2/T12/T13）新增参数若使任意工具超 1,800 字节即 CI 失败。
+
+### 6.2 15 个高内聚 MCP 深工具清单
 
 | # | 工具名 | 所需 Scope | 业务意图与核心输入 | 核心输出与副作用 |
 | --- | --- | --- | --- | --- |
 | 1 | `list_spaces` | `ledger:read` | 查询当前用户有 **Membership** 的全部 **Space** | 返回空间列表（id、类型、名称、角色、本位币、是否锁定、时区、是否默认） |
 | 2 | `set_default_space` | `ledger:write` | 切换默认 **Space** | 实时校验成员资格与空间 `active` 后更新 |
-| 3 | `manage_ledger_dictionaries` | `ledger:read/write` | 维护两层账户（渠道/资金账户、余额快照）与二级分类 | 校验账户种类与两层无环分类，返回最新字典 |
-| 4 | `record_purchase` | `ledger:write` | 单笔或合并支付入账（`idempotency_key`、账户、外部单号、币种/比率、订单与明细、可选关联资产/消耗品） | 命令级脱敏幂等（不存敏感上传链接）；单批原子完成 Payment 原地复用、未冻结明细最大余数分摊、本位币锁定；需传附件时另调 `request_attachment_upload` |
-| 5 | `record_refund` | `ledger:write` | 按 `order_item_id` 记全额或部分退款（`idempotency_key`、原币额、实收本位币、日期、退货标志） | 单批跨聚合锁校验原币上限、累计差值算本金与显式汇差、冻结明细、联动资产合法状态与多报销单 LIFO 超额重算、消耗品退货库存检查 |
-| 6 | `record_transfer` | `ledger:write` | 记录同空间内两 **Funding Account** 内部流转（`idempotency_key`） | 命令级幂等写入 `transfers`，不计收支 |
-| 7 | `query_ledger` | `ledger:read` | 多维检索流水/订单/明细与待核对队列 | 返回分页结构化流水及明细拆解 |
-| 8 | `get_spending_summary` | `ledger:read` | 按空间本位币汇总收支（报销扣减口径开关、`exclude_needs_review`） | 返回明细级净支出、单列 `fx_gain_loss_base_cents` 与 `needs_review` 提示 |
-| 9 | `resolve_review_item` | `ledger:write` | 修正待核对条目或对冻结明细执行显式 `allocation_adjustments` | 单批校验原币与本位币双下限并联动下游重算后更新 `reconcile_status` |
+| 3 | `manage_ledger_dictionaries` | `ledger:read/write` | 维护两层账户（渠道/资金账户含 `investment`、余额快照）、双方向二级分类（`expense`/`income`）与空间级 **Beneficiary** 字典 | 校验账户种类、同向无环二级分类与受益人默认支出分类，返回最新字典 |
+| 4 | `record_purchase` | `ledger:write` | 单笔或合并支付入账（`idempotency_key`、可选 `funding_account_id` 或多腿 `payment_legs[]`、`settlement_role`、`beneficiary_id`、`detail_status`、`promo_unsplit`、外部单号、币种/比率、订单与明细、可选关联资产/消耗品） | 单资金账户向后兼容自动生成主腿；支持多资金源与零自费实付；单批原子完成 Payment 原地复用、未冻结明细最大余数分摊、本位币锁定 |
+| 5 | `record_refund` | `ledger:write` | 记全额/部分退款（支持指定 `order_item_id` 直接 `matched`，或省略 `order_item_id` 记 `unmatched`/`candidate` 孤儿退款并保留渠道/入账账户/对方/原单号） | `matched` 走单批跨聚合锁算锚点累计差值本金与汇差、冻结明细并联动报销/资产/消耗品；孤儿/候选态入待核对队列并带独立乐观锁 |
+| 6 | `record_transfer` | `ledger:write/read` | 记录或查询同空间内两 **Funding Account** 内部流转（含 `investment_purchase` / `investment_redeem` 理财本金申购赎回，`idempotency_key`） | 命令级幂等写入 `transfers`，严格不计收支 |
+| 7 | `query_ledger` | `ledger:read` | 多维检索消费明细、`incomes`、孤儿/候选 `refunds`、待核对项与 M2 `source_records`（支持按 `settlement_role`、`beneficiary_id`、`detail_status` 与穿透 `payment_legs` 的 `funding_account_id` 筛选） | 返回分页结构化流水、腿拆解与消费人继承归属 |
+| 8 | `get_spending_summary` | `ledger:read` | 按空间本位币汇总收支（报销扣减口径开关、`exclude_needs_review`、`settlement_role`、`beneficiary_id`、`detail_status`） | 保持既有支出字段兼容；新增 `unmatched_refunds_base_cents`、四类 `incomes` 汇总与收入分类占比、`net_balance_base_cents`、按 `settlement_role`/`beneficiary_id` 分组汇总、单列 `fx_gain_loss_base_cents` |
+| 9 | `resolve_review_item` | `ledger:read/write` | 列出待核对队列并处理：修正估算/差额明细、冻结明细显式 `allocation_adjustments`、确认合并支付差额、超额报销处理、孤儿/候选退款回挂（`link_orphan_refund`）或确认跨期孤儿（`confirm_orphan_refund`）、补全无入账账户 `incomes`/无资金账户 `payments`、处置 M2 `source_records` 冲突 | 单批乐观锁校验全部不变量并联动下游重算后更新 `reconcile_status` / `match_status` / `disposition` |
 | 10 | `manage_reimbursement` | `ledger:read/write` | 创建/编辑报销单、提交、记入 `reimbursement_payouts`、登记 `reimbursement_adjustments` 或查询 | 强制复合 FK 绑定来源明细、校验防环与余额上限 |
-| 11 | `manage_asset` | `ledger:read/write` | 固定资产建档（关联明细或旧物补录）、更新状态（闲置/出售/报废/退货）与指标查询 | 返回不可变原成本、累计退款、保修与日均持有成本 |
+| 11 | `manage_asset` | `ledger:read/write` | 固定资产建档（关联明细或旧物补录）、更新状态（闲置/出售并可选关联 `incomes.asset_sale_proceeds`/报废/退货）与指标查询 | 返回不可变原成本、累计退款、售出回款、保修与日均持有成本 |
 | 12 | `manage_consumable` | `ledger:read/write` | 消耗品建档、补货/开封/用完/盘点日志（带 `idempotency_key`）与周期查询 | 单批维护未开封库存、单件在用约束、平均周期与预计耗尽日 |
 | 13 | `request_attachment_upload` | `ledger:read/write` | 为指定实体申请短时单次上传票据或列出实体已有活跃附件摘要 | 远程 MCP 返回一次性上传页链接（不含二进制，不入幂等缓存与访问日志） |
-| 14 | `manage_import_batch` | `ledger:read/write` | 查询导入批次、提交草稿或对 `draft` 批次执行冲突感知原子撤销 | 返回批次统计、可定位冲突清单或原子撤销确认 |
+| 14 | `manage_import_batch` | `ledger:read/write` | 查询/预览分片导入批次与 `source_records`、推进可续传 `commit` 或冲突感知 `rollback` | 返回预览统计（新增/补全/忽略/冲突/待核对）、可定位冲突清单或推进进度 |
+| 15 | `record_income` | `ledger:write/read` | 记录或查询外部收入与非退款回款（`income_type`：`real_income` / `asset_sale_proceeds` / `shared_recovery` / `investment_income`，`idempotency_key`，可选 `destination_account_id` 与 `linked_order_item_id`） | 命令级幂等写入 `incomes`（首次写入锁定本位币）；缺失入账账户自动置 `needs_review`；`shared_recovery` 关联明细不改写原商单成本 |
 
 ---
 
@@ -1204,11 +2246,11 @@ stateDiagram-v2
 
 ### 7.1 极简 Web 看板 5 个页面
 
-1. **收支总览与筛选**：月度/区间本位币净支出、二级分类占比、汇差单列、报销扣减口径切换（`已提交+已打款` / `仅已打款`）、`needs_review` 徽标与排除开关、按付款人/账户/分类/会计类型筛选。
-2. **待核对队列**：集中处理分摊差额、估算明细、`draft/submitted` 超额报销告警、已打款 `over_reimbursed` 冲抵提醒、消耗品退货负库存告警与 `draft` 导入批次。
+1. **收支总览与筛选**：月度/区间本位币净支出、未匹配退款单列冲减、四类外部收入汇总与收支结余、双方向二级分类占比、汇差单列、报销扣减口径切换（`已提交+已打款` / `仅已打款`）、`needs_review` 徽标与排除开关、多腿资金构成展示、按付款人/`settlement_role`/`beneficiary_id`/`detail_status`/账户（穿透 `payment_legs`）/分类/会计类型筛选。
+2. **待核对队列**：集中处理分摊差额、估算明细、`candidate`/`unmatched` 孤儿退款（一键确认候选、手工回挂原单或确认永久跨期孤儿）、缺失入账账户的 `incomes` 与缺失资金账户的 `payments`、`draft/submitted` 超额报销告警、已打款 `over_reimbursed` 冲抵提醒、消耗品退货负库存告警、M2 `source_records` 人工修改/冻结锁冲突与 `draft` 导入批次审核。
 3. **报销单管理与发票直传**：报销单状态看板、分次打款流水登记、`cash_return` / `next_claim_offset` 冲抵登记及浏览器直传 R2 挂载/预览小票与发票。
-4. **资产与消耗品清单**：固定资产保修、原成本/退款调减/日均成本与出售/报废/退货登记；消耗品未开封库存、一键「开封/用完」与预计耗尽提醒。
-5. **空间与系统设置**：个人/家庭空间管理、成员/角色与邀请码、两层账户与二级分类、PAT 创建与即时吊销、一键导出全量 JSON+CSV、空间解散触发（管理员另见 `/admin` DCR 与 GC dead-letter 运维面板）。
+4. **资产与消耗品清单**：固定资产保修、原成本/退款调减/日均成本与出售（联动 `asset_sale_proceeds` 回款）/报废/退货登记；消耗品未开封库存、一键「开封/用完」与预计耗尽提醒。
+5. **空间与系统设置**：个人/家庭空间管理、成员/角色与邀请码、两层账户（含 `investment`）、双方向二级分类与空间级 **Beneficiary** 字典、PAT 创建与即时吊销、一键导出全量 JSON+CSV、空间解散触发（管理员另见 `/admin` DCR 与 GC dead-letter 运维面板）。
 
 ### 7.2 附件先写 `pending` 再认领、条件复制定稿与租约 GC 时序
 
@@ -1256,87 +2298,113 @@ sequenceDiagram
 
 ---
 
-## 8. 4 阶段垂直切片路线图、迁移归属与 Ticket 草案（16 个）
+## 8. 垂直切片路线图、迁移归属与依赖 DAG（19 个切片）
 
-> **分期迁移与验收铁律**：每张 Ticket 只能创建和访问其**累计迁移前缀**内已存在的表；跨期可选联动严格按下方启用时点接入（早期 handler 禁止查询尚未迁移的表）；每张 Ticket 交付验收必须以其累计迁移前缀在真实本地 D1 binding 上跑通首个真实写入。
+> **分期迁移与验收铁律**：
+> 1. 已合并的 `migrations/0001..0009`（T1–T11）冻结不可修改；每张后续 Ticket 只能创建和访问其**累计迁移前缀**内已存在的表（早期 handler 禁止查询尚未迁移的表）；
+> 2. 每张含迁移的 Ticket 必须在真实本地 `workerd` D1 binding 上同时跑通「空库全量迁移写入」与「非空库升级零 FK 报错（§4.7）」。
+> 3. **并行分支迁移编号约定**：推荐顺序为 `0010`（M1）→ `0011`（M2）→ `0012`（T12）→ `0013`（T13）。由于 T12 与 T13 均仅依赖 `0010`（M1）、零依赖 `0011`（M2），若 T12 或 T13 先于 M2 合并，按实际合并顺序领取下一个连续迁移编号即可。
 
 ### 8.1 分期迁移归属与跨期联动启用矩阵
 
-| Ticket | 增量新增表 | 跨期可选联动启用时点 |
-| --- | --- | --- |
-| **T1** | `system_state`, `_batch_guard` | 底座与并发乐观锁回滚演示 |
-| **T2** | `users`, `user_identities`, `spaces`, `space_members`, `invite_codes`, `invite_code_redemptions`, `oauth_login_states`, `web_sessions` | 原子首启、邀请码核销、空间写入屏障基线 |
-| **T3** | `personal_access_tokens` | PAT 鉴权与 MCP 基础网关 |
-| **T4** | `oauth_clients`, `oauth_refresh_families`, `oauth_auth_codes`, `oauth_refresh_tokens` | MCP OAuth 2.1 + DCR 接入 `/mcp` |
-| **T5** | `import_batches`, `idempotency_records`, `accounts`, `categories`, `transfers` | 前置 `import_batches` 与 `idempotency_records`，使 `transfers` 与后续交易表立即可写 |
-| **T6** | `payments`, `orders`, `order_items` | 单笔 `record_purchase`（尚不触发报销/资产/消耗品联动） |
-| **T7** | `allocation_adjustments`, `refunds` | 合并支付重算与 `record_refund`（此时仅校验原币/本位币并置冻结，尚不查报销/资产表） |
-| **T8** | （无新表） | `query_ledger` / `get_spending_summary` 基础汇总（报销扣减项固定返回 0，待 T9 实装） |
-| **T9** | `reimbursements`, `reimbursement_items`, `reimbursement_payouts`, `reimbursement_adjustments`, `reimbursement_offset_applications` | 在 `record_refund` 与 `adjustFrozenAllocation` 启用报销超额重算；在 `get_spending_summary` 启用两口径报销扣减 |
-| **T10** | `files`, `file_gc_jobs`, `file_links`（4 目标）, `upload_tickets`（4 目标） | 启用支付/订单/明细/报销单附件直传与 GC（不访问尚未迁移的 `assets`） |
-| **T11** | （无新表） | 待核对队列闭环 |
-| **T12** | `assets`, `asset_file_links`, `asset_upload_tickets` | 在 `record_purchase` 启用资产建档联动、在 `record_refund` 启用资产退款/退货联动、启用资产附件直传 |
-| **T13** | `consumables`, `consumable_logs` | 在 `record_purchase` 启用消耗品入库联动、在 `record_refund` 启用消耗品退货库存联动 |
-| **T14–T16** | （无新表） | 启用 `import_batches` CLI 草稿/冲突撤销、多渠道解析器、全量导出、空间解散与 D1/R2 备份恢复演练 |
+| Ticket | 迁移文件 | 增量新增 / 重建表 | 跨期可选联动启用时点 |
+| --- | --- | --- | --- |
+| **T1–T8**（已合并） | `0001..0007` | 身份、空间、PAT、OAuth 2.1、两层字典、`transfers`、`payments`/`orders`/`order_items`、`allocation_adjustments`、`refunds` | Phase 1 底座、认证、合并支付、锚点退款与基础总览闭环 |
+| **T9–T11**（已合并） | `0008..0009` | 报销 5 表、R2 附件 4 表 | Phase 2 垫付报销、R2 直传与待核对队列闭环 |
+| **M0** | （无迁移） | （无新表） | 精简全部现有 MCP 工具 Schema 至 `< 1.8KB` 并固化 CI 体积门禁 |
+| **M1** | `0010_m1_bill_model_core.sql` | 6 步重建 `accounts`/`categories`/`transfers`/`idempotency_records`/`payments`/`order_items`/`refunds`；新增 `beneficiaries`、`payment_legs`、`incomes` | 启用多腿实付、零自费/可空账户、四类收入、亲属卡/受益人、理财流转、孤儿/候选退款回挂与总览/待核对适配（暂不查 `source_records`/`assets`/`consumables`） |
+| **M2** | `0011_m2_multi_source_import.sql` | 6 步重建 `import_batches`（上限 50,000 行）；新增 `source_records`、`source_record_links` | 启用 PAT 分片草稿上传、多源去重与噪声留痕、分层权威渐进补全、`bank_promo` 校准、三梯队退款匹配、人工/冻结锁冲突队列与可续传 `commit`/`rollback` |
+| **T12** | `0012_t12_assets.sql` | 新增 `assets`、`asset_file_links`、`asset_upload_tickets` | 在 `record_purchase`/`record_refund` 启用资产联动；二手出售直接复用 M1 的 `incomes(income_type = 'asset_sale_proceeds')`；启用资产附件直传 |
+| **T13** | `0013_t13_consumables.sql` | 新增 `consumables`、`consumable_logs` | 在 `record_purchase`/`record_refund` 启用消耗品入库与退货库存联动，复用 M1 支出方向 `categories` |
+| **T14–T15** | （无迁移） | （无新表） | 接入 M2 交付微信加密 `.xlsx` / 支付宝 `GB18030` `.csv`（T14）及淘宝/京东/银行账单（T15）本地 CLI 解析器与脱敏合成夹具联调 |
+| **T16** | （无迁移） | （无新表） | 启用覆盖全部 M1/M2/T12/T13 表的全量 JSON+CSV 导出、完整逆 FK 序空间解散 GC 与 D1/R2 备份恢复演练 |
 
-### 8.2 16 个 Tracer-Bullet Ticket 草案（无漏边、无传递冗余边）
+### 8.2 后续切片依赖 DAG（Phase 2.5 → Phase 3 / Phase 4）
 
-#### Phase 1：底座、认证、字典、日常记账与总览闭环
+```mermaid
+flowchart LR
+    T11["T11 已合并 (#13)"] --> M0["M0: MCP Schema < 1.8KB 精简"]
+    M0 --> M1["M1: 核心账务模型增强 (0010)"]
+    M1 --> M2["M2: 多源对账层与 50k 分片导入 (0011)"]
+    M1 --> T12["T12: 固定资产与售出回款联动 (0012, #14)"]
+    M1 --> T13["T13: 日用消耗品与周期推算 (0013, #15)"]
+    M2 --> T14["T14: 微信/支付宝本地 CLI 导入器 (#16)"]
+    T14 --> T15["T15: 淘宝/京东/银行 CLI 与跨源校准 (#17)"]
+    M2 --> T16["T16: 全量导出、空间解散与备份恢复 (#18)"]
+    T12 --> T16
+    T13 --> T16
+```
 
-1. **T1：工程脚手架、健康检查与本地 D1 Binding Seam 底座**
-   - **Blocked by**：None（可立即启动）
+### 8.3 19 个 Tracer-Bullet Ticket 草案（无漏边、无传递冗余边）
+
+#### Phase 1（已合并）：底座、认证、字典、日常记账与总览闭环
+
+1. **T1（已合并，#3）：工程脚手架、健康检查与本地 D1 Binding Seam 底座**
+   - **Blocked by**：None
    - **交付行为**：搭建 Cloudflare Workers + Hono + TypeScript + 静态前端骨架与脱敏模板；落地增量迁移 runner、`system_state`、`_batch_guard` 与 `/healthz`；建立 workerd/Miniflare 本地 D1 binding + `ClockPort` Seam 测试套件并实测演示乐观锁并发冲突与整批回滚。
-2. **T2：管理员首启初始化、邀请码原子核销、第三方 OAuth 登录与 Space-first 多空间底座**
+2. **T2（已合并，#4）：管理员首启初始化、邀请码原子核销、第三方 OAuth 登录与 Space-first 多空间底座**
    - **Blocked by**：T1
-   - **交付行为**：增量迁移 T2 表；实现带 `BOOTSTRAP_SECRET` 恒定时间校验的原子首启（验收未授权首启被拒与并发竞争零残余）、邀请码 `last_write_token` + 目标空间 `active` `_batch_guard` 原子核销（验收最后名额竞争/过期/吊销/与解散交错零残余）、GitHub/Google OAuth（`state` + OIDC `nonce`）、全路径同源+Fetch Metadata+CSRF Web Session、空间写入屏障与 Web 设置页空间/成员管理。
-3. **T3：个人 PAT 鉴权与无状态 Streamable HTTP MCP 基础网关**
+   - **交付行为**：增量迁移 T2 表；实现带 `BOOTSTRAP_SECRET` 恒定时间校验的原子首启、邀请码 `last_write_token` + 目标空间 `active` `_batch_guard` 原子核销、GitHub/Google OAuth（`state` + OIDC `nonce`）、全路径同源+Fetch Metadata+CSRF Web Session、空间写入屏障与 Web 设置页空间/成员管理。
+3. **T3（已合并，#5）：个人 PAT 鉴权与无状态 Streamable HTTP MCP 基础网关**
    - **Blocked by**：T2
-   - **交付行为**：增量迁移 `personal_access_tokens`；交付 Web PAT 创建与即时吊销 UI；上线无状态 Streamable HTTP MCP 端点（含 `Origin` 校验、401 `WWW-Authenticate`、凭证路径矩阵隔离）并跑通 `list_spaces` / `set_default_space`。
-4. **T4：OAuth 2.1（PKCE S256 + RFC 8707 Resource + 单向 Refresh 家族 + D1 DCR）**
+   - **交付行为**：增量迁移 `personal_access_tokens`；交付 Web PAT 创建与即时吊销 UI；上线无状态 Streamable HTTP MCP 端点并跑通 `list_spaces` / `set_default_space`。
+4. **T4（已合并，#6）：OAuth 2.1（PKCE S256 + RFC 8707 Resource + 单向 Refresh 家族 + D1 DCR）**
    - **Blocked by**：T3
-   - **交付行为**：增量迁移 T4 表；实现 RFC 9728/8707 元数据与资源绑定、单向 `parent_token_id` Refresh 原子轮换与复用整族吊销、授权码重放吊销家族、统一两阶段保留期清理（独立清理与 DCR 均补真实兑换后再回收验收）、两层 DCR 防护、`/api/admin/*` 预注册恢复与 CSRF 保护及 Discovery 契约测试。
-5. **T5：两层账户字典、二级分类、导入/幂等基表与内部资金流转**
+   - **交付行为**：增量迁移 T4 表；实现 RFC 9728/8707 元数据与资源绑定、单向 `parent_token_id` Refresh 原子轮换与复用整族吊销、授权码重放吊销家族、两阶段保留期清理、两层 DCR 防护与 `/api/admin/*` 预注册恢复。
+5. **T5（已合并，#7）：两层账户字典、二级分类、导入/幂等基表与内部资金流转**
    - **Blocked by**：T3
-   - **交付行为**：增量迁移 T5 表（含前置 `import_batches` 与 `idempotency_records`）；新空间自动初始化默认中文二级分类；交付 `manage_ledger_dictionaries` / `record_transfer` MCP 工具（含脱敏幂等与并发冲突重读）与 Web 设置页字典管理。
-6. **T6：单笔可靠入账、多币种整数比率折算与空间时区回填**
+   - **交付行为**：增量迁移 T5 表（含前置 `import_batches` 与 `idempotency_records`）；新空间自动初始化默认中文二级分类；交付 `manage_ledger_dictionaries` / `record_transfer` 与 Web 设置页字典管理。
+6. **T6（已合并，#8）：单笔可靠入账、多币种整数比率折算与空间时区回填**
    - **Blocked by**：T5
-   - **交付行为**：增量迁移 T6 表；交付单笔 `record_purchase`：命令级脱敏幂等、默认 `order_item` 生成、BigInt 整数次级单位比率折算（转回 JS 安全整数传 D1）、首笔入账冻结 `base_currency`、严格公历日期与空间时区 `*_on` 回填及完整 `ON CONFLICT` 契约。
-7. **T7：合并支付幂等勾稽、分摊冻结重算与明细级退款（锚点累计差值本金 + 汇差）**
+   - **交付行为**：增量迁移 T6 表；交付单笔 `record_purchase`：命令级脱敏幂等、默认 `order_item` 生成、BigInt 整数次级单位比率折算、首笔入账冻结 `base_currency`、严格公历日期与空间时区 `*_on` 回填。
+7. **T7（已合并，#9）：合并支付幂等勾稽、分摊冻结重算与明细级退款（锚点累计差值本金 + 汇差）**
    - **Blocked by**：T6
-   - **交付行为**：增量迁移 T7 表（`refunds` 无冗余 `payment_id`）；交付合并支付原地复用 `payment.id`、未冻结明细稳定最大余数重算、冻结明细双下限审计调整并固化退款计价锚点（`allocation_adjustments`）、支付币与本位币双向守恒、`record_refund`（锚点剩余池累计差值防负尾差 + 显式 `fx_gain_loss_base_cents`，验收「有历史退款→更正→部分退→全退」组合路径）。
-8. **T8：多维流水查询、本位币收支汇总与 Web 收支总览页**
+   - **交付行为**：增量迁移 T7 表；交付合并支付原地复用 `payment.id`、未冻结明细稳定最大余数重算、冻结明细双下限审计调整并固化退款计价锚点（`allocation_adjustments`）、`record_refund`（锚点剩余池累计差值防负尾差 + 显式 `fx_gain_loss_base_cents`）。
+8. **T8（已合并，#10）：多维流水查询、本位币收支汇总与 Web 收支总览页**
    - **Blocked by**：T7
-   - **交付行为**：交付 `query_ledger` / `get_spending_summary` MCP 工具（默认纳入 `needs_review` 并提示计数/金额，支持排除筛选，单列汇差）与 Web「收支总览与筛选」页面，完成 Phase 1 端到端闭环。
+   - **交付行为**：交付 `query_ledger` / `get_spending_summary` MCP 工具与 Web「收支总览与筛选」页面，完成 Phase 1 端到端闭环。
 
-#### Phase 2：垫付报销、R2 附件直传与待核对队列
+#### Phase 2（已合并）：垫付报销、R2 附件直传与待核对队列
 
-9. **T9：垫付报销拆分、部分打款流水、退款超额冲抵状态机与 Web 报销基础页**
+9. **T9（已合并，#11）：垫付报销拆分、部分打款流水、退款超额冲抵状态机与 Web 报销基础页**
    - **Blocked by**：T8
-   - **交付行为**：增量迁移 T9 表（含 `reimbursement_offset_applications`）；实现 `reimbursement_payouts` 流水、按明细 LIFO 超额归属、`reserved`/`applied`/`cancelled` 冲抵生命周期与目标过账双复合外键 + `_batch_guard` 显式绑定（验收同一目标跨明细、分次过账、取消、重放、防重复消费以及**金额正确但目标报销单错误被拒绝并回滚**）、二次退款重开 `over_reimbursed`、`claim_excess_flagged` 阻塞超额提交、与 `record_refund`/`adjustFrozenAllocation` 跨聚合乐观锁单批联动、`get_spending_summary` 两口径实装、`manage_reimbursement` 与 Web 报销管理页。
-10. **T10：R2 Presigned 附件直传直下、先写后认领、两阶段定稿与租约 GC 闭环**
+   - **交付行为**：增量迁移 T9 表；实现 `reimbursement_payouts` 流水、LIFO 超额归属、`reserved`/`applied`/`cancelled` 冲抵与双复合外键绑定、`get_spending_summary` 两口径、`manage_reimbursement` 与 Web 报销管理页。
+10. **T10（已合并，#12）：R2 Presigned 附件直传直下、先写后认领、两阶段定稿与租约 GC 闭环**
     - **Blocked by**：T4, T9
-    - **交付行为**：增量迁移 T10 表（4 目标 `file_links` / `upload_tickets`，不依赖 `assets`）；交付 `ObjectStoragePort` 与真实 R2 契约测试（SigV4 + `Content-Length` + `If-None-Match: *` + ETag `CopySourceIfMatch` + CORS）；实现先写 `pending` 再认领 ticket/PAT 持久目标、confirm 魔数校验与 `pending → finalizing(持久化 final_r2_key) → active` 两阶段定稿（阶段 2 15s 短超时）、租约式 `file_gc_jobs` 与延迟 `verify_delete` 二次复删（验收复制返回前后崩溃恢复、**CopyObject 迟到晚于首次 GC**、空间置 `deleting` 时 confirm 进行中及绝不误删 `active` 定稿键）、`request_attachment_upload` 及 Web 报销/订单页增量接入发票直传与预览。
-11. **T11：待核对队列闭环（MCP 修正工具 + Web 审核页）**
+    - **交付行为**：增量迁移 T10 表；交付 `ObjectStoragePort` 与真实 R2 契约测试、先写 `pending` 再认领 ticket/PAT 持久目标、两阶段定稿与延迟 `verify_delete` 租约 GC、`request_attachment_upload` 及 Web 发票直传预览。
+11. **T11（已合并，#13）：待核对队列闭环（MCP 修正工具 + Web 审核页）**
     - **Blocked by**：T9
     - **交付行为**：交付 `resolve_review_item` MCP 工具与 Web「待核对队列」页面，统一处理分摊差额、估算明细补齐、冻结明细审计调整与超额报销提醒。
 
-#### Phase 3：固定资产与日用消耗品
+#### Phase 2.5（新增）：MCP Schema 精简、核心账务模型增强与多源对账底座
 
-12. **T12：固定资产建档、退货/处置、保修、日均持有成本与资产附件**
-    - **Blocked by**：T10
-    - **交付行为**：增量迁移 T12 表（`assets`、`asset_file_links`、`asset_upload_tickets`）；实现不可变原购入成本 + `refunded_base_cents` 派生净成本、合法退款状态迁移（绝不逆转历史处置）、出售/报废/退货必填 `disposed_on`、日均持有成本（分母 `MAX(1, julianday(end_on) - julianday(purchased_on) + 1)`，购入当日计 1 天，在用取空间今日、已处置取 `disposed_on`）、与 `record_purchase`/`record_refund` 单批联动、资产保修凭证附件直传、`manage_asset` 与 Web 资产清单页。
-13. **T13：日用消耗品库存、开封/用完日志、购入去重与耗尽周期推算**
-    - **Blocked by**：T6
-    - **交付行为**：增量迁移 T13 表；实现购入即计日常支出（`uq_consumable_logs_purchase_item` 去重）、未开封库存与单件在用 `open → finish` 硬约束（拒绝 `active_open_qty = 1` 时重复 `open`、拒绝 `active_open_qty = 0` 时 `finish`、拒绝 `finished_on < opened_on` 或早于前次 `finished_on` 的时间逆序）、退货负库存防护与 `needs_review` 提示、平均周期与预计耗尽日推算、`manage_consumable` 与 Web 消耗品清单页。
+12. **M0：MCP 工具 Schema 精简（全量 `< 1.8KB`）与回归门禁**
+    - **Blocked by**：T11（已合并，可立即启动）
+    - **交付行为**：按 §6.1 精简现有全部 MCP 工具 `inputSchema`（剔除冗长属性级描述与重复边界元数据，保持 TypeScript 运行时严格校验与 `additionalProperties: false` 零松动），确保 `tools/list` 中每个工具序列化 `inputSchema` 严格 `< 1,800` 字节（兼容 AGY CLI / Orca 全量直调），并落地自动化 Vitest 体积回归门禁。
+13. **M1：核心账务模型增强（迁移 `0010`：收入、受益人与亲属卡、多腿资金支付、孤儿退款与理财流转）**
+    - **Blocked by**：M0
+    - **交付行为**：落地 `0010_m1_bill_model_core.sql`（严格按 §4.7 6 步重建协议重建 7 张表并新增 `beneficiaries`/`payment_legs`/`incomes`、确定性回填历史主腿与 `channel_promo` 腿，双验收空库与全子表非空库升级零 FK 报错）；实现 `investment` 账户与理财本金流转、双方向 `categories`（含默认中文收入二级分类）与 `beneficiaries` 字典管理、`record_income`（支持可空 `destination_account_id` 进 `needs_review` 与 `shared_recovery` 关联明细）、`record_purchase` 多腿 `payment_legs`/零自费实付/亲属卡 `settlement_role`/`detail_status = 'summary_only'`/`promo_unsplit`（保持单资金账户完全兼容）、`record_refund` 孤儿/候选态与 `resolve_review_item` 孤儿回挂（单批跨聚合锁联动 T7/T9）及 `query_ledger`/`get_spending_summary`/Web 总览与待核对页全量适配（全工具遵守 `< 1.8KB` 门禁）。
+14. **M2：多源原始账单对账层、分层权威渐进补全与 50,000 行分片导入引擎（迁移 `0011`）**
+    - **Blocked by**：M1
+    - **交付行为**：落地 `0011_m2_multi_source_import.sql`（6 步重建 `import_batches` 扩至 50,000 行并新增 `source_records`、`source_record_links`，双验收空库与 7 子表非空库升级零 FK 报错）；交付 PAT 50–100 行/片分片草稿上传（`import_batch_chunk` 幂等 + `(space_id, source_platform, source_row_key)` 全局去重 + `ignored` 噪声留痕）、整批草稿预览统计（`draft` 零污染已提交记录）、有界可续传 `commit` 与冲突感知可续传原子 `rollback`；实现 §4.9 分层权威自动补全（亲属卡占位原地补全不重复计支出、银行账单校准 `promo_unsplit` 与 1:N 合并扣款最大余数分摊 `bank_promo`）、人工修改/冻结锁硬保护（落 `conflict` 进待核对）、§4.8 Q10 三梯队退款自动匹配及历史补导自动回挂候选；升级 `manage_import_batch`、`resolve_review_item` 冲突审核与 Web 导入审核页。
 
-#### Phase 4：历史导入、全量导出与备份恢复演练
+#### Phase 3（与 M2/T14 并行）：固定资产与日用消耗品
 
-14. **T14：历史账单单源 CSV 草稿导入 CLI、批次审核与冲突感知原子回滚**
-    - **Blocked by**：T11, T12, T13
-    - **交付行为**：交付首个主流渠道 CSV 本地清洗导入 CLI（单批 ≤ 200 行按 ≤ 100 绑定参数分块经 PAT 写入 `draft`）；实现仅 `draft` 可物理撤销、自动清理过期未使用 ticket、全量 FK 引用与手工编辑冲突检测、同批清理关联 `idempotency_records`、`manage_import_batch` 与 Web 批次审核/确认/回滚页。
-15. **T15：扩展多渠道历史账单 CSV 解析器（微信 / 支付宝 / 淘宝 / 银行）**
+15. **T12（更新 #14）：固定资产建档、退货/处置、保修、日均持有成本、售出回款联动与资产附件**
+    - **Blocked by**：T10（已合并）, M1
+    - **交付行为**：增量迁移 `0012_t12_assets.sql`（`assets`、`asset_file_links`、`asset_upload_tickets`，不依赖 M2 `0011`）；实现不可变原购入成本 + `refunded_base_cents` 派生净成本、合法退款状态迁移、出售/报废/退货必填 `disposed_on`、二手售出直接复用 M1 的 `incomes(income_type = 'asset_sale_proceeds')`（硬件复合 FK `disposal_income_id`）、日均持有成本、与 `record_purchase`/`record_refund` 单批联动、资产保修凭证附件直传、`manage_asset`（`< 1.8KB`）与 Web 资产清单页。
+16. **T13（更新 #15）：日用消耗品库存、开封/用完日志、购入去重与耗尽周期推算**
+    - **Blocked by**：M1
+    - **交付行为**：增量迁移 `0013_t13_consumables.sql`（复用 M1 支出方向 `categories`，不依赖 M2 `0011` 或 T12）；实现购入即计日常支出（`uq_consumable_logs_purchase_item` 去重）、未开封库存与单件在用 `open → finish` 硬约束、退货负库存防护与 `needs_review` 提示、平均周期与预计耗尽日推算、`manage_consumable`（`< 1.8KB`）与 Web 消耗品清单页。
+
+#### Phase 4：多源本地 CLI 导入器、全量导出与备份恢复演练
+
+17. **T14（更新 #16）：微信/支付宝历史账单本地 CLI 解析与分片导入器（接入 M2）**
+    - **Blocked by**：M2
+    - **交付行为**：交付本地 Node/TypeScript CLI 工具（严禁在 Worker 服务端解析），支持微信加密 `.xlsx` 本地解密与支付宝 `GB18030` `.csv` 转码，清洗输出规范化 JSON 分片（50–100 行/片，含确定性 `source_row_key`、噪声行识别、亲属卡/理财/收入/退款字段映射），经 PAT 断点续传对接 M2 分片草稿/预览/确认/回滚接口，并配全脱敏合成微信/支付宝夹具端到端回归测试。
+18. **T15（更新 #17）：扩展电商与银行账单本地 CLI 解析器（淘宝 / 京东 / 银行卡账单）与跨源校准联调**
     - **Blocked by**：T14
-    - **交付行为**：在已验证的导入批次契约上补齐其余主流渠道 CSV 解析器、去重键映射与合成脱敏夹具回归测试。
-16. **T16：全量数据导出（JSON+CSV）、空间解散 GC 与 D1/R2 备份恢复演练模板**
-    - **Blocked by**：T12, T13
-    - **交付行为**：交付 Web 设置页一键导出空间全量 JSON+CSV、空间解散（`deleting` 写入屏障 + 排空所有 `pending`/`finalizing` 与 `file_gc_jobs` + 删 D1 前 `spaces/{space_id}/` 前缀列举复扫防 CopyObject 迟到写入，验收解散与 confirm/邀请核销交错及迟到晚于首次 GC + 严格逆序清理与 `default_space_id` 回退个人空间）、脱敏的 D1 定期 SQL 备份 + R2 原件清单同步脚本、定时工作流模板及可执行的本地恢复演练脚本。
+    - **交付行为**：扩展淘宝/京东（`ecommerce` 层，原地补全合并支付与亲属卡多 SKU 明细）及主流银行账单（`bank_statement` 层，自动校准 `promo_unsplit`、`bank_promo`、外币入账与 1:N 合并扣款）本地 CLI 解析器，配套跨源渐进补全与人工锁冲突脱敏合成回归测试。
+19. **T16（更新 #18）：全量数据导出（JSON+CSV）、空间解散 GC 与 D1/R2 备份恢复演练模板**
+    - **Blocked by**：M2, T12, T13
+    - **交付行为**：交付 Web 设置页一键导出空间全量 JSON+CSV（覆盖全部 M1/M2/T12/T13 新表）、空间解散（`deleting` 写入屏障 + 排空所有 `pending`/`finalizing` 与 `file_gc_jobs` + 删 D1 前 `spaces/{space_id}/` 前缀列举复扫防 CopyObject 迟到写入 + §4.6 最新完整逆 FK 序清理与 `default_space_id` 回退个人空间）、脱敏的 D1 定期 SQL 备份 + R2 原件清单同步脚本、定时工作流模板及可执行的本地恢复演练脚本。
