@@ -1,3 +1,4 @@
+import { CATEGORY_DIRECTIONS, hasBillModel, readEnum } from "./bill-model";
 import { AuthError, guardedBatch } from "../auth/identity";
 import { spaceWriteGuard, type SpaceRole } from "../auth/spaces";
 import { isValidCalendarDate, type ClockPort, type UtcTimestamp } from "../platform/clock";
@@ -13,6 +14,7 @@ export const FUNDING_SUBTYPES = [
   "credit_card",
   "cash",
   "stored_value",
+  "investment",
   "other",
 ] as const;
 export type FundingSubtype = (typeof FUNDING_SUBTYPES)[number];
@@ -51,7 +53,10 @@ export interface AccountRecord {
   readonly updated_at: UtcTimestamp;
 }
 
+export type CategoryDirection = (typeof CATEGORY_DIRECTIONS)[number];
+
 export interface CategoryRecord {
+  direction: CategoryDirection;
   readonly id: string;
   readonly space_id: string;
   readonly level: 1 | 2;
@@ -94,6 +99,7 @@ interface AccountRow {
 }
 
 interface CategoryRow {
+  direction: CategoryDirection;
   id: string;
   space_id: string;
   level: 1 | 2;
@@ -224,6 +230,7 @@ function toAccountRecord(row: AccountRow): AccountRecord {
 
 function toCategoryRecord(row: CategoryRow): CategoryRecord {
   return {
+    direction: row.direction,
     id: row.id,
     space_id: row.space_id,
     level: row.level,
@@ -671,19 +678,22 @@ export async function deleteAccount(
 export async function listCategories(
   ctx: ActorContext,
   requestedSpaceId?: unknown,
-  options: { includeArchived?: boolean } = {},
+  options: { includeArchived?: boolean; direction?: unknown } = {},
 ): Promise<{ space: ActiveSpace; categories: CategoryRecord[]; tree: CategoryTreeNode[] }> {
   const space = await resolveActiveSpace(ctx.db, ctx.userId, requestedSpaceId);
   const includeArchived = options.includeArchived ?? true;
+  const direction = readEnum(options.direction ?? "expense", CATEGORY_DIRECTIONS, "direction");
+  const m1 = await hasBillModel(ctx.db);
+  if (!m1 && direction === "income") return { space, categories: [], tree: [] };
 
   const { results } = await ctx.db
     .prepare(
-      `SELECT id, space_id, level, parent_id, name, sort_order, is_archived, created_at, updated_at
+      `SELECT id, space_id, ${m1 ? "direction" : "'expense' AS direction"}, level, parent_id, name, sort_order, is_archived, created_at, updated_at
        FROM categories
-       WHERE space_id = ? AND (? = 1 OR is_archived = 0)
+       WHERE space_id = ? AND (? = 1 OR is_archived = 0)${m1 ? " AND direction = ?" : ""}
        ORDER BY level ASC, sort_order ASC, name ASC, id ASC`,
     )
-    .bind(space.id, Number(includeArchived))
+    .bind(space.id, Number(includeArchived), ...(m1 ? [direction] : []))
     .all<CategoryRow>();
 
   const categories = results.map(toCategoryRecord);
@@ -700,6 +710,12 @@ export async function createCategory(
   input: Record<string, unknown>,
 ): Promise<{ space: ActiveSpace; category: CategoryRecord }> {
   const space = await resolveActiveSpace(ctx.db, ctx.userId, requestedSpaceId);
+  const m1 = await hasBillModel(ctx.db);
+  const direction = readEnum(input.direction === undefined ? "expense" : input.direction, CATEGORY_DIRECTIONS, "direction");
+  if (!m1 && direction === "income") throw new AuthError(400, "invalid_direction");
+  const directionColumn = m1 ? ", direction" : "";
+  const directionFilter = m1 ? " AND direction = ?" : "";
+  const directionValues = m1 ? [direction] : [];
   const name = parseName(input.name, "invalid_category_name");
   const sortOrder = parseSortOrder(input.sort_order, 0);
   const upsert = input.upsert === undefined ? false : parseBoolean(input.upsert, "invalid_arguments");
@@ -737,8 +753,8 @@ export async function createCategory(
 
   if (level === 2 && rawParentId !== null) {
     const parent = await ctx.db
-      .prepare("SELECT id, level FROM categories WHERE id = ? AND space_id = ?")
-      .bind(rawParentId, space.id)
+      .prepare(`SELECT id, level FROM categories WHERE id = ? AND space_id = ?${directionFilter}`)
+      .bind(rawParentId, space.id, ...directionValues)
       .first<{ id: string; level: number }>();
     if (!parent) {
       throw new AuthError(400, "invalid_category_parent");
@@ -751,15 +767,11 @@ export async function createCategory(
   const id = crypto.randomUUID();
   const nowIso = ctx.clock.nowIso();
 
-  const insertSql = upsert
-    ? `INSERT INTO categories (
-         id, space_id, level, parent_id, parent_level, name, sort_order, is_archived, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, 1, ?, ?, 0, ?, ?)
-       ON CONFLICT(space_id, COALESCE(parent_id, ''), name)
-       DO UPDATE SET sort_order = excluded.sort_order, is_archived = 0, updated_at = excluded.updated_at`
-    : `INSERT INTO categories (
-         id, space_id, level, parent_id, parent_level, name, sort_order, is_archived, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, 1, ?, ?, 0, ?, ?)`;
+  const conflict = "DO UPDATE SET sort_order = excluded.sort_order, is_archived = 0, updated_at = excluded.updated_at";
+  const insertSql = `INSERT INTO categories (
+    id, space_id, level, parent_id, parent_level, name, sort_order, is_archived, created_at, updated_at${directionColumn}
+  ) VALUES (?, ?, ?, ?, 1, ?, ?, 0, ?, ?${m1 ? ", ?" : ""})
+  ${upsert ? `ON CONFLICT(space_id${directionColumn}, COALESCE(parent_id, ''), name) ${conflict}` : ""}`;
 
   try {
     const batchResults = await guardedBatch(
@@ -769,14 +781,14 @@ export async function createCategory(
         spaceWriteGuard(ctx.db, space.id, ctx.userId),
         ctx.db
           .prepare(insertSql)
-          .bind(id, space.id, level, rawParentId, name, sortOrder, nowIso, nowIso),
+          .bind(id, space.id, level, rawParentId, name, sortOrder, nowIso, nowIso, ...directionValues),
         ctx.db
           .prepare(
-            `SELECT id, space_id, level, parent_id, name, sort_order, is_archived, created_at, updated_at
+            `SELECT id, space_id, ${m1 ? "direction" : "'expense' AS direction"}, level, parent_id, name, sort_order, is_archived, created_at, updated_at
              FROM categories
-             WHERE space_id = ? AND COALESCE(parent_id, '') = COALESCE(?, '') AND name = ?`,
+             WHERE space_id = ? AND COALESCE(parent_id, '') = COALESCE(?, '') AND name = ?${directionFilter}`,
           )
-          .bind(space.id, rawParentId, name),
+          .bind(space.id, rawParentId, name, ...directionValues),
       ],
       new AuthError(409, "space_access_changed"),
     );
@@ -803,11 +815,12 @@ export async function updateCategory(
   input: Record<string, unknown>,
 ): Promise<{ space: ActiveSpace; category: CategoryRecord }> {
   const space = await resolveActiveSpace(ctx.db, ctx.userId, requestedSpaceId);
+  const m1 = await hasBillModel(ctx.db);
   if (!categoryId.trim()) throw new AuthError(400, "invalid_category_id");
 
   const existing = await ctx.db
     .prepare(
-      `SELECT id, space_id, level, parent_id, name, sort_order, is_archived, created_at, updated_at
+      `SELECT id, space_id, ${m1 ? "direction" : "'expense' AS direction"}, level, parent_id, name, sort_order, is_archived, created_at, updated_at
        FROM categories
        WHERE id = ? AND space_id = ?`,
     )
@@ -816,6 +829,9 @@ export async function updateCategory(
 
   if (!existing) throw new AuthError(404, "category_not_found");
 
+  if (input.direction !== undefined && readEnum(input.direction, CATEGORY_DIRECTIONS, "direction") !== existing.direction) {
+    throw new AuthError(400, "invalid_direction");
+  }
   if (hasOwn(input, "level") && input.level !== undefined && input.level !== existing.level) {
     throw new AuthError(400, "invalid_category_level");
   }
@@ -854,8 +870,8 @@ export async function updateCategory(
         throw new AuthError(400, "invalid_category_parent");
       }
       const parent = await ctx.db
-        .prepare("SELECT id, level FROM categories WHERE id = ? AND space_id = ?")
-        .bind(nextParentId, space.id)
+        .prepare(`SELECT id, level FROM categories WHERE id = ? AND space_id = ?${m1 ? " AND direction = ?" : ""}`)
+        .bind(nextParentId, space.id, ...(m1 ? [existing.direction] : []))
         .first<{ id: string; level: number }>();
       if (!parent) throw new AuthError(400, "invalid_category_parent");
       if (parent.level !== 1) throw new AuthError(400, "category_max_depth_exceeded");
@@ -884,7 +900,7 @@ export async function updateCategory(
           .bind(nextName, nextSortOrder, nextParentId, Number(nextArchived), nowIso, categoryId, space.id),
         ctx.db
           .prepare(
-            `SELECT id, space_id, level, parent_id, name, sort_order, is_archived, created_at, updated_at
+            `SELECT id, space_id, ${m1 ? "direction" : "'expense' AS direction"}, level, parent_id, name, sort_order, is_archived, created_at, updated_at
              FROM categories
              WHERE id = ? AND space_id = ?`,
           )
@@ -912,13 +928,17 @@ export async function deleteCategory(
   ctx: ActorContext,
   requestedSpaceId: unknown,
   categoryId: string,
+  requestedDirection?: unknown,
 ): Promise<{ space: ActiveSpace }> {
   const space = await resolveActiveSpace(ctx.db, ctx.userId, requestedSpaceId);
   if (!categoryId.trim()) throw new AuthError(400, "invalid_category_id");
 
+  const direction = requestedDirection === undefined ? null : readEnum(requestedDirection, CATEGORY_DIRECTIONS, "direction");
+  const m1 = direction !== null && await hasBillModel(ctx.db);
+  if (!m1 && direction === "income") throw new AuthError(404, "category_not_found");
   const existing = await ctx.db
-    .prepare("SELECT id FROM categories WHERE id = ? AND space_id = ?")
-    .bind(categoryId, space.id)
+    .prepare(`SELECT id FROM categories WHERE id = ? AND space_id = ?${m1 ? " AND direction = ?" : ""}`)
+    .bind(categoryId, space.id, ...(m1 ? [direction] : []))
     .first<{ id: string }>();
   if (!existing) throw new AuthError(404, "category_not_found");
 

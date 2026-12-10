@@ -180,7 +180,7 @@ export class Spaces {
       ) VALUES (?, 'household', ?, ?, ?, ?, ?, ?)`).bind(id, name, timezone, currency, this.userId, now, now),
       this.db.prepare(`INSERT INTO space_members (space_id, user_id, role, joined_at) VALUES (?, ?, 'owner', ?)`)
         .bind(id, this.userId, now),
-      ...(seedCategories ? buildDefaultCategorySeedStatements(this.db, id, now) : []),
+      ...(seedCategories ? await buildDefaultCategorySeedStatements(this.db, id, now) : []),
     ], new AuthError(401, "session_required"));
     return id;
   }

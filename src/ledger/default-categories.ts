@@ -1,3 +1,4 @@
+import { hasBillModel } from "./bill-model";
 import type { UtcTimestamp } from "../platform/clock";
 import { AuthError, guardedBatch } from "../auth/identity";
 
@@ -88,108 +89,65 @@ export const DEFAULT_CATEGORY_COUNT = DEFAULT_CATEGORY_TREE.reduce(
   0,
 );
 
-// Keep each multi-row INSERT well below Cloudflare D1's 100 bound parameters limit (9 * 9 = 81).
-const MAX_ROWS_PER_INSERT = 9;
+const INCOME_TREE = [
+  ["工资薪酬", "工资", "奖金"],
+  ["理财收益", "利息", "分红"],
+  ["兼职副业", "劳务报酬", "经营收入"],
+  ["人情红包", "红包", "礼金"],
+  ["闲置变现", "二手出售"],
+  ["AA/代付回款", "AA 回款", "代付回款"],
+  ["其他收入", "其他"],
+] as const;
 
-interface CategorySeedRow {
-  readonly id: string;
-  readonly spaceId: string;
-  readonly level: 1 | 2;
-  readonly parentId: string | null;
-  readonly name: string;
-  readonly sortOrder: number;
-  readonly nowIso: UtcTimestamp;
+export async function hasCategoriesTable(db: D1Database): Promise<boolean> {
+  return (await db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'categories'").first()) !== null;
 }
 
-function buildInsertChunkStatements(db: D1Database, rows: readonly CategorySeedRow[]): D1PreparedStatement[] {
+/** Parent IDs are resolved inside the write batch, including when seeding over existing trees. */
+export async function buildDefaultCategorySeedStatements(
+  db: D1Database,
+  spaceId: string,
+  nowIso: UtcTimestamp,
+): Promise<D1PreparedStatement[]> {
+  const m1 = await hasBillModel(db);
   const statements: D1PreparedStatement[] = [];
-  for (let i = 0; i < rows.length; i += MAX_ROWS_PER_INSERT) {
-    const chunk = rows.slice(i, i + MAX_ROWS_PER_INSERT);
-    const placeholders = chunk.map(() => "(?, ?, ?, ?, 1, ?, ?, 0, ?, ?)").join(", ");
-    const bindings: unknown[] = [];
-    for (const row of chunk) {
-      bindings.push(
-        row.id,
-        row.spaceId,
-        row.level,
-        row.parentId,
-        row.name,
-        row.sortOrder,
-        row.nowIso,
-        row.nowIso,
-      );
-    }
-    statements.push(
-      db
-        .prepare(
-          `INSERT INTO categories (
-             id, space_id, level, parent_id, parent_level, name, sort_order, is_archived, created_at, updated_at
-           ) VALUES ${placeholders}
-           ON CONFLICT(space_id, COALESCE(parent_id, ''), name) DO NOTHING`,
-        )
-        .bind(...bindings),
-    );
+  const addTree = (tree: readonly DefaultCategoryGroup[], direction: "expense" | "income") => {
+    const directionColumn = m1 ? ", direction" : "";
+    const parentDirection = m1 ? " AND p.direction = ?" : "";
+    const bindRows = (rows: readonly { name: string; sort: number; parent: string | null }[], level: 1 | 2) => {
+      for (let start = 0; start < rows.length; start += 20) {
+        const chunk = rows.slice(start, start + 20);
+        const parentId = level === 1 ? "NULL" : `(SELECT p.id FROM categories p
+          WHERE p.space_id = ? AND p.level = 1 AND p.name = seeds.parent_name${parentDirection})`;
+        statements.push(db.prepare(
+          `WITH seeds(id, name, sort_order, parent_name) AS (VALUES ${chunk.map(() => "(?, ?, ?, ?)").join(", ")})
+           INSERT INTO categories (id, space_id, level, parent_id, name, sort_order, created_at, updated_at${directionColumn})
+           SELECT seeds.id, ?, ${level}, ${parentId}, seeds.name, seeds.sort_order, ?, ?${m1 ? ", ?" : ""}
+           FROM seeds WHERE 1
+           ON CONFLICT(space_id${directionColumn}, COALESCE(parent_id, ''), name) DO NOTHING`,
+        ).bind(
+          ...chunk.flatMap((row) => [crypto.randomUUID(), row.name, row.sort, row.parent]),
+          spaceId, ...(level === 2 ? [spaceId, ...(m1 ? [direction] : [])] : []),
+          nowIso, nowIso, ...(m1 ? [direction] : []),
+        ));
+      }
+    };
+    bindRows(tree.map((group) => ({ name: group.name, sort: group.sortOrder, parent: null })), 1);
+    bindRows(tree.flatMap((group) => group.children.map((child) => ({
+      name: child.name, sort: child.sortOrder, parent: group.name,
+    }))), 2);
+  };
+  addTree(DEFAULT_CATEGORY_TREE, "expense");
+  if (m1) {
+    addTree(INCOME_TREE.map(([name, ...children], index) => ({
+      name,
+      sortOrder: (index + 1) * 10,
+      children: children.map((child, childIndex) => ({ name: child, sortOrder: (childIndex + 1) * 10 })),
+    })), "income");
   }
   return statements;
 }
 
-/**
- * Checks whether the incremental T5 `categories` table exists in the current D1 schema.
- * Keeps cumulative T1..T2 / T1..T3 test prefixes fully runnable without referencing unmigrated tables.
- */
-export async function hasCategoriesTable(db: D1Database): Promise<boolean> {
-  const row = await db
-    .prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'categories'")
-    .first<{ present: number }>();
-  return row?.present === 1;
-}
-
-/**
- * Builds atomic multi-row INSERT statements to initialize the default Chinese two-level
- * Category tree inside the same `db.batch()` that creates a new Space.
- */
-export function buildDefaultCategorySeedStatements(
-  db: D1Database,
-  spaceId: string,
-  nowIso: UtcTimestamp,
-): D1PreparedStatement[] {
-  const level1Rows: CategorySeedRow[] = [];
-  const level2Rows: CategorySeedRow[] = [];
-
-  for (const group of DEFAULT_CATEGORY_TREE) {
-    const parentId = crypto.randomUUID();
-    level1Rows.push({
-      id: parentId,
-      spaceId,
-      level: 1,
-      parentId: null,
-      name: group.name,
-      sortOrder: group.sortOrder,
-      nowIso,
-    });
-    for (const child of group.children) {
-      level2Rows.push({
-        id: crypto.randomUUID(),
-        spaceId,
-        level: 2,
-        parentId,
-        name: child.name,
-        sortOrder: child.sortOrder,
-        nowIso,
-      });
-    }
-  }
-
-  return [
-    ...buildInsertChunkStatements(db, level1Rows),
-    ...buildInsertChunkStatements(db, level2Rows),
-  ];
-}
-
-/**
- * Idempotently backfills missing default Chinese two-level Categories for an existing Space,
- * reusing already-present level-1 parent IDs so partial or pre-existing trees stay intact.
- */
 export async function ensureDefaultCategoriesForSpace(
   db: D1Database,
   spaceId: string,
@@ -197,56 +155,7 @@ export async function ensureDefaultCategoriesForSpace(
   guards: readonly D1PreparedStatement[] = [],
   guardFailure: AuthError = new AuthError(409, "space_access_changed"),
 ): Promise<{ insertedCount: number }> {
-  const beforeRow = await db
-    .prepare("SELECT count(*) AS count FROM categories WHERE space_id = ?")
-    .bind(spaceId)
-    .first<{ count: number }>();
-  const beforeCount = beforeRow?.count ?? 0;
-
-  const level1Rows: CategorySeedRow[] = DEFAULT_CATEGORY_TREE.map((group) => ({
-    id: crypto.randomUUID(),
-    spaceId,
-    level: 1,
-    parentId: null,
-    name: group.name,
-    sortOrder: group.sortOrder,
-    nowIso,
-  }));
-
-  await guardedBatch(db, [...guards, ...buildInsertChunkStatements(db, level1Rows)], guardFailure);
-
-  const existingParents = await db
-    .prepare("SELECT id, name FROM categories WHERE space_id = ? AND level = 1")
-    .bind(spaceId)
-    .all<{ id: string; name: string }>();
-  const parentIdByName = new Map(existingParents.results.map((row) => [row.name, row.id]));
-
-  const level2Rows: CategorySeedRow[] = [];
-  for (const group of DEFAULT_CATEGORY_TREE) {
-    const parentId = parentIdByName.get(group.name);
-    if (!parentId) continue;
-    for (const child of group.children) {
-      level2Rows.push({
-        id: crypto.randomUUID(),
-        spaceId,
-        level: 2,
-        parentId,
-        name: child.name,
-        sortOrder: child.sortOrder,
-        nowIso,
-      });
-    }
-  }
-
-  if (level2Rows.length > 0) {
-    await guardedBatch(db, [...guards, ...buildInsertChunkStatements(db, level2Rows)], guardFailure);
-  }
-
-  const afterRow = await db
-    .prepare("SELECT count(*) AS count FROM categories WHERE space_id = ?")
-    .bind(spaceId)
-    .first<{ count: number }>();
-  const afterCount = afterRow?.count ?? beforeCount;
-
-  return { insertedCount: Math.max(0, afterCount - beforeCount) };
+  const statements = await buildDefaultCategorySeedStatements(db, spaceId, nowIso);
+  const results = await guardedBatch(db, [...guards, ...statements], guardFailure);
+  return { insertedCount: results.slice(guards.length).reduce((sum, row) => sum + row.meta.changes, 0) };
 }

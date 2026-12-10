@@ -1,3 +1,6 @@
+import { CATEGORY_DIRECTIONS } from "../../ledger/bill-model";
+import { createBeneficiary, deleteBeneficiary, listBeneficiaries, updateBeneficiary } from "../../ledger/beneficiaries";
+import { incomeInputSchema, listIncomes, recordIncome } from "../../ledger/incomes";
 import { AuthError } from "../../auth/identity";
 import {
   ACCOUNT_KINDS,
@@ -51,6 +54,11 @@ const DICTIONARY_ACTIONS = [
   "unarchive_category",
   "delete_category",
   "seed_default_categories",
+  "create_beneficiary",
+  "update_beneficiary",
+  "archive_beneficiary",
+  "unarchive_beneficiary",
+  "delete_beneficiary",
 ] as const;
 
 type DictionaryAction = (typeof DICTIONARY_ACTIONS)[number];
@@ -74,6 +82,10 @@ const DICTIONARY_ALLOWED_KEYS = [
   "parent_id",
   "sort_order",
   "upsert",
+  "direction",
+  "beneficiary_id",
+  "linked_user_id",
+  "default_category_id",
 ] as const;
 
 const TRANSFER_ALLOWED_KEYS = [
@@ -140,12 +152,12 @@ export const manageLedgerDictionariesTool: McpToolDefinition = {
   name: "manage_ledger_dictionaries",
   title: "Manage Ledger Dictionaries",
   description:
-    "Manage Accounts and two-level Categories in the selected Space (default: the User's default Space). " +
+    "Manage Accounts, two-level Categories and Beneficiaries in the selected Space (default: the User's default Space). " +
     "list includes archived entries by default and can filter Accounts by account_kind. " +
     "create_account requires name and account_kind, plus funding_subtype for a Funding Account. Currency defaults to the Space Base Currency. " +
     "Only credit_card Funding Accounts accept billing_day and due_day. Funding Account balance snapshots use signed minor units and a UTC timestamp. " +
-    "create_category requires name and a level-1 parent_id for level 2. Set upsert to update the sort order and unarchive a matching Category. " +
-    "Updates, archive/unarchive and deletes require account_id or category_id for the selected action. seed_default_categories restores missing defaults.",
+    "create_category requires name and a same-direction level-1 parent_id for level 2. Default direction is expense. Set upsert to update sort_order and unarchive a matching Category. " +
+    "create_beneficiary requires name and accepts linked_user_id and default_category_id. Updates, archive/unarchive and deletes require the applicable ID. seed_default_categories restores defaults.",
   requiredScope: (args) => (args.action === "list" ? "ledger:read" : "ledger:write"),
   inputSchema: {
     type: "object",
@@ -168,6 +180,10 @@ export const manageLedgerDictionariesTool: McpToolDefinition = {
       parent_id: { type: ["string", "null"] },
       sort_order: { type: "integer" },
       upsert: { type: "boolean" },
+      direction: { type: "string", enum: CATEGORY_DIRECTIONS },
+      beneficiary_id: { type: "string" },
+      linked_user_id: { type: ["string", "null"] },
+      default_category_id: { type: ["string", "null"] },
     },
     required: ["action"],
     additionalProperties: false,
@@ -192,20 +208,23 @@ export const manageLedgerDictionariesTool: McpToolDefinition = {
       case "list": {
         const includeArchived = parseOptionalBoolean(args.include_archived) ?? true;
         const accountKind = parseOptionalAccountKind(args.account_kind);
-        const [accountsRes, categoriesRes] = await Promise.all([
+        const [accountsRes, categoriesRes, incomeCategories, beneficiariesRes] = await Promise.all([
           listAccounts(actor, spaceId, {
             includeArchived,
             ...(accountKind !== undefined ? { accountKind } : {}),
           }),
-          listCategories(actor, spaceId, { includeArchived }),
+          listCategories(actor, spaceId, { includeArchived, direction: args.direction }),
+          args.direction === undefined ? listCategories(actor, spaceId, { includeArchived, direction: "income" }) : null,
+          listBeneficiaries(actor, spaceId, includeArchived),
         ]);
         return {
           space_id: accountsRes.space.id,
           base_currency: accountsRes.space.base_currency,
           timezone: accountsRes.space.timezone,
           accounts: accountsRes.accounts,
-          categories: categoriesRes.categories,
-          category_tree: categoriesRes.tree,
+          categories: [...categoriesRes.categories, ...(incomeCategories?.categories ?? [])],
+          category_tree: [...categoriesRes.tree, ...(incomeCategories?.tree ?? [])],
+          beneficiaries: beneficiariesRes.beneficiaries,
         };
       }
       case "create_account": {
@@ -239,32 +258,52 @@ export const manageLedgerDictionariesTool: McpToolDefinition = {
       }
       case "create_category": {
         const { space, category } = await createCategory(actor, spaceId, args);
-        const { categories, tree } = await listCategories(actor, space.id, { includeArchived: true });
+        const { categories, tree } = await listCategories(actor, space.id, { includeArchived: true, direction: args.direction ?? category.direction });
         return { space_id: space.id, category, categories, category_tree: tree };
       }
       case "update_category": {
         const categoryId = requireStringArg(args.category_id, "invalid_category_id");
         const { space, category } = await updateCategory(actor, spaceId, categoryId, args);
-        const { categories, tree } = await listCategories(actor, space.id, { includeArchived: true });
+        const { categories, tree } = await listCategories(actor, space.id, { includeArchived: true, direction: args.direction ?? category.direction });
         return { space_id: space.id, category, categories, category_tree: tree };
       }
       case "archive_category": {
         const categoryId = requireStringArg(args.category_id, "invalid_category_id");
         const { space, category } = await updateCategory(actor, spaceId, categoryId, { is_archived: true });
-        const { categories, tree } = await listCategories(actor, space.id, { includeArchived: true });
+        const { categories, tree } = await listCategories(actor, space.id, { includeArchived: true, direction: args.direction ?? category.direction });
         return { space_id: space.id, category, categories, category_tree: tree };
       }
       case "unarchive_category": {
         const categoryId = requireStringArg(args.category_id, "invalid_category_id");
         const { space, category } = await updateCategory(actor, spaceId, categoryId, { is_archived: false });
-        const { categories, tree } = await listCategories(actor, space.id, { includeArchived: true });
+        const { categories, tree } = await listCategories(actor, space.id, { includeArchived: true, direction: args.direction ?? category.direction });
         return { space_id: space.id, category, categories, category_tree: tree };
       }
       case "delete_category": {
         const categoryId = requireStringArg(args.category_id, "invalid_category_id");
-        const { space } = await deleteCategory(actor, spaceId, categoryId);
-        const { categories, tree } = await listCategories(actor, space.id, { includeArchived: true });
+        const { space } = await deleteCategory(actor, spaceId, categoryId, args.direction);
+        const { categories, tree } = await listCategories(actor, space.id, { includeArchived: true, direction: args.direction });
         return { space_id: space.id, deleted_category_id: categoryId, categories, category_tree: tree };
+      }
+      case "create_beneficiary":
+      case "update_beneficiary":
+      case "archive_beneficiary":
+      case "unarchive_beneficiary":
+      case "delete_beneficiary": {
+        const fields = Object.fromEntries(["name", "linked_user_id", "default_category_id", "is_archived"]
+          .filter((key) => Object.hasOwn(args, key)).map((key) => [key, args[key]]));
+        if (action === "create_beneficiary") {
+          const { space, beneficiary } = await createBeneficiary(actor, spaceId, fields);
+          return { space_id: space.id, beneficiary };
+        }
+        const id = requireStringArg(args.beneficiary_id, "invalid_beneficiary_id");
+        if (action === "delete_beneficiary") {
+          const { space } = await deleteBeneficiary(actor, spaceId, id);
+          return { space_id: space.id, deleted_beneficiary_id: id };
+        }
+        const updates = action === "update_beneficiary" ? fields : { is_archived: action === "archive_beneficiary" };
+        const { space, beneficiary } = await updateBeneficiary(actor, spaceId, id, updates);
+        return { space_id: space.id, beneficiary };
       }
       case "seed_default_categories": {
         const seeded = await seedDefaultCategories(actor, spaceId);
@@ -355,12 +394,30 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
   registry.register(manageLedgerDictionariesTool);
   registry.register(recordTransferTool);
   registry.register({
+    name: "record_income",
+    title: "Record Income",
+    description: "Record or list external Income. record requires idempotency_key, income_type, category_id, counterparty_name, title and amount_cents. " +
+      "Only shared_recovery can link an Order Item. Without destination_account_id the Income enters review. " +
+      "For foreign currency supply base_amount_cents or fx_rate_num/den. list accepts inclusive from_on/to_on, filters and pagination.",
+    requiredScope: (args) => args.action === "list" ? "ledger:read" : "ledger:write",
+    inputSchema: incomeInputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    async execute(args, ctx) {
+      const { action, ...input } = args;
+      if (action === "record") return recordIncome(toActorContext(ctx), input);
+      if (action === "list") return listIncomes(toActorContext(ctx), input);
+      throw new AuthError(400, "invalid_action");
+    },
+  });
+  registry.register({
     name: "record_purchase",
     title: "Record Purchase",
     description:
       "Record a Payment, Order and Order Items. Matching external_payment_no in the same Space and Payment Channel reuses the Payment and reallocates unfrozen Order Items. " +
       "Without items, supply category_id and either subtotal_cents or amount_cents to generate one Order Item. " +
-      "Each items object requires gross_order_cents (whole line total) and may include title, category_id, accounting_type, quantity, is_estimated and note. " +
+      "Each items object requires gross_order_cents (whole line total) and may include title, category_id, beneficiary_id, accounting_type, quantity, is_estimated and note. " +
+      "A single funding_account_id generates a Payment Leg. Explicit payment_legs objects require leg_type and amount_cents and accept base_amount_cents and label. " +
+      "Funding Account legs require funding_account_id. Other leg types are channel_promo, bank_promo, prepaid_benefit and third_party_covered. " +
       "Each Order Item needs a Category. When supplied, subtotal_cents must equal the sum of item gross amounts. " +
       "Currencies default from Order to Payment to Space Base Currency. A cross-currency Order needs order_to_payment_rate_num/den. " +
       "A new Payment in foreign currency needs base_amount_cents or fx_rate_num/den. Dates use YYYY-MM-DD and default to the Space's local date for new records.",
@@ -378,7 +435,8 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
     name: "record_refund",
     title: "Record Refund",
     description:
-      "Record a full or partial Order Item Refund with idempotency, recording FX gain/loss separately and freezing the allocation. " +
+      "Record a full or partial Refund with idempotency. With order_item_id, match immediately, compute FX gain/loss and freeze the allocation. " +
+      "Without it, record an unmatched Refund or use candidate_order_item_id to send a match for review. " +
       "Use a positive amount_cents in the parent Order currency, up to the remaining refundable amount. For foreign currency supply " +
       "base_amount_cents or fx_rate_num/den. refunded_on uses YYYY-MM-DD and defaults to today in the Space timezone.",
     requiredScope: "ledger:write",
@@ -395,7 +453,7 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
     name: "query_ledger",
     title: "Query Ledger",
     description:
-      "Query Order Items with Payment, Order and Refund context. date_from/date_to are inclusive Payment dates (YYYY-MM-DD). " +
+      "Query expenses by Payment date, incomes by received_on or orphan_refunds by refunded_on using record_type. Date filters are inclusive (YYYY-MM-DD). " +
       "A level-1 Category includes its children. search matches title, merchant or notes case-insensitively. " +
       "Pagination defaults to limit 50 and offset 0. Reimbursement deductions default to submitted_and_reimbursed.",
     requiredScope: "ledger:read",
@@ -412,7 +470,7 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
     name: "get_spending_summary",
     title: "Get Spending Summary",
     description:
-      "Summarize Space Base Currency Net Expense from Order Items, with Fixed Asset purchases, Refund FX gain/loss and credit card billing cycles reported separately. " +
+      "Summarize Income, Net Expense and balance in Space Base Currency. Unmatched Refunds reduce Net Expense in their refund period. " +
       "date_from/date_to are inclusive local dates (YYYY-MM-DD). A level-1 Category includes its children. " +
       "Use exclude_needs_review to omit flagged items from totals. Reimbursement deductions default to submitted_and_reimbursed.",
     requiredScope: "ledger:read",
@@ -480,7 +538,9 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
       "list reads the review queue with an optional type filter. resolve_item requires order_item_id and can edit Order Item metadata and unfrozen allocations. " +
       "adjust_frozen_allocation requires order_item_id, reason and at least one allocation amount. " +
       "confirm_payment_reconciled requires payment_id and a reason or note. " +
-      "resolve_reimbursement_excess_hint requires reimbursement_id and optionally replaces draft claim items. Each items object requires order_item_id and claimed_base_cents.",
+      "resolve_reimbursement_excess_hint requires reimbursement_id and can replace draft claims via items with order_item_id and claimed_base_cents. " +
+      "Refund actions require refund_id. link_orphan_refund accepts order_item_id or the existing candidate and optional idempotency_key. " +
+      "complete_income_account requires income_id and destination_account_id. complete_payment_funding requires payment_id and funding_account_id or payment_legs as in record_purchase.",
     requiredScope: (args) => (args.action === "list" ? "ledger:read" : "ledger:write"),
     inputSchema: resolveReviewItemInputSchema,
     annotations: {

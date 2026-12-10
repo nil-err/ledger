@@ -22,6 +22,33 @@ export function roundHalfUp(amount: bigint, { num, den }: Ratio): bigint {
   return (amount * num + den / 2n) / den;
 }
 
+export function readMinorUnits(value: unknown, min = 0): bigint {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min) {
+    throw new AuthError(400, "invalid_amount");
+  }
+  return BigInt(value);
+}
+
+export function resolveReceiptFx(input: Record<string, unknown>, sameCurrency: boolean) {
+  const amount = readMinorUnits(input.amount_cents, 1);
+  const suppliedBase = input.base_amount_cents == null ? null : readMinorUnits(input.base_amount_cents);
+  const num = input.fx_rate_num;
+  const den = input.fx_rate_den;
+  const ratio = num == null && den == null ? null : { num: readMinorUnits(num, 1), den: readMinorUnits(den, 1) };
+  if (sameCurrency ? ratio || (suppliedBase !== null && suppliedBase !== amount) : suppliedBase === null && !ratio) {
+    throw new AuthError(400, "invalid_fx_conversion");
+  }
+  const applied = suppliedBase === null ? ratio : null;
+  return {
+    amount_cents: safeMinorUnits(amount),
+    base_amount_cents: safeMinorUnits(applied ? roundHalfUp(amount, applied) : suppliedBase ?? amount),
+    fx_rate_num: applied ? Number(applied.num) : null,
+    fx_rate_den: applied ? Number(applied.den) : null,
+    fx_source: sameCurrency ? "same_currency" as const : suppliedBase !== null
+      ? "actual_settlement" as const : "manual_ratio" as const,
+  };
+}
+
 function compareCodePoints(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }

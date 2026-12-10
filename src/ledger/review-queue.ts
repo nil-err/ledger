@@ -1,3 +1,9 @@
+import { assertKeys, hasBillModel, optionalText, readText } from "./bill-model";
+import { completeIncomeAccount, INCOME_SELECT, type IncomeRow } from "./incomes";
+import {
+  buildPaymentLegs, fundingAccountsGuard, insertPaymentLegs, legTotals, loadPaymentLegs, parsePaymentLegs,
+  hasReconciliableFunding, paymentFundingGuard,
+} from "./payment-legs";
 import { AuthError, guardedBatch } from "../auth/identity";
 import { spaceWriteGuard } from "../auth/spaces";
 import { normalizeUtcTimestamp, type CalendarDate } from "../platform/clock";
@@ -19,6 +25,8 @@ import {
 import { ACCOUNTING_TYPES, type AccountingType } from "./queries";
 import {
   adjustFrozenAllocation,
+  ORPHAN_REFUND_SELECT,
+  reviewOrphanRefund,
   type AdjustAllocationResult,
 } from "./refunds";
 import {
@@ -35,6 +43,8 @@ export const REVIEW_QUEUE_TYPES = [
   "order_items",
   "payments",
   "reimbursements",
+  "refunds",
+  "incomes",
 ] as const;
 export type ReviewQueueType = (typeof REVIEW_QUEUE_TYPES)[number];
 
@@ -44,6 +54,11 @@ export const REVIEW_ACTIONS = [
   "adjust_frozen_allocation",
   "confirm_payment_reconciled",
   "resolve_reimbursement_excess_hint",
+  "link_orphan_refund",
+  "reject_refund_candidate",
+  "confirm_orphan_refund",
+  "complete_income_account",
+  "complete_payment_funding",
 ] as const;
 export type ReviewAction = (typeof REVIEW_ACTIONS)[number];
 
@@ -59,7 +74,8 @@ export type ReviewPaymentReason =
   | "expected_payment_mismatch"
   | "has_estimated_items"
   | "has_frozen_items"
-  | "manual_review_required";
+  | "manual_review_required"
+  | "missing_funding_account";
 
 export type ReviewReimbursementAlertKind =
   | "draft_claim_excess"
@@ -87,6 +103,14 @@ export const resolveReviewItemInputSchema = {
     expected_payment_version: { type: "integer" },
     items: { type: "array", items: { type: "object" } },
     expected_version: { type: "integer" },
+    refund_id: { type: "string" },
+    income_id: { type: "string" },
+    idempotency_key: { type: "string" },
+    destination_account_id: { type: "string" },
+    beneficiary_id: { type: ["string", "null"] },
+    reconcile_note: { type: ["string", "null"] },
+    funding_account_id: { type: "string" },
+    payment_legs: { type: "array", items: { type: "object" } },
   },
   required: ["action"],
   additionalProperties: false,
@@ -155,8 +179,8 @@ export interface ReviewQueuePayment {
   readonly version: number;
   readonly paid_on: CalendarDate;
   readonly paid_at: string;
-  readonly funding_account_id: string;
-  readonly funding_account_name: string;
+  readonly funding_account_id: string | null;
+  readonly funding_account_name: string | null;
   readonly channel_account_id: string | null;
   readonly channel_account_name: string | null;
   readonly external_payment_no: string | null;
@@ -226,6 +250,8 @@ export interface ReviewQueueReimbursement {
 
 export interface ReviewQueueCounts {
   readonly order_items: number;
+  readonly refunds?: number;
+  readonly incomes?: number;
   readonly estimated_items: number;
   readonly frozen_items: number;
   readonly payments: number;
@@ -244,6 +270,8 @@ export type ReviewQueueResult = {
   readonly order_items: readonly ReviewQueueOrderItem[];
   readonly payments: readonly ReviewQueuePayment[];
   readonly reimbursements: readonly ReviewQueueReimbursement[];
+  readonly refunds?: readonly Record<string, unknown>[];
+  readonly incomes?: readonly IncomeRow[];
 };
 
 export type ResolveItemResult = {
@@ -316,7 +344,10 @@ export type ResolveReviewItemResult =
   | ResolveItemResult
   | AdjustFrozenAllocationReviewResult
   | ConfirmPaymentReconciledResult
-  | ResolveReimbursementExcessHintResult;
+  | ResolveReimbursementExcessHintResult
+  | Awaited<ReturnType<typeof reviewOrphanRefund>>
+  | Awaited<ReturnType<typeof completeIncomeAccount>>
+  | Awaited<ReturnType<typeof completePaymentFunding>>;
 
 interface ReviewItemDbRow {
   order_item_id: string;
@@ -357,8 +388,8 @@ interface PaymentHeadDbRow {
   version: number;
   paid_on: string;
   paid_at: string;
-  funding_account_id: string;
-  funding_account_name: string;
+  funding_account_id: string | null;
+  funding_account_name: string | null;
   channel_account_id: string | null;
   channel_account_name: string | null;
   external_payment_no: string | null;
@@ -518,6 +549,7 @@ const PAYMENT_REASON_LABELS: Readonly<Record<ReviewPaymentReason, string>> = {
   expected_payment_mismatch: "支付实付额与订单理论应付额不一致",
   has_estimated_items: "包含未转精确的估算明细",
   has_frozen_items: "包含已冻结分摊的明细",
+  missing_funding_account: "待补资金账户",
   manual_review_required: "待人工复核确认",
 };
 
@@ -594,6 +626,7 @@ async function loadPaymentOrdersAndItems(
   db: D1Database,
   spaceId: string,
   paymentIds: readonly string[],
+  m1: boolean,
 ): Promise<{
   ordersByPayment: Map<string, PaymentOrderDbRow[]>;
   itemsByPayment: Map<string, PaymentOrderItemDbRow[]>;
@@ -654,7 +687,7 @@ async function loadPaymentOrdersAndItems(
                SUM(amount_cents) AS refunded_order_cents,
                SUM(principal_base_cents) AS refunded_principal_base_cents
              FROM refunds
-             WHERE space_id = ?
+             WHERE space_id = ? ${m1 ? "AND reconcile_status != 'draft_import'" : ""}
              GROUP BY order_item_id
            ) rf ON rf.order_item_id = oi.id
            WHERE oi.space_id = ?
@@ -785,6 +818,7 @@ async function loadReimbursementReviewAlerts(
   db: D1Database,
   spaceId: string,
   baseCurrency: string,
+  m1: boolean,
 ): Promise<ReviewQueueReimbursement[]> {
   if (!(await hasReimbursementsTable(db))) {
     return [];
@@ -844,7 +878,7 @@ async function loadReimbursementReviewAlerts(
            LEFT JOIN (
              SELECT order_item_id, SUM(principal_base_cents) AS refunded_principal_base_cents
              FROM refunds
-             WHERE space_id = ?
+             WHERE space_id = ? ${m1 ? "AND reconcile_status != 'draft_import'" : ""}
              GROUP BY order_item_id
            ) rf ON rf.order_item_id = ri.order_item_id
            WHERE ri.space_id = ? AND ri.reimbursement_id IN (${slots})
@@ -1051,11 +1085,12 @@ export async function listReviewQueue(
   const filterType = parseOptionalReviewType(args.type);
   const space = await resolveActiveSpace(ctx.db, ctx.userId, args.space_id);
 
+  const m1 = await hasBillModel(ctx.db);
   const includeItems = filterType === null || filterType === "order_items";
   const includePayments = filterType === null || filterType === "payments";
   const includeReimbursements = filterType === null || filterType === "reimbursements";
 
-  const [itemRowsRes, paymentRowsRes, reimbursements] = await Promise.all([
+  const [itemRowsRes, paymentRowsRes, reimbursements, refunds, incomes] = await Promise.all([
     includeItems
       ? ctx.db
           .prepare(
@@ -1102,7 +1137,7 @@ export async function listReviewQueue(
                  SUM(amount_cents) AS refunded_order_cents,
                  SUM(principal_base_cents) AS refunded_principal_base_cents
                FROM refunds
-               WHERE space_id = ?
+               WHERE space_id = ? ${m1 ? "AND reconcile_status != 'draft_import'" : ""}
                GROUP BY order_item_id
              ) rf ON rf.order_item_id = oi.id
              WHERE oi.space_id = ?
@@ -1140,7 +1175,7 @@ export async function listReviewQueue(
                p.reconcile_status,
                p.reconcile_note
              FROM payments p
-             JOIN accounts fa ON fa.space_id = p.space_id AND fa.id = p.funding_account_id
+             LEFT JOIN accounts fa ON fa.space_id = p.space_id AND fa.id = p.funding_account_id
              LEFT JOIN accounts ca ON ca.space_id = p.space_id AND ca.id = p.channel_account_id
              WHERE p.space_id = ? AND p.reconcile_status = 'needs_review'
              ORDER BY p.paid_on DESC, p.paid_at DESC, p.id ASC`,
@@ -1149,8 +1184,16 @@ export async function listReviewQueue(
           .all<PaymentHeadDbRow>()
       : Promise.resolve({ results: [] as PaymentHeadDbRow[] }),
     includeReimbursements
-      ? loadReimbursementReviewAlerts(ctx.db, space.id, space.base_currency)
+      ? loadReimbursementReviewAlerts(ctx.db, space.id, space.base_currency, m1)
       : Promise.resolve([] as ReviewQueueReimbursement[]),
+    m1 && (filterType === null || filterType === "refunds")
+      ? ctx.db.prepare(`${ORPHAN_REFUND_SELECT} WHERE r.space_id = ? AND r.match_status != 'matched'
+        AND r.reconcile_status = 'needs_review' ORDER BY r.refunded_on DESC, r.id`).bind(space.id).all()
+      : { results: [] },
+    m1 && (filterType === null || filterType === "incomes")
+      ? ctx.db.prepare(`${INCOME_SELECT} WHERE i.space_id = ? AND i.reconcile_status = 'needs_review'
+        ORDER BY i.received_on DESC, i.id`).bind(space.id).all<IncomeRow>()
+      : { results: [] },
   ]);
 
   const itemRows = itemRowsRes.results;
@@ -1190,7 +1233,7 @@ export async function listReviewQueue(
              p.reconcile_status,
              p.reconcile_note
            FROM payments p
-           JOIN accounts fa ON fa.space_id = p.space_id AND fa.id = p.funding_account_id
+           LEFT JOIN accounts fa ON fa.space_id = p.space_id AND fa.id = p.funding_account_id
            LEFT JOIN accounts ca ON ca.space_id = p.space_id AND ca.id = p.channel_account_id
            WHERE p.space_id = ? AND p.id IN (${slots})`,
         )
@@ -1206,6 +1249,7 @@ export async function listReviewQueue(
     ctx.db,
     space.id,
     paymentIdsToInspect,
+    m1,
   );
 
   const metricsByPaymentId = new Map<string, ReturnType<typeof buildPaymentBalanceMetrics>>();
@@ -1279,12 +1323,17 @@ export async function listReviewQueue(
     };
   });
 
+  const fundingByPayment = m1 ? await loadPaymentLegs(ctx.db, space.id,
+    paymentHeads.filter((head) => head.funding_account_id === null && head.amount_cents > 0).map((head) => head.id)) : null;
   const payments: ReviewQueuePayment[] = paymentHeads.map((head) => {
     const childOrders = ordersByPayment.get(head.id) ?? [];
     const childItems = itemsByPayment.get(head.id) ?? [];
     const metrics = metricsByPaymentId.get(head.id)!;
 
+    const missingFunding = m1 && head.funding_account_id === null && head.amount_cents > 0 &&
+      !(fundingByPayment?.get(head.id) ?? []).some((leg) => leg.leg_type === "funding_account");
     const reasons: ReviewPaymentReason[] = [];
+    if (missingFunding) reasons.push("missing_funding_account");
     if (metrics.paymentDiff !== 0n || metrics.baseDiff !== 0n) {
       reasons.push("allocation_sum_mismatch");
     }
@@ -1326,7 +1375,7 @@ export async function listReviewQueue(
       order_count: childOrders.length,
       estimated_item_count: metrics.estimatedItemCount,
       frozen_item_count: metrics.frozenItemCount,
-      can_confirm_reconciled: metrics.estimatedItemCount === 0,
+      can_confirm_reconciled: metrics.estimatedItemCount === 0 && !missingFunding,
       reconcile_status: "needs_review",
       reconcile_note: head.reconcile_note,
       reasons,
@@ -1358,6 +1407,8 @@ export async function listReviewQueue(
     frozen_items: orderItems.filter((item) => item.allocation_frozen).length,
     payments: payments.length,
     reimbursements: reimbursements.length,
+    ...(refunds.results.length ? { refunds: refunds.results.length } : {}),
+    ...(incomes.results.length ? { incomes: incomes.results.length } : {}),
     claim_excess_reimbursements: reimbursements.filter((r) => r.claim_excess_flagged).length,
     over_reimbursed_reimbursements: reimbursements.filter(
       (r) => r.status === "over_reimbursed" && r.over_reimbursed_base_cents > 0,
@@ -1369,11 +1420,12 @@ export async function listReviewQueue(
     base_currency: space.base_currency,
     timezone: space.timezone,
     filter_type: filterType,
-    total_count: orderItems.length + payments.length + reimbursements.length,
+    total_count: orderItems.length + payments.length + reimbursements.length + refunds.results.length + incomes.results.length,
     counts,
     order_items: orderItems,
     payments,
     reimbursements,
+    ...(m1 ? { refunds: refunds.results, incomes: incomes.results } : {}),
   };
 }
 
@@ -1477,10 +1529,11 @@ async function resolveOrderItemReview(
           throw new AuthError(409, "frozen_allocation_requires_explicit_adjustment");
         }
 
+        const m1 = await hasBillModel(db);
         const categoryChanged = nextCategoryId !== null && nextCategoryId !== target.category_id;
         if (categoryChanged) {
           const catRow = await db
-            .prepare(`SELECT id, is_archived FROM categories WHERE space_id = ? AND id = ?`)
+            .prepare(`SELECT id, is_archived FROM categories WHERE space_id = ? AND id = ?${m1 ? " AND direction = 'expense'" : ""}`)
             .bind(space.id, nextCategoryId)
             .first<{ id: string; is_archived: number }>();
           if (!catRow) throw new AuthError(404, "category_not_found");
@@ -1520,7 +1573,7 @@ async function resolveOrderItemReview(
                      COALESCE(SUM(amount_cents), 0) AS refunded_order_cents,
                      COALESCE(SUM(principal_base_cents), 0) AS refunded_principal_base_cents
                    FROM refunds
-                   WHERE space_id = ? AND order_item_id = ?`,
+                   WHERE space_id = ? AND order_item_id = ?${m1 ? " AND reconcile_status != 'draft_import'" : ""}`,
                 )
                 .bind(space.id, orderItemId)
                 .first<{ refunded_order_cents: number; refunded_principal_base_cents: number }>()
@@ -1630,6 +1683,7 @@ async function resolveOrderItemReview(
         }
 
         const nextPaymentStatus: ReconcileStatus =
+          m1 && !await hasReconciliableFunding(db, space.id, target.payment_id) ? "needs_review" :
           paymentBalanced && allOrdersClean
             ? "reconciled"
             : !paymentBalanced && hasAllocationRequest
@@ -1819,6 +1873,7 @@ async function resolveOrderItemReview(
                   target.item_id,
                 ),
           ...orderUpdates,
+          ...(m1 ? [paymentFundingGuard(db, space.id, target.payment_id)] : []),
           ...(reimbPlan ? reimbPlan.mutationStatements : []),
         ];
 
@@ -1915,6 +1970,7 @@ async function confirmPaymentReconciled(
     const { value } = await runWithOptimisticLockRetry(
       async ({ attemptToken }) => {
         const space = await resolveActiveSpace(db, userId, input.space_id);
+        const m1 = await hasBillModel(db);
         const payment = await db
           .prepare(
             `SELECT id, version, reconcile_status
@@ -1934,6 +1990,10 @@ async function confirmPaymentReconciled(
         }
         if (expectedPaymentVersion !== null && payment.version !== expectedPaymentVersion) {
           throw conflictError;
+        }
+
+        if (m1 && !await hasReconciliableFunding(db, space.id, paymentId)) {
+          throw new AuthError(409, "payment_funding_incomplete");
         }
 
         const [estimatedRow, countsRow] = await Promise.all([
@@ -2005,6 +2065,7 @@ async function confirmPaymentReconciled(
              )`,
             [space.id, paymentId, nextPaymentVersion, attemptToken, space.id, paymentId],
           ),
+          ...(m1 ? [paymentFundingGuard(db, space.id, paymentId)] : []),
           db
             .prepare(
               `UPDATE order_items
@@ -2203,6 +2264,77 @@ async function resolveReimbursementExcessHint(
   };
 }
 
+async function completePaymentFunding(ctx: ActorContext, requestedSpaceId: unknown, input: Record<string, unknown>) {
+  assertKeys(input, ["payment_id", "expected_payment_version", "funding_account_id", "payment_legs", "reconcile_note"]);
+  const id = readText(input.payment_id, "payment_id");
+  const expected = readOptionalPositiveInt(input.expected_payment_version, "invalid_expected_payment_version");
+  const account = optionalText(input.funding_account_id, "funding_account_id");
+  const explicit = parsePaymentLegs(input.payment_legs);
+  if (!account && explicit === null) throw new AuthError(400, "funding_account_required");
+  const { db, userId } = ctx;
+  const space = await resolveActiveSpace(db, userId, requestedSpaceId);
+  if (!await hasBillModel(db)) throw new AuthError(404, "payment_not_found");
+  const conflict = new AuthError(409, "review_write_conflict");
+  try {
+    const { value } = await runWithOptimisticLockRetry(async ({ attemptToken }) => {
+      const row = await db.prepare(`SELECT id, funding_account_id, version, reconcile_status, reconcile_note, currency,
+        amount_cents, base_amount_cents, platform_discount_cents, platform_fee_cents FROM payments WHERE space_id = ? AND id = ?`)
+        .bind(space.id, id).first<PaymentHeadDbRow>();
+      if (!row) throw new AuthError(404, "payment_not_found");
+      if (expected !== null && expected !== row.version) throw conflict;
+      const oldLegs = (await loadPaymentLegs(db, space.id, [id])).get(id) ?? [];
+      if (row.reconcile_status !== "needs_review" || row.amount_cents === 0 || row.funding_account_id ||
+        oldLegs.some((leg) => leg.leg_type === "funding_account")) throw new AuthError(409, "payment_funding_already_present");
+      const amount = BigInt(row.amount_cents);
+      const base = BigInt(row.base_amount_cents);
+      const legs = buildPaymentLegs({
+        explicit: explicit ?? [{ leg_type: "funding_account", funding_account_id: account,
+          amount_cents: row.amount_cents, base_amount_cents: row.base_amount_cents, label: null }, ...oldLegs],
+        account, amount, base, discount: BigInt(row.platform_discount_cents), sameCurrency: row.currency === space.base_currency,
+      });
+      const { funding, fundingAccountId } = legTotals(legs);
+      const accountIds = funding.map((leg) => leg.funding_account_id!);
+      const usable = await db.prepare(`SELECT COUNT(*) AS count FROM accounts WHERE space_id = ? AND is_archived = 0
+        AND account_kind = 'funding_account' AND id IN (${accountIds.map(() => "?").join(",")})`)
+        .bind(space.id, ...accountIds).first<number>("count");
+      if (usable !== accountIds.length) throw new AuthError(400, "invalid_funding_account_id");
+      const { ordersByPayment, itemsByPayment } = await loadPaymentOrdersAndItems(db, space.id, [id], true);
+      const orders = ordersByPayment.get(id) ?? [];
+      const items = itemsByPayment.get(id) ?? [];
+      const metrics = buildPaymentBalanceMetrics(row, orders, items);
+      const status = metrics.hasAllocationMismatch || metrics.estimatedItemCount ? "needs_review" : "reconciled";
+      const now = ctx.clock.nowIso();
+      const note = input.reconcile_note === undefined ? row.reconcile_note : optionalText(input.reconcile_note, "reconcile_note", 500);
+      await guardedBatch(db, [
+        ctx.credentialGuard(), spaceWriteGuard(db, space.id, userId), fundingAccountsGuard(db, space.id, accountIds),
+        db.prepare(`UPDATE payments SET funding_account_id = ?, reconcile_status = ?, reconcile_note = ?,
+          version = version + 1, last_write_token = ?, manually_edited_at = ?, updated_at = ?
+          WHERE space_id = ? AND id = ? AND version = ? AND reconcile_status = 'needs_review'`)
+          .bind(fundingAccountId, status, note, attemptToken, now, now, space.id, id, row.version),
+        batchGuardStatement(db, "EXISTS (SELECT 1 FROM payments WHERE space_id = ? AND id = ? AND last_write_token = ?)",
+          [space.id, id, attemptToken]),
+        db.prepare("DELETE FROM payment_legs WHERE space_id = ? AND payment_id = ?").bind(space.id, id),
+        ...insertPaymentLegs(db, space.id, id, legs, now),
+        paymentFundingGuard(db, space.id, id),
+        ...(status === "reconciled" ? [
+          db.prepare(`UPDATE orders SET reconcile_status = 'reconciled', version = version + 1, updated_at = ?
+            WHERE space_id = ? AND payment_id = ? AND reconcile_status = 'needs_review'`).bind(now, space.id, id),
+          db.prepare(`UPDATE order_items SET reconcile_status = 'reconciled', version = version + 1, updated_at = ?
+            WHERE space_id = ? AND reconcile_status = 'needs_review'
+              AND order_id IN (SELECT id FROM orders WHERE space_id = ? AND payment_id = ? AND reconcile_status != 'draft_import')`)
+            .bind(now, space.id, space.id, id),
+        ] : []),
+      ], conflict);
+      return { action: "complete_payment_funding" as const, space_id: space.id,
+        payment: { id, funding_account_id: fundingAccountId, payment_legs: legs, reconcile_status: status, version: row.version + 1 } };
+    }, { isConflictError: (error) => error === conflict });
+    return value;
+  } catch (error) {
+    if (error instanceof OptimisticLockConflictError) throw conflict;
+    throw error;
+  }
+}
+
 export async function resolveReviewItem(
   ctx: ActorContext,
   input: Record<string, unknown>,
@@ -2212,6 +2344,16 @@ export async function resolveReviewItem(
   }
   const action = input.action;
   switch (action) {
+    case "link_orphan_refund":
+    case "reject_refund_candidate":
+    case "confirm_orphan_refund":
+    case "complete_income_account":
+    case "complete_payment_funding": {
+      const { action: _action, space_id, ...fields } = input;
+      if (action === "complete_income_account") return completeIncomeAccount(ctx, space_id, fields);
+      if (action === "complete_payment_funding") return completePaymentFunding(ctx, space_id, fields);
+      return reviewOrphanRefund(ctx, space_id, action, fields);
+    }
     case "resolve_item":
       return resolveOrderItemReview(ctx, input);
     case "adjust_frozen_allocation": {

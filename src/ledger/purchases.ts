@@ -1,3 +1,8 @@
+import { DETAIL_STATUSES, SETTLEMENT_ROLES, hasBillModel, readEnum } from "./bill-model";
+import {
+  buildPaymentLegs, fundingAccountsGuard, insertPaymentLegs, legTotals, loadPaymentLegs, parsePaymentLegs,
+  paymentFundingGuard, type PaymentLeg,
+} from "./payment-legs";
 import { AuthError } from "../auth/identity";
 import { spaceWriteGuard } from "../auth/spaces";
 import { formatDateInTimeZone, isValidCalendarDate, normalizeUtcTimestamp } from "../platform/clock";
@@ -21,6 +26,7 @@ const MAX_ITEMS = 50;
 const PURCHASE_ITEM_KEYS = [
   "title",
   "category_id",
+  "beneficiary_id",
   "accounting_type",
   "quantity",
   "gross_order_cents",
@@ -33,7 +39,13 @@ export const purchaseInputSchema = {
   properties: {
     space_id: { type: "string" },
     idempotency_key: { type: "string" },
-    funding_account_id: { type: "string" },
+    funding_account_id: { type: ["string", "null"] },
+    payment_legs: { type: "array", items: { type: "object" } },
+    settlement_role: { type: "string", enum: SETTLEMENT_ROLES },
+    detail_status: { type: "string", enum: DETAIL_STATUSES },
+    beneficiary_id: { type: ["string", "null"] },
+    promo_unsplit: { type: "boolean" },
+    reconcile_status: { type: "string", enum: ["reconciled", "needs_review", "draft_import"] },
     channel_account_id: { type: "string" },
     payer_user_id: { type: "string" },
     external_payment_no: { type: "string" },
@@ -61,13 +73,27 @@ export const purchaseInputSchema = {
     note: { type: "string" },
     items: { type: "array", items: { type: "object" } },
   },
-  required: ["idempotency_key", "funding_account_id", "merchant_name"],
+  required: ["idempotency_key", "merchant_name"],
   additionalProperties: false,
 };
 
+type SettlementRole = (typeof SETTLEMENT_ROLES)[number];
+type DetailStatus = (typeof DETAIL_STATUSES)[number];
+type PurchaseStatus = ReconcileStatus | "draft_import";
+type PaymentAttribution = {
+  settlement_role: SettlementRole;
+  beneficiary_id: string | null;
+  detail_status: DetailStatus;
+  promo_unsplit: boolean;
+};
+
 interface ExistingPaymentRow {
+  settlement_role?: SettlementRole;
+  beneficiary_id?: string | null;
+  detail_status?: DetailStatus;
+  promo_unsplit?: number;
   id: string;
-  funding_account_id: string;
+  funding_account_id: string | null;
   channel_account_id: string | null;
   payer_user_id: string | null;
   currency: string;
@@ -194,12 +220,18 @@ function planOrderInput(
   space: ActiveSpace,
   userId: string,
   existingPayment: ExistingPaymentRow | null,
+  m1: boolean,
+  explicitLegs: PaymentLeg[] | null,
+  defaultCategory: string | null,
 ) {
   const merchant = readText(input.merchant_name, "merchant_name", 200);
   const title = readOptionalText(input.title, "title", 200) ?? merchant;
-  const category = readOptionalText(input.category_id, "category_id");
+  const category = readOptionalText(input.category_id, "category_id") ?? defaultCategory;
   const type = readAccountingType(input.accounting_type ?? "daily_expense");
-  const funding = readText(input.funding_account_id, "funding_account_id");
+  const funding = m1
+    ? readOptionalText(input.funding_account_id, "funding_account_id")
+    : readText(input.funding_account_id, "funding_account_id");
+  const legInputTotals = explicitLegs && legTotals(explicitLegs);
   const channel = readOptionalText(input.channel_account_id, "channel_account_id");
   const explicitPayer = readOptionalText(input.payer_user_id, "payer_user_id");
   const payer = explicitPayer ?? existingPayment?.payer_user_id ?? userId;
@@ -227,9 +259,12 @@ function planOrderInput(
   const explicitPlatformFee = input.platform_fee_cents === undefined
     ? null
     : readAmount(input.platform_fee_cents);
-  const platformDiscount = explicitPlatformDiscount ?? BigInt(existingPayment?.platform_discount_cents ?? 0);
+  const platformDiscount = explicitPlatformDiscount ?? legInputTotals?.discount ?? BigInt(existingPayment?.platform_discount_cents ?? 0);
   const platformFee = explicitPlatformFee ?? BigInt(existingPayment?.platform_fee_cents ?? 0);
-  const suppliedPayment = input.amount_cents == null ? null : readAmount(input.amount_cents);
+  const suppliedPayment = input.amount_cents == null
+    ? (legInputTotals?.amount || (legInputTotals?.discount && input.subtotal_cents == null &&
+      (!Array.isArray(input.items) || input.items.length === 0) ? 0n : null))
+    : readAmount(input.amount_cents);
   let subtotal = input.subtotal_cents == null ? null : readAmount(input.subtotal_cents);
 
   const itemInputs = input.items ?? [];
@@ -239,6 +274,7 @@ function planOrderInput(
   const items = itemInputs.map((value) => {
     const item = validateFields(value, PURCHASE_ITEM_KEYS);
     return {
+      beneficiary_id: readOptionalText(item.beneficiary_id, "beneficiary_id"),
       title: readOptionalText(item.title, "title", 200) ?? title,
       category_id: readText(item.category_id ?? category, "category_id"),
       accounting_type: readAccountingType(item.accounting_type ?? type),
@@ -259,6 +295,7 @@ function planOrderInput(
     }
     safeMinorUnits(subtotal);
     items.push({
+      beneficiary_id: null,
       title,
       category_id: readText(category, "category_id"),
       accounting_type: type,
@@ -281,7 +318,11 @@ function planOrderInput(
   safeMinorUnits(orderNet);
 
   const paymentRatio = readRatio(input.fx_rate_num, input.fx_rate_den);
-  const actualBase = input.base_amount_cents == null ? null : readAmount(input.base_amount_cents);
+  const actualBase = input.base_amount_cents != null
+    ? readAmount(input.base_amount_cents)
+    : paymentRatio === null && legInputTotals?.funding.length &&
+      legInputTotals.funding.every((leg) => leg.base_amount_cents !== null)
+      ? legInputTotals.funding.reduce((sum, leg) => sum + BigInt(leg.base_amount_cents!), 0n) : null;
   const sameCurrency = paymentCurrency === space.base_currency;
 
   if (existingPayment) {
@@ -289,11 +330,12 @@ function planOrderInput(
       throw new AuthError(409, "combined_payment_mismatch");
     }
     if (
-      existingPayment.funding_account_id !== funding ||
+      ((!m1 || (funding !== null && existingPayment.amount_cents > 0)) &&
+        existingPayment.funding_account_id !== funding) ||
       existingPayment.currency !== paymentCurrency ||
       (explicitPayer !== null && existingPayment.payer_user_id !== explicitPayer) ||
       (paidOn !== null && existingPayment.paid_on !== paidOn) ||
-      (explicitPlatformDiscount !== null && explicitPlatformDiscount !== BigInt(existingPayment.platform_discount_cents)) ||
+      (platformDiscount !== BigInt(existingPayment.platform_discount_cents)) ||
       (explicitPlatformFee !== null && explicitPlatformFee !== BigInt(existingPayment.platform_fee_cents))
     ) {
       throw new AuthError(409, "combined_payment_mismatch");
@@ -356,6 +398,7 @@ function planOrderInput(
         id: itemIds[index]!,
         title: item.title,
         category_id: item.category_id,
+        beneficiary_id: item.beneficiary_id,
         accounting_type: item.accounting_type,
         quantity: item.quantity,
         gross: item.gross,
@@ -430,6 +473,7 @@ function planOrderInput(
       id: itemIds[index]!,
       title: item.title,
       category_id: item.category_id,
+      beneficiary_id: item.beneficiary_id,
       accounting_type: item.accounting_type,
       quantity: item.quantity,
       gross: item.gross,
@@ -449,7 +493,12 @@ export type PurchaseResult = {
   reallocated_order_count: number;
   payment: {
     id: string;
-    funding_account_id: string;
+    settlement_role?: SettlementRole;
+    detail_status?: DetailStatus;
+    beneficiary_id?: string | null;
+    promo_unsplit?: boolean;
+    payment_legs?: Omit<PaymentLeg, "label">[];
+    funding_account_id: string | null;
     channel_account_id: string | null;
     payer_user_id: string;
     currency: string;
@@ -461,7 +510,7 @@ export type PurchaseResult = {
     fx_source: "same_currency" | "actual_settlement" | "explicit_rate";
     platform_discount_cents: number;
     platform_fee_cents: number;
-    reconcile_status: ReconcileStatus;
+    reconcile_status: PurchaseStatus;
     paid_at: string;
     paid_on: string;
     version: number;
@@ -478,12 +527,13 @@ export type PurchaseResult = {
     allocated_payment_cents: number;
     allocated_base_cents: number;
     ordered_on: string;
-    reconcile_status: ReconcileStatus;
+    reconcile_status: PurchaseStatus;
   };
   items: Array<{
     id: string;
     order_id: string;
     category_id: string;
+    beneficiary_id?: string | null;
     accounting_type: (typeof ACCOUNTING_TYPES)[number];
     quantity: number;
     gross_order_cents: number;
@@ -494,7 +544,7 @@ export type PurchaseResult = {
     allocated_base_cents: number;
     allocation_frozen: boolean;
     is_estimated: boolean;
-    reconcile_status: ReconcileStatus;
+    reconcile_status: PurchaseStatus;
   }>;
 };
 
@@ -504,25 +554,36 @@ async function checkPurchaseReferences(
   purchase: OrderPlan,
   categoryIds: string[],
   categorySlots: string,
+  m1: boolean,
+  fundingIds: string[],
+  beneficiaryIds: string[],
 ) {
-  const [accounts, categories, payer] = await Promise.all([
+  const [accounts, categories, payer, beneficiaries] = await Promise.all([
     db.prepare(
-      `SELECT id, account_kind, is_archived FROM accounts WHERE space_id = ? AND id IN (?, ?)`,
-    ).bind(spaceId, purchase.funding, purchase.channel)
+      `SELECT id, account_kind, is_archived FROM accounts WHERE space_id = ? AND id IN (${fundingIds.map(() => "?").join(", ")}${fundingIds.length ? ", " : ""}?)`,
+    ).bind(spaceId, ...fundingIds, purchase.channel)
       .all<{ id: string; account_kind: string; is_archived: number }>(),
     db.prepare(
       `SELECT COUNT(*) AS count FROM categories
-       WHERE space_id = ? AND id IN (${categorySlots}) AND is_archived = 0`,
+       WHERE space_id = ? AND id IN (${categorySlots}) AND is_archived = 0${m1 ? " AND direction = 'expense'" : ""}`,
     ).bind(spaceId, ...categoryIds).first<number>("count"),
     db.prepare("SELECT 1 FROM space_members WHERE space_id = ? AND user_id = ?")
       .bind(spaceId, purchase.payer).first(),
+    beneficiaryIds.length ? db.prepare(
+      `SELECT COUNT(*) AS count FROM beneficiaries WHERE space_id = ? AND id IN (${beneficiaryIds.map(() => "?").join(", ")})`,
+    ).bind(spaceId, ...beneficiaryIds).first<number>("count") : 0,
   ]);
-  const funding = accounts.results.find((account) => account.id === purchase.funding);
   const channel = accounts.results.find((account) => account.id === purchase.channel);
-  if (!funding || (purchase.channel && !channel)) throw new AuthError(404, "account_not_found");
-  if (funding.account_kind !== "funding_account") throw new AuthError(400, "funding_account_required");
+  if (purchase.channel && !channel) throw new AuthError(404, "account_not_found");
   if (channel && channel.account_kind !== "payment_channel") throw new AuthError(400, "payment_channel_required");
-  if (funding.is_archived || channel?.is_archived) throw new AuthError(409, "account_archived");
+  if (channel?.is_archived) throw new AuthError(409, "account_archived");
+  for (const id of fundingIds) {
+    const account = accounts.results.find((entry) => entry.id === id);
+    if (!account) throw new AuthError(404, "account_not_found");
+    if (account.account_kind !== "funding_account") throw new AuthError(400, "funding_account_required");
+    if (account.is_archived) throw new AuthError(409, "account_archived");
+  }
+  if (beneficiaries !== beneficiaryIds.length) throw new AuthError(400, "invalid_beneficiary_id");
   if (categories !== categoryIds.length) throw new AuthError(404, "category_not_found");
   if (!payer) throw new AuthError(403, "payer_membership_required");
 }
@@ -532,12 +593,13 @@ async function loadExistingPaymentByExternalNo(
   spaceId: string,
   channelAccountId: string | null,
   externalPaymentNo: string,
+  m1: boolean,
 ): Promise<ExistingPaymentRow | null> {
   return db.prepare(
     `SELECT id, funding_account_id, channel_account_id, payer_user_id, currency,
             amount_cents, base_amount_cents, fx_rate_num, fx_rate_den, fx_source,
             platform_discount_cents, platform_fee_cents, paid_at, paid_on,
-            reconcile_status, version
+            reconcile_status, version${m1 ? ", settlement_role, beneficiary_id, detail_status, promo_unsplit" : ""}
      FROM payments
      WHERE space_id = ?
        AND COALESCE(channel_account_id, '') = COALESCE(?, '')
@@ -549,6 +611,12 @@ export async function recordPurchase(ctx: ActorContext, input: Record<string, un
   validateFields(input, Object.keys(purchaseInputSchema.properties));
   const idempotencyKey = parseIdempotencyKey(input.idempotency_key);
   const { db, clock, userId } = ctx;
+  const m1 = await hasBillModel(db);
+  const explicitLegs = parsePaymentLegs(input.payment_legs);
+  const requestedStatus = input.reconcile_status === undefined ? null :
+    readEnum(input.reconcile_status, ["reconciled", "needs_review", "draft_import"], "reconcile_status");
+  if (!m1 && ["payment_legs", "settlement_role", "beneficiary_id", "detail_status", "promo_unsplit", "reconcile_status"]
+    .some((key) => input[key] !== undefined)) throw new AuthError(400, "payment_model_unavailable");
   const retryConflict = new AuthError(409, "purchase_write_conflict");
   const { space_id, idempotency_key, ...canonicalPayload } = input;
 
@@ -572,13 +640,59 @@ export async function recordPurchase(ctx: ActorContext, input: Record<string, un
             const channel = readOptionalText(input.channel_account_id, "channel_account_id");
             const externalPaymentNo = readOptionalText(input.external_payment_no, "external_payment_no");
             const existingPayment = externalPaymentNo
-              ? await loadExistingPaymentByExternalNo(db, space.id, channel, externalPaymentNo)
+              ? await loadExistingPaymentByExternalNo(db, space.id, channel, externalPaymentNo, m1)
               : null;
 
-            const purchase = planOrderInput(input, space, userId, existingPayment);
+            const attribution: PaymentAttribution = {
+              settlement_role: input.settlement_role === undefined ? existingPayment?.settlement_role ?? "self"
+                : readEnum(input.settlement_role, SETTLEMENT_ROLES, "settlement_role"),
+              detail_status: input.detail_status === undefined ? existingPayment?.detail_status ?? "detailed"
+                : readEnum(input.detail_status, DETAIL_STATUSES, "detail_status"),
+              beneficiary_id: input.beneficiary_id === undefined ? existingPayment?.beneficiary_id ?? null
+                : readOptionalText(input.beneficiary_id, "beneficiary_id"),
+              promo_unsplit: readOptionalBoolean(input.promo_unsplit, existingPayment?.promo_unsplit === 1),
+            };
+            if (m1 && existingPayment && (
+              attribution.settlement_role !== existingPayment.settlement_role ||
+              attribution.detail_status !== existingPayment.detail_status ||
+              attribution.beneficiary_id !== existingPayment.beneficiary_id ||
+              attribution.promo_unsplit !== (existingPayment.promo_unsplit === 1) ||
+              requestedStatus === "draft_import"
+            )) throw new AuthError(409, "combined_payment_mismatch");
+            const defaultCategory = attribution.detail_status === "summary_only" && attribution.beneficiary_id
+              ? await db.prepare("SELECT default_category_id FROM beneficiaries WHERE space_id = ? AND id = ?")
+                .bind(space.id, attribution.beneficiary_id).first<string>("default_category_id") : null;
+            const purchase = planOrderInput(input, space, userId, existingPayment, m1, explicitLegs, defaultCategory);
+            const legArgs = {
+              explicit: explicitLegs, account: purchase.funding, amount: purchase.payment.amount,
+              base: purchase.payment.base, discount: purchase.payment.platformDiscount,
+              sameCurrency: purchase.payment.currency === space.base_currency, allowMissingFunding: true,
+            };
+            const storedLegs = m1 && existingPayment
+              ? (await loadPaymentLegs(db, space.id, [existingPayment.id])).get(existingPayment.id) ?? []
+              : null;
+            const legs = storedLegs ?? (m1 ? buildPaymentLegs(legArgs) : []);
+            if (storedLegs && explicitLegs &&
+              JSON.stringify(buildPaymentLegs(legArgs)) !== JSON.stringify(storedLegs)) {
+              throw new AuthError(409, "combined_payment_mismatch");
+            }
+            const { fundingAccountId, funding } = legTotals(legs);
+            const missingFunding = m1 && !funding.length && purchase.payment.amount > 0n;
+            const paymentStatus = (allocation: ReconcileStatus): PurchaseStatus =>
+              requestedStatus === "draft_import" ? "draft_import" :
+                missingFunding || requestedStatus === "needs_review" ? "needs_review" : allocation;
+            const detailStatus = (allocation: ReconcileStatus): PurchaseStatus =>
+              requestedStatus === "draft_import" ? "draft_import" : allocation;
+            const paymentFields = m1 ? { ...attribution,
+              payment_legs: legs.map(({ label: _label, ...leg }) => leg) } : {};
+            const fundingIds = [...new Set([...funding.map((leg) => leg.funding_account_id!),
+              ...(purchase.funding ? [purchase.funding] : [])])];
+            const beneficiaryIds = [...new Set([attribution.beneficiary_id, ...purchase.items.map((item) => item.beneficiary_id)]
+              .filter((id): id is string => id !== null))];
+            if (!m1 && beneficiaryIds.length) throw new AuthError(400, "beneficiaries_unavailable");
             const categoryIds = [...new Set(purchase.items.map((item) => item.category_id))];
             const categorySlots = categoryIds.map(() => "?").join(", ");
-            await checkPurchaseReferences(db, space.id, purchase, categoryIds, categorySlots);
+            await checkPurchaseReferences(db, space.id, purchase, categoryIds, categorySlots, m1, fundingIds, beneficiaryIds);
 
             const now = clock.now();
             const nowIso = normalizeUtcTimestamp(now);
@@ -612,15 +726,13 @@ export async function recordPurchase(ctx: ActorContext, input: Record<string, un
               db,
               `EXISTS (SELECT 1 FROM spaces WHERE id = ? AND base_currency = ? AND timezone = ?)
                AND EXISTS (SELECT 1 FROM space_members WHERE space_id = ? AND user_id = ?)
-               AND EXISTS (SELECT 1 FROM accounts WHERE space_id = ? AND id = ?
-                           AND account_kind = 'funding_account' AND is_archived = 0)
                AND (? IS NULL OR EXISTS (SELECT 1 FROM accounts WHERE space_id = ? AND id = ?
                                         AND account_kind = 'payment_channel' AND is_archived = 0))
                AND ? = (SELECT COUNT(*) FROM categories
-                        WHERE space_id = ? AND id IN (${categorySlots}) AND is_archived = 0)`,
+                        WHERE space_id = ? AND id IN (${categorySlots}) AND is_archived = 0${m1 ? " AND direction = 'expense'" : ""})`,
               [
                 space.id, space.base_currency, space.timezone, space.id, purchase.payer,
-                space.id, purchase.funding, purchase.channel, space.id,
+                purchase.channel, space.id,
                 purchase.channel, categoryIds.length, space.id, ...categoryIds,
               ],
             );
@@ -637,13 +749,18 @@ export async function recordPurchase(ctx: ActorContext, input: Record<string, un
                 items: newItemInputs,
               });
 
+              if (m1 && paymentStatus(allocation.reconcileStatus) === "reconciled" &&
+                purchase.payment.amount === 0n && !legs.length && newItemInputs.some((item) => item.grossOrder > 0n)) {
+                throw new AuthError(400, "zero_payment_requires_coverage");
+              }
               const paymentId = crypto.randomUUID();
               const orderAlloc = allocation.orders[0]!;
               const itemAllocById = new Map(allocation.items.map((item) => [item.id, item]));
 
               const paymentSummary = {
                 id: paymentId,
-                funding_account_id: purchase.funding,
+                funding_account_id: m1 ? fundingAccountId : purchase.funding,
+                ...paymentFields,
                 channel_account_id: purchase.channel,
                 payer_user_id: purchase.payer,
                 currency: purchase.payment.currency,
@@ -655,7 +772,7 @@ export async function recordPurchase(ctx: ActorContext, input: Record<string, un
                 fx_source: purchase.payment.fx_source,
                 platform_discount_cents: safeMinorUnits(purchase.payment.platformDiscount),
                 platform_fee_cents: safeMinorUnits(purchase.payment.platformFee),
-                reconcile_status: allocation.reconcileStatus,
+                reconcile_status: paymentStatus(allocation.reconcileStatus),
                 paid_at: nowIso,
                 paid_on: purchase.paidOn ?? today,
                 version: 1,
@@ -673,7 +790,7 @@ export async function recordPurchase(ctx: ActorContext, input: Record<string, un
                 allocated_payment_cents: safeMinorUnits(orderAlloc.allocatedPayment),
                 allocated_base_cents: safeMinorUnits(orderAlloc.allocatedBase),
                 ordered_on: orderedOn,
-                reconcile_status: allocation.reconcileStatus,
+                reconcile_status: detailStatus(allocation.reconcileStatus),
               };
 
               // Only computed and validated business fields enter the idempotency cache.
@@ -683,6 +800,7 @@ export async function recordPurchase(ctx: ActorContext, input: Record<string, un
                   id: item.id,
                   order_id: newOrderId,
                   category_id: item.category_id,
+                  ...(m1 ? { beneficiary_id: item.beneficiary_id ?? attribution.beneficiary_id } : {}),
                   accounting_type: item.accounting_type,
                   quantity: item.quantity,
                   gross_order_cents: safeMinorUnits(item.gross),
@@ -693,7 +811,7 @@ export async function recordPurchase(ctx: ActorContext, input: Record<string, un
                   allocated_base_cents: safeMinorUnits(allocated.allocatedBase),
                   allocation_frozen: false,
                   is_estimated: item.is_estimated,
-                  reconcile_status: allocation.reconcileStatus,
+                  reconcile_status: detailStatus(allocation.reconcileStatus),
                 };
               });
 
@@ -714,6 +832,7 @@ export async function recordPurchase(ctx: ActorContext, input: Record<string, un
                   ctx.credentialGuard(),
                   spaceWriteGuard(db, space.id, userId),
                   referenceGuard,
+                  fundingAccountsGuard(db, space.id, fundingIds),
                   pruneExpiredIdempotencyStatement,
                   insertIdempotencyStatement(paymentId, result),
                   db.prepare(
@@ -722,7 +841,8 @@ export async function recordPurchase(ctx: ActorContext, input: Record<string, un
                        idempotency_key, currency, amount_cents, base_amount_cents, fx_rate_num, fx_rate_den,
                        fx_source, platform_discount_cents, platform_fee_cents, paid_at, paid_on,
                        reconcile_status, last_write_token, created_by_user_id, created_at, updated_at
-                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ${m1 ? ", settlement_role, beneficiary_id, detail_status, promo_unsplit" : ""}
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${m1 ? ", ?, ?, ?, ?" : ""})
                      ON CONFLICT(space_id, COALESCE(channel_account_id, ''), external_payment_no)
                        WHERE external_payment_no IS NOT NULL DO NOTHING`,
                   ).bind(
@@ -734,12 +854,14 @@ export async function recordPurchase(ctx: ActorContext, input: Record<string, un
                     paymentSummary.platform_discount_cents, paymentSummary.platform_fee_cents,
                     paymentSummary.paid_at, paymentSummary.paid_on, paymentSummary.reconcile_status,
                     attemptToken, userId, nowIso, nowIso,
+                    ...(m1 ? [attribution.settlement_role, attribution.beneficiary_id, attribution.detail_status, Number(attribution.promo_unsplit)] : []),
                   ),
                   // If a racing request created the same external_payment_no first, roll back cleanly
                   // and let optimistic retry re-read and attach via the combined-payment path.
                   batchGuardStatement(db, "EXISTS (SELECT 1 FROM payments WHERE space_id = ? AND id = ?)", [
                     space.id, paymentId,
                   ]),
+                  ...insertPaymentLegs(db, space.id, paymentId, legs, nowIso),
                   db.prepare(
                     `INSERT INTO orders (
                        id, space_id, payment_id, merchant_name, external_order_no, currency, order_to_payment_rate_num,
@@ -757,15 +879,17 @@ export async function recordPurchase(ctx: ActorContext, input: Record<string, un
                     `INSERT INTO order_items (
                        id, space_id, order_id, title, category_id, accounting_type, quantity, gross_order_cents,
                        allocated_discount_cents, allocated_shipping_cents, allocated_order_cents, allocated_payment_cents,
-                       allocated_base_cents, is_estimated, reconcile_status, note, created_at, updated_at
-                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                       allocated_base_cents, is_estimated, reconcile_status, note, created_at, updated_at${m1 ? ", beneficiary_id" : ""}
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${m1 ? ", ?" : ""})`,
                   ).bind(
                     item.id, space.id, orderSummary.id, purchase.items[index]!.title, item.category_id,
                     item.accounting_type, item.quantity, item.gross_order_cents, item.allocated_discount_cents,
                     item.allocated_shipping_cents, item.allocated_order_cents, item.allocated_payment_cents,
                     item.allocated_base_cents, Number(item.is_estimated), item.reconcile_status,
                     purchase.items[index]!.note, nowIso, nowIso,
+                    ...(m1 ? [purchase.items[index]!.beneficiary_id] : []),
                   )),
+                  ...(m1 ? [paymentFundingGuard(db, space.id, paymentId)] : []),
                   db.prepare(
                     `UPDATE spaces SET base_currency_locked = 1, updated_at = ?
                      WHERE id = ? AND base_currency = ? AND base_currency_locked = 0`,
@@ -847,6 +971,11 @@ export async function recordPurchase(ctx: ActorContext, input: Record<string, un
               items: allItemInputs,
             });
 
+            if (m1 && paymentStatus(allocation.reconcileStatus) === "reconciled" &&
+              purchase.payment.amount === 0n && !legs.length && allItemInputs.some((item) => item.grossOrder > 0n)) {
+              throw new AuthError(400, "zero_payment_requires_coverage");
+            }
+
             const orderAllocById = new Map(allocation.orders.map((order) => [order.id, order]));
             const itemAllocById = new Map(allocation.items.map((item) => [item.id, item]));
             const nextVersion = existingPayment.version + 1;
@@ -855,6 +984,7 @@ export async function recordPurchase(ctx: ActorContext, input: Record<string, un
             const paymentSummary = {
               id: existingPayment.id,
               funding_account_id: existingPayment.funding_account_id,
+              ...paymentFields,
               channel_account_id: existingPayment.channel_account_id,
               payer_user_id: existingPayment.payer_user_id ?? purchase.payer,
               currency: existingPayment.currency,
@@ -866,7 +996,7 @@ export async function recordPurchase(ctx: ActorContext, input: Record<string, un
               fx_source: toPublicFxSource(existingPayment.fx_source),
               platform_discount_cents: existingPayment.platform_discount_cents,
               platform_fee_cents: existingPayment.platform_fee_cents,
-              reconcile_status: allocation.reconcileStatus,
+              reconcile_status: paymentStatus(allocation.reconcileStatus),
               paid_at: existingPayment.paid_at,
               paid_on: existingPayment.paid_on,
               version: nextVersion,
@@ -884,7 +1014,7 @@ export async function recordPurchase(ctx: ActorContext, input: Record<string, un
               allocated_payment_cents: safeMinorUnits(newOrderAlloc.allocatedPayment),
               allocated_base_cents: safeMinorUnits(newOrderAlloc.allocatedBase),
               ordered_on: orderedOn,
-              reconcile_status: allocation.reconcileStatus,
+              reconcile_status: detailStatus(allocation.reconcileStatus),
             };
 
             const itemsSummary = purchase.items.map((item) => {
@@ -893,6 +1023,7 @@ export async function recordPurchase(ctx: ActorContext, input: Record<string, un
                 id: item.id,
                 order_id: newOrderId,
                 category_id: item.category_id,
+                ...(m1 ? { beneficiary_id: item.beneficiary_id ?? attribution.beneficiary_id } : {}),
                 accounting_type: item.accounting_type,
                 quantity: item.quantity,
                 gross_order_cents: safeMinorUnits(item.gross),
@@ -903,7 +1034,7 @@ export async function recordPurchase(ctx: ActorContext, input: Record<string, un
                 allocated_base_cents: safeMinorUnits(allocated.allocatedBase),
                 allocation_frozen: false,
                 is_estimated: item.is_estimated,
-                reconcile_status: allocation.reconcileStatus,
+                reconcile_status: detailStatus(allocation.reconcileStatus),
               };
             });
 
@@ -994,6 +1125,7 @@ export async function recordPurchase(ctx: ActorContext, input: Record<string, un
                 ctx.credentialGuard(),
                 spaceWriteGuard(db, space.id, userId),
                 referenceGuard,
+                fundingAccountsGuard(db, space.id, fundingIds),
                 db.prepare(
                   `UPDATE payments
                    SET version = version + 1,
@@ -1002,7 +1134,7 @@ export async function recordPurchase(ctx: ActorContext, input: Record<string, un
                        updated_at = ?
                    WHERE space_id = ? AND id = ? AND version = ? AND reconcile_status != 'draft_import'`,
                 ).bind(
-                  attemptToken, allocation.reconcileStatus, nowIso,
+                  attemptToken, paymentSummary.reconcile_status, nowIso,
                   space.id, existingPayment.id, existingPayment.version,
                 ),
                 batchGuardStatement(
@@ -1036,17 +1168,19 @@ export async function recordPurchase(ctx: ActorContext, input: Record<string, un
                   `INSERT INTO order_items (
                      id, space_id, order_id, title, category_id, accounting_type, quantity, gross_order_cents,
                      allocated_discount_cents, allocated_shipping_cents, allocated_order_cents, allocated_payment_cents,
-                     allocated_base_cents, is_estimated, reconcile_status, note, created_at, updated_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                     allocated_base_cents, is_estimated, reconcile_status, note, created_at, updated_at${m1 ? ", beneficiary_id" : ""}
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${m1 ? ", ?" : ""})`,
                 ).bind(
                   item.id, space.id, orderSummary.id, purchase.items[index]!.title, item.category_id,
                   item.accounting_type, item.quantity, item.gross_order_cents, item.allocated_discount_cents,
                   item.allocated_shipping_cents, item.allocated_order_cents, item.allocated_payment_cents,
                   item.allocated_base_cents, Number(item.is_estimated), item.reconcile_status,
                   purchase.items[index]!.note, nowIso, nowIso,
+                    ...(m1 ? [purchase.items[index]!.beneficiary_id] : []),
                 )),
                 ...updateExistingOrderStatements,
                 ...updateExistingItemStatements,
+                ...(m1 ? [paymentFundingGuard(db, space.id, existingPayment.id)] : []),
               ],
             };
           },
