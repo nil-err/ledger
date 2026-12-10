@@ -42,16 +42,12 @@ export const setDefaultSpaceTool: McpToolDefinition = {
   name: "set_default_space",
   title: "Set Default Space",
   description:
-    "Switch the authenticated User's default Space after verifying in real time that the target Space is active and the User holds an active Membership.",
+    "Set the active Space identified by space_id as the User's default after verifying active Membership.",
   requiredScope: "ledger:write",
   inputSchema: {
     type: "object",
     properties: {
-      space_id: {
-        type: "string",
-        minLength: 1,
-        description: "Identifier of the active Space to set as the User's default Space.",
-      },
+      space_id: { type: "string" },
     },
     required: ["space_id"],
     additionalProperties: false,

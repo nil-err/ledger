@@ -18,67 +18,48 @@ import {
 
 const ACCOUNTING_TYPES = ["daily_expense", "asset_purchase", "consumable_purchase", "reimbursable_advance"] as const;
 const MAX_ITEMS = 50;
-const id = { type: "string", minLength: 1, maxLength: 128 };
-const name = { type: "string", minLength: 1, maxLength: 200 };
-const noteField = { type: "string", maxLength: 500 };
-const minorUnits = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
-const ratioUnits = { ...minorUnits, minimum: 1 };
-const currencyCode = { type: "string", pattern: "^[A-Z]{3}$" };
-const calendarDate = { type: "string", pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" };
-const accountingType = { type: "string", enum: [...ACCOUNTING_TYPES] };
-const booleanFlag = { type: "boolean" };
-
-const itemProperties = {
-  title: name,
-  category_id: id,
-  accounting_type: accountingType,
-  quantity: { type: "integer", minimum: 1, maximum: 1_000_000 },
-  gross_order_cents: { ...minorUnits, description: "Whole Order Item gross in order minor units, including its quantity." },
-  is_estimated: { ...booleanFlag, description: "Marks this Order Item as estimated without full line-item details." },
-  note: noteField,
-};
+const PURCHASE_ITEM_KEYS = [
+  "title",
+  "category_id",
+  "accounting_type",
+  "quantity",
+  "gross_order_cents",
+  "is_estimated",
+  "note",
+] as const;
 
 export const purchaseInputSchema = {
   type: "object",
   properties: {
-    space_id: { ...id, description: "Defaults to the User's default Space." },
-    idempotency_key: id,
-    funding_account_id: id,
-    channel_account_id: id,
-    payer_user_id: { ...id, description: "Defaults to the calling User." },
-    external_payment_no: id,
-    external_order_no: id,
-    merchant_name: name,
-    title: { ...name, description: "Title for the default Order Item. Defaults to the merchant name." },
-    category_id: { ...id, description: "Default Category for Order Items without an explicit Category." },
-    accounting_type: { ...accountingType, description: "Default Accounting Type, normally daily_expense." },
-    order_currency: { ...currencyCode, description: "Defaults to the Payment currency." },
-    payment_currency: { ...currencyCode, description: "Defaults to the Space Base Currency (or existing Payment currency when combining)." },
-    subtotal_cents: { ...minorUnits, description: "Order gross in order minor units. Must equal the sum of supplied Order Item gross amounts." },
-    order_discount_cents: minorUnits,
-    shipping_cents: minorUnits,
-    platform_discount_cents: { ...minorUnits, description: "Discount in payment minor units." },
-    platform_fee_cents: { ...minorUnits, description: "Fee in payment minor units." },
-    amount_cents: { ...minorUnits, description: "Amount paid in payment minor units. Defaults to the converted Order net, adjusted for platform discounts and fees (or existing Payment amount when combining)." },
-    base_amount_cents: { ...minorUnits, description: "Actual settlement in Space Base Currency minor units, when available." },
-    fx_rate_num: { ...ratioUnits, description: "Payment-to-Base minor-unit ratio numerator." },
-    fx_rate_den: ratioUnits,
-    order_to_payment_rate_num: { ...ratioUnits, description: "Order-to-Payment minor-unit ratio numerator." },
-    order_to_payment_rate_den: ratioUnits,
-    paid_on: calendarDate,
-    ordered_on: calendarDate,
-    is_estimated: { ...booleanFlag, description: "Marks generated or supplied Order Items as estimated (flags needs_review)." },
-    note: noteField,
-    items: {
-      type: "array",
-      maxItems: MAX_ITEMS,
-      items: {
-        type: "object",
-        properties: itemProperties,
-        required: ["gross_order_cents"],
-        additionalProperties: false,
-      },
-    },
+    space_id: { type: "string" },
+    idempotency_key: { type: "string" },
+    funding_account_id: { type: "string" },
+    channel_account_id: { type: "string" },
+    payer_user_id: { type: "string" },
+    external_payment_no: { type: "string" },
+    external_order_no: { type: "string" },
+    merchant_name: { type: "string" },
+    title: { type: "string" },
+    category_id: { type: "string" },
+    accounting_type: { type: "string", enum: [...ACCOUNTING_TYPES] },
+    order_currency: { type: "string" },
+    payment_currency: { type: "string" },
+    subtotal_cents: { type: "integer" },
+    order_discount_cents: { type: "integer" },
+    shipping_cents: { type: "integer" },
+    platform_discount_cents: { type: "integer" },
+    platform_fee_cents: { type: "integer" },
+    amount_cents: { type: "integer" },
+    base_amount_cents: { type: "integer" },
+    fx_rate_num: { type: "integer" },
+    fx_rate_den: { type: "integer" },
+    order_to_payment_rate_num: { type: "integer" },
+    order_to_payment_rate_den: { type: "integer" },
+    paid_on: { type: "string" },
+    ordered_on: { type: "string" },
+    is_estimated: { type: "boolean" },
+    note: { type: "string" },
+    items: { type: "array", items: { type: "object" } },
   },
   required: ["idempotency_key", "funding_account_id", "merchant_name"],
   additionalProperties: false,
@@ -131,9 +112,9 @@ interface ExistingOrderItemRow {
   reconcile_status: "reconciled" | "needs_review" | "draft_import";
 }
 
-function validateFields(value: unknown, properties: object): Record<string, unknown> {
+function validateFields(value: unknown, allowedKeys: readonly string[]): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value) ||
-      Object.keys(value).some((key) => !Object.hasOwn(properties, key))) {
+      Object.keys(value).some((key) => !allowedKeys.includes(key))) {
     throw new AuthError(400, "invalid_arguments");
   }
   return value as Record<string, unknown>;
@@ -256,7 +237,7 @@ function planOrderInput(
     throw new AuthError(400, "invalid_items");
   }
   const items = itemInputs.map((value) => {
-    const item = validateFields(value, itemProperties);
+    const item = validateFields(value, PURCHASE_ITEM_KEYS);
     return {
       title: readOptionalText(item.title, "title", 200) ?? title,
       category_id: readText(item.category_id ?? category, "category_id"),
@@ -565,7 +546,7 @@ async function loadExistingPaymentByExternalNo(
 }
 
 export async function recordPurchase(ctx: ActorContext, input: Record<string, unknown>) {
-  validateFields(input, purchaseInputSchema.properties);
+  validateFields(input, Object.keys(purchaseInputSchema.properties));
   const idempotencyKey = parseIdempotencyKey(input.idempotency_key);
   const { db, clock, userId } = ctx;
   const retryConflict = new AuthError(409, "purchase_write_conflict");

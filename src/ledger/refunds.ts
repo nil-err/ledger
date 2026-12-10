@@ -22,26 +22,23 @@ import {
 } from "./purchase-amounts";
 
 const id = { type: "string", minLength: 1, maxLength: 128 };
-const noteField = { type: "string", maxLength: 500 };
 const minorUnits = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
 const positiveMinorUnits = { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER };
-const currencyCode = { type: "string", pattern: "^[A-Z]{3}$" };
-const calendarDate = { type: "string", pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" };
 
 export const refundInputSchema = {
   type: "object",
   properties: {
-    space_id: { ...id, description: "Defaults to the User's default Space." },
-    idempotency_key: { ...id, description: "Caller-provided command idempotency key." },
-    order_item_id: { ...id, description: "Target Order Item identifier to refund." },
-    currency: { ...currencyCode, description: "Order currency ISO code; defaults to the parent Order currency and must match it." },
-    amount_cents: { ...positiveMinorUnits, description: "Positive refund amount in Order currency minor units." },
-    base_amount_cents: { ...minorUnits, description: "Actual settled refund credited in Space Base Currency minor units (required for foreign currency unless fx_rate_num/den are provided)." },
-    fx_rate_num: { ...positiveMinorUnits, description: "Order-to-Base minor-unit ratio numerator for manual_ratio conversion." },
-    fx_rate_den: positiveMinorUnits,
-    refunded_on: { ...calendarDate, description: "Local Gregorian refund date (YYYY-MM-DD); defaults to today in the Space timezone." },
-    external_refund_no: { ...id, description: "Optional external platform refund number, unique per Order Item." },
-    note: noteField,
+    space_id: { type: "string" },
+    idempotency_key: { type: "string" },
+    order_item_id: { type: "string" },
+    currency: { type: "string" },
+    amount_cents: { type: "integer" },
+    base_amount_cents: { type: "integer" },
+    fx_rate_num: { type: "integer" },
+    fx_rate_den: { type: "integer" },
+    refunded_on: { type: "string" },
+    external_refund_no: { type: "string" },
+    note: { type: "string" },
   },
   required: ["idempotency_key", "order_item_id", "amount_cents"],
   additionalProperties: false,

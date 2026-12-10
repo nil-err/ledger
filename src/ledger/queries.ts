@@ -34,77 +34,23 @@ export type ReimbursementBasis = (typeof REIMBURSEMENT_BASES)[number];
 
 export type FxSource = "same_currency" | "actual_settlement" | "manual_ratio";
 
-const idField = { type: "string", minLength: 1, maxLength: 128 };
-const calendarDateField = { type: "string", pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" };
-
 export const queryLedgerInputSchema = {
   type: "object",
   properties: {
-    space_id: {
-      ...idField,
-      description: "Optional target Space identifier; defaults to the User's default Space.",
-    },
-    date_from: {
-      ...calendarDateField,
-      description: "Inclusive lower bound on Payment local date paid_on (YYYY-MM-DD).",
-    },
-    date_to: {
-      ...calendarDateField,
-      description: "Inclusive upper bound on Payment local date paid_on (YYYY-MM-DD).",
-    },
-    category_id: {
-      ...idField,
-      description: "Filter by Category identifier. Passing a level-1 Category automatically includes all its level-2 child Categories.",
-    },
-    funding_account_id: {
-      ...idField,
-      description: "Filter by Funding Account identifier.",
-    },
-    channel_account_id: {
-      ...idField,
-      description: "Filter by Payment Channel identifier.",
-    },
-    payer_user_id: {
-      ...idField,
-      description: "Filter by payer User identifier.",
-    },
-    accounting_type: {
-      type: "string",
-      enum: [...ACCOUNTING_TYPES],
-      description: "Filter by Order Item Accounting Type.",
-    },
-    reconcile_status: {
-      type: "string",
-      enum: [...QUERY_RECONCILE_STATUSES],
-      description: "Filter by effective Reconciliation Status ('reconciled' or 'needs_review'). Draft imports are always excluded.",
-    },
-    exclude_needs_review: {
-      type: "boolean",
-      description: "When true, excludes Order Items in needs_review status (default false).",
-    },
-    reimbursement_basis: {
-      type: "string",
-      enum: [...REIMBURSEMENT_BASES],
-      description: "Reimbursement deduction reporting basis for per-item net_base_cents (defaults to 'submitted_and_reimbursed').",
-    },
-    search: {
-      type: "string",
-      minLength: 1,
-      maxLength: 200,
-      description: "Case-insensitive substring search matching Order Item title, merchant name, or notes.",
-    },
-    limit: {
-      type: "integer",
-      minimum: 1,
-      maximum: 200,
-      description: "Maximum number of Order Items to return (1-200, default 50).",
-    },
-    offset: {
-      type: "integer",
-      minimum: 0,
-      maximum: 100_000,
-      description: "Zero-based pagination offset (default 0).",
-    },
+    space_id: { type: "string" },
+    date_from: { type: "string" },
+    date_to: { type: "string" },
+    category_id: { type: "string" },
+    funding_account_id: { type: "string" },
+    channel_account_id: { type: "string" },
+    payer_user_id: { type: "string" },
+    accounting_type: { type: "string", enum: [...ACCOUNTING_TYPES] },
+    reconcile_status: { type: "string", enum: [...QUERY_RECONCILE_STATUSES] },
+    exclude_needs_review: { type: "boolean" },
+    reimbursement_basis: { type: "string", enum: [...REIMBURSEMENT_BASES] },
+    search: { type: "string" },
+    limit: { type: "integer" },
+    offset: { type: "integer" },
   },
   additionalProperties: false,
 } as const;
@@ -112,48 +58,16 @@ export const queryLedgerInputSchema = {
 export const spendingSummaryInputSchema = {
   type: "object",
   properties: {
-    space_id: {
-      ...idField,
-      description: "Optional target Space identifier; defaults to the User's default Space.",
-    },
-    date_from: {
-      ...calendarDateField,
-      description: "Inclusive lower bound on local date (YYYY-MM-DD).",
-    },
-    date_to: {
-      ...calendarDateField,
-      description: "Inclusive upper bound on local date (YYYY-MM-DD).",
-    },
-    category_id: {
-      ...idField,
-      description: "Filter by Category identifier. Passing a level-1 Category automatically includes all its level-2 child Categories.",
-    },
-    funding_account_id: {
-      ...idField,
-      description: "Filter by Funding Account identifier.",
-    },
-    channel_account_id: {
-      ...idField,
-      description: "Filter by Payment Channel identifier.",
-    },
-    payer_user_id: {
-      ...idField,
-      description: "Filter by payer User identifier.",
-    },
-    accounting_type: {
-      type: "string",
-      enum: [...ACCOUNTING_TYPES],
-      description: "Optional filter for a specific Order Item Accounting Type.",
-    },
-    exclude_needs_review: {
-      type: "boolean",
-      description: "When true, excludes needs_review records from spending totals and breakdowns (default false).",
-    },
-    reimbursement_basis: {
-      type: "string",
-      enum: [...REIMBURSEMENT_BASES],
-      description: "Reimbursement deduction reporting basis: 'submitted_and_reimbursed' (default) or 'reimbursed_only'.",
-    },
+    space_id: { type: "string" },
+    date_from: { type: "string" },
+    date_to: { type: "string" },
+    category_id: { type: "string" },
+    funding_account_id: { type: "string" },
+    channel_account_id: { type: "string" },
+    payer_user_id: { type: "string" },
+    accounting_type: { type: "string", enum: [...ACCOUNTING_TYPES] },
+    exclude_needs_review: { type: "boolean" },
+    reimbursement_basis: { type: "string", enum: [...REIMBURSEMENT_BASES] },
   },
   additionalProperties: false,
 } as const;
