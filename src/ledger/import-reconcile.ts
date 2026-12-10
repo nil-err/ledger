@@ -11,7 +11,7 @@ import { planImportAllocationAdjustment, planImportMatchedRefund } from "./refun
 
 type Payment = {
   id: string; version: number; currency: string; amount_cents: number; base_amount_cents: number;
-  platform_discount_cents: number; platform_fee_cents: number; detail_status: string; paid_at: string;
+  platform_discount_cents: number; platform_fee_cents: number; detail_status: string; paid_at: string; promo_unsplit: number;
   locked: string | null; authority: number | null; funding: number; settled: number;
 };
 type Order = {
@@ -58,20 +58,26 @@ export function matchPaymentQuery(db: D1Database, space: string, row: DraftRow) 
       AND (s.bank_ref_no = ?3 OR s.external_trade_no IN (?1, ?2) OR s.merchant_order_no IN (?1, ?2))
     )
   ) AS exact_match FROM payments p WHERE p.space_id = ?4 AND p.reconcile_status != 'draft_import'
-    AND (exact_match OR (?5 IS NOT NULL AND p.paid_on = ?6 AND EXISTS (
+    AND (exact_match OR (?5 IS NOT NULL AND p.paid_on = ?6 AND p.currency = ?7 AND NOT settled
+      AND ((?8 IS NOT NULL AND substr(p.paid_at, 1, 19) = ?8)
+        OR (?8 IS NULL AND (funding = ?9 OR (p.promo_unsplit = 1 AND funding >= ?9))))
+      AND EXISTS (
       SELECT 1 FROM payment_legs l WHERE l.space_id = p.space_id AND l.payment_id = p.id
         AND l.funding_account_id = ?5
-    ))) ORDER BY exact_match DESC, p.id LIMIT 33`)
-    .bind(source.external_trade_no, source.merchant_order_no, source.bank_ref_no, space, funding, source.occurred_on);
+    ))) ORDER BY COALESCE(exact_match, 0) DESC, (?8 IS NULL AND funding = ?9) DESC, p.id LIMIT 33`)
+    .bind(source.external_trade_no, source.merchant_order_no, source.bank_ref_no, space, funding, source.occurred_on,
+      source.currency, source.occurred_at?.slice(0, 19) ?? null, source.amount_cents);
 }
 
 function bankWindow(rows: Payment[], row: SourceRow): { rows: Payment[]; ambiguous: boolean } {
-  if (rows.length > 32) return { rows, ambiguous: true };
-  if (row.occurred_at) {
-    const second = row.occurred_at.slice(0, 19);
-    const sameSecond = rows.filter((p) => p.paid_at.slice(0, 19) === second);
-    if (sameSecond.length) rows = sameSecond;
+  rows = rows.filter((p) => !p.settled && p.currency === row.currency);
+  if (!row.occurred_at) {
+    const equal = rows.filter((p) => p.funding === row.amount_cents);
+    const matches = equal.length ? equal : rows.filter((p) => p.promo_unsplit === 1 && row.amount_cents <= p.funding);
+    return { rows: matches.length === 1 ? matches : [], ambiguous: false };
   }
+  const second = row.occurred_at.slice(0, 19);
+  rows = rows.filter((p) => p.paid_at.slice(0, 19) === second);
   if (rows.length <= 1) return { rows, ambiguous: false };
   const amounts = rows.map((p) => BigInt(p.funding));
   const debit = BigInt(row.amount_cents);
@@ -87,8 +93,7 @@ function bankWindow(rows: Payment[], row: SourceRow): { rows: Payment[]; ambiguo
   }
   visit(0, debit, []);
   if (matches.length === 1) return { rows: matches[0]!, ambiguous: false };
-  const sameSecond = row.occurred_at && rows.every((p) => p.paid_at.slice(0, 19) === row.occurred_at!.slice(0, 19));
-  return { rows, ambiguous: matches.length > 1 || !sameSecond };
+  return { rows, ambiguous: matches.length > 1 };
 }
 
 export function planExisting(row: SourceRow, candidates: (Payment & { exact_match: number | null })[]): Plan | null {
@@ -97,6 +102,7 @@ export function planExisting(row: SourceRow, candidates: (Payment & { exact_matc
   const bank = row.source_layer === "bank_statement";
   const selected = exact.length ? { rows: exact, ambiguous: !bank && exact.length > 1 } : bankWindow(candidates, row);
   const { rows, ambiguous } = selected;
+  if (!rows.length) return null;
   const targets = rows.map((p): Target => ({ type: "payment", id: p.id }));
   const versions = Object.fromEntries(rows.map((p) => [p.id, p.version]));
   const locked = rows.find((p) => p.locked)?.locked;
@@ -283,7 +289,7 @@ export async function prepareEnrichment(
 
 type RefundMatch = { id: string; payment_id: string; order_id: string; external_order_no: string | null;
   external_payment_no: string | null; merchant_name: string; currency: string; remaining: number;
-  detail_count: number; refund_hint: number };
+  detail_count: number; refund_hint: number; duplicate_refund_id: string | null };
 export function refundMatchQuery(
   db: D1Database, space: string, row: SourceRow, data: Record<string, unknown>, projectedItems: string[] = [],
 ) {
@@ -294,6 +300,8 @@ export function refundMatchQuery(
       WHERE j.space_id = i.space_id AND j.order_id = o.id) AS detail_count,
     i.allocated_order_cents - COALESCE((SELECT SUM(r.amount_cents) FROM refunds r
       WHERE r.space_id = i.space_id AND r.order_item_id = i.id AND r.reconcile_status != 'draft_import'),0) AS remaining,
+    (SELECT r.id FROM refunds r WHERE r.space_id = i.space_id AND r.order_item_id = i.id
+      AND r.external_refund_no = ?8 AND r.reconcile_status != 'draft_import') AS duplicate_refund_id,
     EXISTS (SELECT 1 FROM source_record_links l JOIN source_records s ON s.space_id = l.space_id AND s.id = l.source_record_id
       WHERE s.space_id = i.space_id AND (l.payment_id = p.id OR l.order_id = o.id OR l.order_item_id = i.id)
       AND (s.raw_status LIKE '%退款%' OR s.raw_status LIKE '%refund%')) AS refund_hint
@@ -306,7 +314,8 @@ export function refundMatchQuery(
         OR o.external_order_no GLOB ?3 || '_[0-9]*' OR p.external_payment_no GLOB ?3 || '_[0-9]*'))
         OR (p.paid_on >= date(?2, '-180 days') AND (?4 IS NULL OR p.channel_account_id = ?4)
           AND refund_hint AND o.currency = ?5 AND remaining >= ?6))`)
-    .bind(space, row.occurred_on, original, channel, row.currency, row.amount_cents, JSON.stringify(projectedItems));
+    .bind(space, row.occurred_on, original, channel, row.currency, row.amount_cents, JSON.stringify(projectedItems),
+      optionalText(data.external_refund_no) ?? row.external_trade_no);
 }
 
 export function selectRefundMatch(row: SourceRow, data: Record<string, unknown>, rows: RefundMatch[]) {
@@ -315,6 +324,8 @@ export function selectRefundMatch(row: SourceRow, data: Record<string, unknown>,
     [item.external_payment_no, item.external_order_no].some((no) => externalOrderNo(no) === original)) : [];
   const eligible = (item: RefundMatch) => item.currency === row.currency && item.remaining >= row.amount_cents;
   if (exact.length) {
+    const duplicate = exact.find((item) => item.currency === row.currency && item.duplicate_refund_id)?.duplicate_refund_id;
+    if (duplicate) return { duplicate };
     if (exact.length === 1 && exact[0]!.detail_count === 1 && eligible(exact[0]!)) return { matched: exact[0] };
     const candidates = exact.filter((item) => eligible(item) && item.remaining === row.amount_cents);
     if (candidates.length === 1 && new Set(exact.map((item) => item.order_id)).size === 1) return { candidate: candidates[0] };
@@ -323,7 +334,9 @@ export function selectRefundMatch(row: SourceRow, data: Record<string, unknown>,
   const merchant = merchantKey(row.counterparty_name);
   const candidates = merchant ? rows.filter((item) => eligible(item) && item.refund_hint &&
     merchantKey(item.merchant_name) === merchant) : [];
-  return candidates.length === 1 ? { candidate: candidates[0] } : {};
+  if (candidates.length !== 1) return {};
+  const candidate = candidates[0]!;
+  return candidate.duplicate_refund_id ? { duplicate: candidate.duplicate_refund_id } : { candidate };
 }
 
 export async function matchRefund(ctx: ActorContext, space: ActiveSpace, row: SourceRow, data: Record<string, unknown>,
@@ -335,9 +348,17 @@ export async function matchRefund(ctx: ActorContext, space: ActiveSpace, row: So
 
 export async function postRefund(ctx: ActorContext, space: ActiveSpace, id: string, now: string,
   match: Awaited<ReturnType<typeof matchRefund>>, projectedItems: string[]) {
+  if (match.duplicate) {
+    return { statements: [], needsReview: false, conflictTarget: { type: "refund", id: match.duplicate } as const };
+  }
   if (match.matched) {
-    const plan = await planImportMatchedRefund(ctx, space, id, match.matched.id, projectedItems.includes(match.matched.id));
-    return { statements: plan.statements, needsReview: false, reimbursements: plan.result.affected_reimbursements.map(({ id }) => id) };
+    try {
+      const plan = await planImportMatchedRefund(ctx, space, id, match.matched.id, projectedItems.includes(match.matched.id));
+      return { statements: plan.statements, needsReview: false, reimbursements: plan.result.affected_reimbursements.map(({ id }) => id) };
+    } catch (error) {
+      if (!(error instanceof AuthError) || error.code !== "external_refund_already_recorded") throw error;
+      return { statements: [], needsReview: false, conflictTarget: { type: "order_item", id: match.matched.id } as const };
+    }
   }
   return { statements: [ctx.db.prepare(`UPDATE refunds SET match_status = ?, candidate_order_item_id = ?,
     reconcile_status = 'needs_review', version = version + 1, updated_at = ? WHERE space_id = ? AND id = ?`)

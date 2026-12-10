@@ -1,6 +1,8 @@
 import { reset } from "cloudflare:test";
 import { afterEach, expect, it } from "vitest";
+import { FakeClock } from "../src/platform/clock";
 import { FakeExternalOAuth } from "./helpers/fake-external-oauth";
+import { FakeObjectStorage } from "./helpers/fake-object-storage";
 import { createTestSeam } from "./helpers/seam";
 
 const origin = "https://ledger.example.com";
@@ -18,7 +20,9 @@ const refund = (key: string, amount: number, extra: object = {}) => ({
 
 async function setup() {
   const idp = new FakeExternalOAuth();
-  const app = await createTestSeam({ externalOAuth: idp,
+  const initialTime = "2026-06-15T16:30:00.000Z";
+  const storage = new FakeObjectStorage(new FakeClock(initialTime));
+  const app = await createTestSeam({ externalOAuth: idp, objectStorage: storage, initialTime,
     envOverrides: { PUBLIC_ORIGIN: origin, BOOTSTRAP_SECRET: "demo-secret" } });
   function request(method: string, path: string, body?: object, headers?: Record<string, string>) {
     return app.fetch(path, { method, headers: { ...common, ...headers },
@@ -79,7 +83,7 @@ async function setup() {
     expect(output.result.isError, JSON.stringify(output.result.structuredContent)).toBe(false);
     return output.result.structuredContent;
   }
-  return { ...app, create, path, chunk, check, request, session, pat, token, fund, fund2, step, finish, ingest, call, space };
+  return { ...app, storage, create, path, chunk, check, request, session, pat, token, fund, fund2, step, finish, ingest, call, space };
 }
 afterEach(async () => { await reset(); });
 
@@ -235,4 +239,151 @@ it("commits a staged purchase and its exact refund atomically in a single small 
   expect(await a.db.prepare("SELECT match_status, principal_base_cents FROM refunds").first()).toEqual({
     match_status: "matched", principal_base_cents: 23,
   });
+});
+
+it.each([
+  { debit: 80, channelAmounts: [100] },
+  { debit: 350, channelAmounts: [100] },
+  { debit: 300, channelAmounts: [100, 200] },
+  { debit: 50, channelAmounts: [100, 200] },
+])("posts a $debit-cent bank purchase separately from same-day channel payments $channelAmounts", async ({ debit, channelAmounts }) => {
+  const a = await setup();
+  const channelKeys = channelAmounts.map((_, i) => "demo-channel-" + i);
+  await a.ingest("demo-channel", channelAmounts.map((amount, i) =>
+    pay(channelKeys[i]!, amount, { funding_account_id: a.fund })));
+  const bank = await a.ingest("demo-bank", [
+    pay("demo-independent", debit, { funding_account_id: a.fund, occurred_at: day + "T18:30:00Z" }),
+  ], "bank_statement");
+
+  const result = await a.db.prepare("SELECT external_payment_no, amount_cents FROM payments ORDER BY external_payment_no").all();
+  expect(result.results).toEqual([
+    ...channelAmounts.map((amount, i) => ({ external_payment_no: channelKeys[i], amount_cents: amount })),
+    { external_payment_no: "demo-independent", amount_cents: debit },
+  ]);
+  expect(await a.db.prepare("SELECT conflict_count, enriched_count FROM import_batches WHERE id = ?").bind(bank).first())
+    .toEqual({ conflict_count: 0, enriched_count: 0 });
+  expect(await a.db.prepare("SELECT COUNT(*) FROM payment_legs WHERE leg_type = 'bank_promo'").first("COUNT(*)")).toBe(0);
+});
+
+it("uses only eligible same-second payments for a combined bank debit without a reference", async () => {
+  const a = await setup();
+  await a.ingest("demo-channel", [
+    pay("demo-a", 100, { funding_account_id: a.fund }),
+    pay("demo-b", 200, { funding_account_id: a.fund }),
+    pay("demo-other-second", 240, { funding_account_id: a.fund, occurred_at: day + "T12:00:00Z" }),
+    pay("demo-other-currency", 240, { funding_account_id: a.fund, currency: "USD", base_amount_cents: 1_700 }),
+    pay("demo-settled", 240, { funding_account_id: a.fund }),
+  ]);
+  await a.ingest("demo-bank", [pay("demo-settled-receipt", 240, { external_trade_no: "demo-settled" })], "bank_statement");
+  await a.ingest("demo-bank", [pay("demo-combined", 240, { funding_account_id: a.fund })], "bank_statement");
+  const payments = await a.db.prepare("SELECT external_payment_no, amount_cents FROM payments ORDER BY external_payment_no").all();
+  expect(payments.results).toEqual([
+    { external_payment_no: "demo-a", amount_cents: 80 },
+    { external_payment_no: "demo-b", amount_cents: 160 },
+    { external_payment_no: "demo-other-currency", amount_cents: 240 },
+    { external_payment_no: "demo-other-second", amount_cents: 240 },
+    { external_payment_no: "demo-settled", amount_cents: 240 },
+  ]);
+  const promos = await a.db.prepare("SELECT amount_cents FROM payment_legs WHERE leg_type = 'bank_promo' ORDER BY amount_cents").all();
+  expect(promos.results).toEqual([{ amount_cents: 20 }, { amount_cents: 40 }]);
+});
+
+it.each([
+  { debit: 80, channelAmounts: [100], promos: [false], matched: false },
+  { debit: 100, channelAmounts: [100, 200], promos: [false, false], matched: true },
+  { debit: 80, channelAmounts: [100, 200], promos: [true, false], matched: true },
+  { debit: 100, channelAmounts: [100, 100], promos: [false, false], matched: false },
+  { debit: 300, channelAmounts: [100, 200], promos: [false, false], matched: false },
+  { debit: 80, channelAmounts: [100, 200], promos: [true, true], matched: false },
+])("requires a unique full amount or unsplit promo for a date-only debit of $debit against $channelAmounts", async (scenario) => {
+  const a = await setup();
+  await a.ingest("demo-channel", scenario.channelAmounts.map((amount, i) =>
+    pay("demo-pay-" + i, amount, { funding_account_id: a.fund, promo_unsplit: scenario.promos[i] })));
+  const bank = await a.ingest("demo-bank", [
+    pay("demo-bank-purchase", scenario.debit, { funding_account_id: a.fund, occurred_at: null }),
+  ], "bank_statement");
+  expect(await a.db.prepare("SELECT conflict_count, enriched_count FROM import_batches WHERE id = ?").bind(bank).first())
+    .toEqual({ conflict_count: 0, enriched_count: Number(scenario.matched) });
+  expect(await a.db.prepare("SELECT COUNT(*) AS n FROM payments").first("n"))
+    .toBe(scenario.channelAmounts.length + Number(!scenario.matched));
+});
+
+it("rolls back after a confirmed attachment is deleted and clears its used ticket", async () => {
+  const a = await setup();
+  const batch = await a.create("demo-channel");
+  await a.chunk(batch, [pay("demo-draft", 100, { funding_account_id: a.fund })]);
+  const target = await a.db.prepare("SELECT id FROM payments WHERE import_batch_id = ?").bind(batch).first("id");
+  const bytes = new TextEncoder().encode("%PDF-1.7\n% synthetic attachment\n");
+  const { file, upload } = await a.check<{ file: { id: string }; upload: { url: string; headers: Record<string, string> } }>(
+    a.request("POST", "/api/web/files/presign", {
+      space_id: a.space, target_type: "payment", target_id: target, filename: "synthetic.pdf",
+      mime_type: "application/pdf", size_bytes: bytes.byteLength,
+    }, a.session), 201);
+  expect((await a.storage.executePresignedPut(upload.url, upload.headers, bytes)).status).toBe(200);
+  const filePath = "/api/web/files/" + file.id;
+  await a.check(a.request("POST", filePath + "/confirm", {}, a.session));
+  expect(await a.step(batch, "rollback", 50, 409)).toMatchObject({
+    conflicts: expect.arrayContaining([expect.objectContaining({ type: "file_links" })]),
+  });
+
+  await a.check(a.request("DELETE", filePath, undefined, a.session));
+  expect(await a.db.prepare("SELECT used_at FROM upload_tickets WHERE claimed_file_id = ?").bind(file.id).first("used_at"))
+    .not.toBeNull();
+  expect(await a.step(batch, "rollback")).toMatchObject({ status: "rolled_back", processed_count: 1 });
+  expect(await a.db.prepare("SELECT id FROM upload_tickets WHERE claimed_file_id = ?").bind(file.id).first()).toBeNull();
+  expect(await a.db.prepare("SELECT id FROM payments WHERE id = ?").bind(target).first()).toBeNull();
+});
+
+it("queues an expired pending upload on rollback and keeps live pending and finalizing tickets", async () => {
+  const a = await setup();
+  const batch = await a.create("demo-channel");
+  await a.chunk(batch, [pay("demo-draft", 100, { funding_account_id: a.fund })]);
+  const target = await a.db.prepare("SELECT id FROM payments WHERE import_batch_id = ?").bind(batch).first("id");
+  async function reserve() {
+    return (await a.check<{ file: { id: string } }>(a.request("POST", "/api/web/files/presign", {
+      space_id: a.space, target_type: "payment", target_id: target, filename: "synthetic.pdf",
+      mime_type: "application/pdf", size_bytes: 12,
+    }, a.session), 201)).file.id;
+  }
+  const pending = await reserve();
+  const finalizing = await reserve();
+  // Represent the in-flight state between the first confirm transaction and the R2 copy.
+  await a.db.prepare("UPDATE files SET status = 'finalizing', final_r2_key = 'demo/final', confirm_started_at = ? WHERE id = ?")
+    .bind(a.clock.nowIso(), finalizing).run();
+  expect((await a.step(batch, "rollback", 50, 409)).conflicts).toHaveLength(2);
+  a.clock.advanceByMs(6 * 60_000);
+  expect((await a.step(batch, "rollback", 50, 409)).conflicts).toHaveLength(1);
+  expect(await a.db.prepare("SELECT status FROM files WHERE id = ?").bind(pending).first("status")).toBe("expired");
+  expect(await a.db.prepare("SELECT reason, status, not_before_at FROM file_gc_jobs WHERE file_id = ?").bind(pending).first())
+    .toEqual({ reason: "pending_expired", status: "queued", not_before_at: "2026-06-15T16:40:00.000Z" });
+  a.clock.advanceByMs(5 * 60_000);
+  expect((await a.step(batch, "rollback", 50, 409)).conflicts).toHaveLength(1);
+  expect(await a.db.prepare("SELECT claimed_file_id FROM upload_tickets").all()).toMatchObject({
+    results: [{ claimed_file_id: finalizing }],
+  });
+  expect(await a.db.prepare("SELECT COUNT(*) AS n FROM file_gc_jobs WHERE file_id = ?").bind(pending).first("n")).toBe(1);
+});
+
+it("commits later rows after a cross-platform duplicate of a posted refund", async () => {
+  const a = await setup();
+  await a.ingest("demo-channel", [pay("demo-order", 100, { funding_account_id: a.fund })]);
+  const original = { original_external_order_no: "demo-order", external_refund_no: "demo-refund-number" };
+  await a.ingest("demo-refunds", [refund("demo-first-refund", 23, original)]);
+  const postedId = await a.db.prepare("SELECT id FROM refunds WHERE match_status = 'matched'").first("id");
+  const batch = await a.create("demo-other-platform");
+  await a.chunk(batch, [
+    pay("demo-before-duplicate", 100, { funding_account_id: a.fund }),
+    refund("demo-duplicate-refund", 23, original),
+    refund("demo-next-refund", 5, { original_external_order_no: "demo-order" }),
+  ]);
+  expect(await a.step(batch, "commit", 1)).toMatchObject({ status: "committing", processed_count: 1 });
+  expect(await a.step(batch, "commit", 2)).toMatchObject({ status: "committed", processed_count: 3, conflict_count: 1 });
+  expect(await a.db.prepare(`SELECT s.disposition, s.disposition_reason, l.refund_id, l.link_role
+    FROM source_records s JOIN source_record_links l ON l.source_record_id = s.id
+    WHERE s.import_batch_id = ? AND s.source_row_key = 'demo-duplicate-refund'`).bind(batch).first()).toEqual({
+    disposition: "conflict", disposition_reason: "external_refund_already_recorded", refund_id: postedId,
+    link_role: "conflict_target",
+  });
+  expect(await a.db.prepare("SELECT SUM(amount_cents) AS cents FROM refunds WHERE reconcile_status != 'draft_import'").first("cents"))
+    .toBe(28);
 });

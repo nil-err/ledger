@@ -1,6 +1,7 @@
 import { spaceWriteGuard } from "../auth/spaces";
 import { AuthError, guardedBatch } from "../auth/identity";
 import { batchGuardStatement, isBatchGuardConflictError } from "../platform/d1";
+import { GC_MAX_ATTEMPTS, PENDING_GC_GRACE_SECONDS } from "./attachments";
 import { resolveActiveSpace, type ActiveSpace, type ActorContext } from "./dictionaries";
 import { computeRequestHash, serializeSanitizedIdempotencyResponse } from "./idempotency";
 import {
@@ -223,6 +224,12 @@ async function planPost(ctx: ActorContext, space: ActiveSpace, row: SourceRow, n
   } else {
     if (plan.kind === "refund") {
       const refund = await postRefund(ctx, space, target!.id, now, match, projectedItems);
+      if (refund.conflictTarget) {
+        return {
+          statements: reconciliationLinks(db, space.id, row, [refund.conflictTarget], "conflict_target", now),
+          disposition: "conflict" as const, reason: "external_refund_already_recorded", needsReview: false,
+        };
+      }
       statements.push(...refund.statements);
       needsReview = refund.needsReview;
       reimbursements = refund.reimbursements;
@@ -315,7 +322,7 @@ async function commit(ctx: ActorContext, space: ActiveSpace, original: Batch, si
       await db.batch(statements);
       return requireBatch(db, space.id, batch.id);
     } catch (error) {
-      if (isRetryableWrite(error) || /FOREIGN KEY constraint failed/.test(String(error))) continue;
+      if (isRetryableWrite(error) || /FOREIGN KEY constraint failed|UNIQUE constraint failed: refunds\.space_id, refunds\.order_item_id, refunds\.external_refund_no/.test(String(error))) continue;
       throw error;
     }
   }
@@ -328,6 +335,27 @@ const TARGET_COLUMNS = ["income", "refund", "order_item", "order", "payment", "t
 function referencesBatch(alias: string, targets: readonly string[]) {
   return targets.map((target) => `${alias}.${target}_id IN
     (SELECT id FROM ${target}s WHERE space_id = ?1 AND import_batch_id = ?2)`).join(" OR ");
+}
+
+function planImportAttachmentCleanup(db: D1Database, space: string, batch: string, now: string) {
+  const targets = referencesBatch("r", ["order_item", "order", "payment"]);
+  const expiredPending = `f.space_id = ?1 AND f.status = 'pending' AND f.put_url_expires_at <= ?3
+    AND EXISTS (SELECT 1 FROM upload_tickets r WHERE r.space_id = f.space_id AND r.claimed_file_id = f.id AND (${targets}))`;
+  return [
+    // Queue the staging key before removing the ticket, and allow any in-flight PUT to finish before GC.
+    db.prepare(`INSERT INTO file_gc_jobs (id, space_id, file_id, r2_key, reason, not_before_at, max_attempts, created_at, updated_at)
+      SELECT lower(hex(randomblob(16))), f.space_id, f.id, f.staging_r2_key, 'pending_expired',
+        MAX(?3, strftime('%Y-%m-%dT%H:%M:%fZ', f.put_url_expires_at, ?4)), ?5, ?3, ?3
+      FROM files f WHERE ${expiredPending}
+      ON CONFLICT(r2_key) WHERE status IN ('queued', 'processing') DO NOTHING`)
+      .bind(space, batch, now, `+${PENDING_GC_GRACE_SECONDS} seconds`, GC_MAX_ATTEMPTS),
+    db.prepare(`UPDATE files AS f SET status = 'expired', version = version + 1, last_write_token = ?4
+      WHERE ${expiredPending}`).bind(space, batch, now, crypto.randomUUID()),
+    db.prepare(`DELETE FROM upload_tickets AS r WHERE r.space_id = ?1 AND (${targets})
+      AND ((r.claimed_file_id IS NULL AND r.expires_at <= ?3 AND r.used_at IS NULL)
+        OR EXISTS (SELECT 1 FROM files f WHERE f.space_id = r.space_id AND f.id = r.claimed_file_id
+          AND f.status IN ('expired', 'deleting', 'deleted')))`).bind(space, batch, now),
+  ];
 }
 
 function rollbackChecks() {
@@ -356,10 +384,9 @@ async function rollback(ctx: ActorContext, space: ActiveSpace, batch: Batch, siz
   const bindings = [space.id, batch.id] as const;
   const checks = rollbackChecks();
   const statements = [...writeGuards(ctx, space), batchGuard(db, space.id, batch)];
-  const conflictStart = statements.length + 1;
+  if (batch.status === "draft") statements.push(...planImportAttachmentCleanup(db, ...bindings, now));
+  const conflictStart = statements.length;
   if (batch.status === "draft") statements.push(
-    db.prepare(`DELETE FROM upload_tickets AS r WHERE r.space_id = ?1 AND r.expires_at <= ?3 AND r.used_at IS NULL
-      AND (${referencesBatch("r", ["order_item", "order", "payment"])})`).bind(...bindings, now),
     ...checks.map((check) => db.prepare(`${check} ORDER BY r.id LIMIT 100`).bind(...bindings)),
     db.prepare(`UPDATE import_batches SET status = 'rolling_back' WHERE space_id = ?1 AND id = ?2
       AND ${checks.map((check) => `NOT EXISTS (${check})`).join(" AND ")}`).bind(...bindings),
