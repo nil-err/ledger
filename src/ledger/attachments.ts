@@ -491,6 +491,15 @@ export function isMimeCompatibleWithDetected(
   return false;
 }
 
+function attachmentTargetWriteGuard(db: D1Database, space: string, target: AttachmentTarget) {
+  const table = { payment: "payments", order: "orders", order_item: "order_items", reimbursement: "reimbursements" }[target.targetType];
+  const notRollingBack = target.targetType === "reimbursement" ? "" : `AND NOT EXISTS (
+    SELECT 1 FROM import_batches b WHERE b.space_id = t.space_id AND b.id = t.import_batch_id AND b.status = 'rolling_back'
+  )`;
+  return batchGuardStatement(db, `EXISTS (SELECT 1 FROM ${table} t WHERE t.space_id = ? AND t.id = ? ${notRollingBack})`,
+    [space, target.targetId]);
+}
+
 async function assertTargetExistsInSpace(
   db: D1Database,
   spaceId: string,
@@ -622,6 +631,7 @@ export async function createUploadTicket(
       [
         actor.credentialGuard(),
         spaceWriteGuard(actor.db, space.id, actor.userId),
+        attachmentTargetWriteGuard(actor.db, space.id, target),
         actor.db
           .prepare(
             `INSERT INTO upload_tickets (
@@ -942,6 +952,7 @@ export async function requestDirectPresignedUpload(
     await actor.db.batch([
       actor.credentialGuard(),
       spaceWriteGuard(actor.db, space.id, actor.userId),
+      attachmentTargetWriteGuard(actor.db, space.id, target),
       actor.db
         .prepare(
           `INSERT INTO files (

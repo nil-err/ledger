@@ -1,3 +1,4 @@
+import { hasImportReconcileSchema, listSourceRecords, resolveSourceConflict } from "./import-batches";
 import { assertKeys, hasBillModel, optionalText, readText } from "./bill-model";
 import { completeIncomeAccount, INCOME_SELECT, type IncomeRow } from "./incomes";
 import {
@@ -45,6 +46,7 @@ export const REVIEW_QUEUE_TYPES = [
   "reimbursements",
   "refunds",
   "incomes",
+  "source_conflicts",
 ] as const;
 export type ReviewQueueType = (typeof REVIEW_QUEUE_TYPES)[number];
 
@@ -59,6 +61,7 @@ export const REVIEW_ACTIONS = [
   "confirm_orphan_refund",
   "complete_income_account",
   "complete_payment_funding",
+  "resolve_source_conflict",
 ] as const;
 export type ReviewAction = (typeof REVIEW_ACTIONS)[number];
 
@@ -111,6 +114,8 @@ export const resolveReviewItemInputSchema = {
     reconcile_note: { type: ["string", "null"] },
     funding_account_id: { type: "string" },
     payment_legs: { type: "array", items: { type: "object" } },
+    source_record_id: { type: "string" },
+    resolution: { type: "string", enum: ["keep_existing", "apply_incoming"] },
   },
   required: ["action"],
   additionalProperties: false,
@@ -251,6 +256,7 @@ export interface ReviewQueueReimbursement {
 
 export interface ReviewQueueCounts {
   readonly order_items: number;
+  readonly source_conflicts?: number;
   readonly refunds?: number;
   readonly incomes?: number;
   readonly estimated_items: number;
@@ -271,6 +277,7 @@ export type ReviewQueueResult = {
   readonly order_items: readonly ReviewQueueOrderItem[];
   readonly payments: readonly ReviewQueuePayment[];
   readonly reimbursements: readonly ReviewQueueReimbursement[];
+  readonly source_conflicts?: readonly Record<string, unknown>[];
   readonly refunds?: readonly Record<string, unknown>[];
   readonly incomes?: readonly IncomeRow[];
 };
@@ -342,6 +349,7 @@ export type ResolveReimbursementExcessHintResult = {
 };
 
 export type ResolveReviewItemResult =
+  | Awaited<ReturnType<typeof resolveSourceConflict>>
   | ResolveItemResult
   | AdjustFrozenAllocationReviewResult
   | ConfirmPaymentReconciledResult
@@ -1404,7 +1412,10 @@ export async function listReviewQueue(
     };
   });
 
+  const sourceConflicts = (filterType === null || filterType === "source_conflicts") && await hasImportReconcileSchema(ctx.db)
+    ? await listSourceRecords(ctx, space, { disposition: "conflict", reviewable_only: true, limit: 100 }) : null;
   const counts: ReviewQueueCounts = {
+    ...(sourceConflicts?.total_count ? { source_conflicts: sourceConflicts.total_count } : {}),
     order_items: orderItems.length,
     estimated_items: orderItems.filter((item) => item.is_estimated).length,
     frozen_items: orderItems.filter((item) => item.allocation_frozen).length,
@@ -1423,12 +1434,13 @@ export async function listReviewQueue(
     base_currency: space.base_currency,
     timezone: space.timezone,
     filter_type: filterType,
-    total_count: orderItems.length + payments.length + reimbursements.length + refunds.results.length + incomes.results.length,
+    total_count: (sourceConflicts?.total_count ?? 0) + orderItems.length + payments.length + reimbursements.length + refunds.results.length + incomes.results.length,
     counts,
     order_items: orderItems,
     payments,
     reimbursements,
     ...(m1 ? { refunds: refunds.results, incomes: incomes.results } : {}),
+    ...(sourceConflicts ? { source_conflicts: sourceConflicts.source_records } : {}),
   };
 }
 
@@ -2347,6 +2359,8 @@ export async function resolveReviewItem(
   }
   const action = input.action;
   switch (action) {
+    case "resolve_source_conflict":
+      return resolveSourceConflict(ctx, input);
     case "link_orphan_refund":
     case "reject_refund_candidate":
     case "confirm_orphan_refund":

@@ -1,3 +1,4 @@
+import { IMPORT_ERRORS, type ImportConflict } from "./imports";
 import { centsToDecimalString, parseDecimalToCents } from "./account-payload";
 import { categoryOptions, type AccountItem, type BeneficiaryItem, type CategoryTreeItem } from "./dictionaries";
 import {
@@ -7,8 +8,8 @@ import {
 import type { OrderItemCandidate } from "./reimbursements";
 import type { AccountingType, OverviewSpace } from "./overview";
 
-export type ReviewQueueType = "order_items" | "payments" | "reimbursements" | "refunds" | "incomes";
-type ReviewSectionFilter = "all" | "items" | "frozen" | "payments" | "reimbursements" | "refunds" | "incomes";
+export type ReviewQueueType = "order_items" | "payments" | "reimbursements" | "refunds" | "incomes" | "source_conflicts";
+type ReviewSectionFilter = "all" | "items" | "frozen" | "payments" | "reimbursements" | "refunds" | "incomes" | "source_conflicts";
 
 export interface ReviewQueueOrderItem {
   order_item_id: string;
@@ -148,6 +149,7 @@ export interface ReviewQueueResponse {
   total_count: number;
   counts: {
     order_items: number;
+    source_conflicts?: number;
     estimated_items: number;
     frozen_items: number;
     payments: number;
@@ -159,6 +161,7 @@ export interface ReviewQueueResponse {
   payments: ReviewQueuePayment[];
   reimbursements: ReviewQueueReimbursement[];
   refunds?: OrphanRefund[];
+  source_conflicts?: ImportConflict[];
   incomes?: IncomeItem[];
 }
 
@@ -497,6 +500,7 @@ export async function buildReviewPage(params: {
     for (const [label, count] of [
       ["孤儿 / 候选退款", data.refunds?.length ?? 0],
       ["待补入账账户", data.incomes?.length ?? 0],
+      ["多源导入冲突", data.counts.source_conflicts ?? 0],
     ] as const) {
       const card = node("article", undefined, "panel metric-card");
       card.append(node("p", label, "metric-label"), node("p", `${count} 笔`, "metric-value"));
@@ -512,6 +516,7 @@ export async function buildReviewPage(params: {
       { key: "items", label: `估算与待核对明细（${data.order_items.length}）` },
       { key: "frozen", label: `冻结明细审计调整（${frozenCount}）` },
       { key: "payments", label: `支付差额与资金账户（${data.payments.length}）` },
+      { key: "source_conflicts", label: `多源导入冲突（${data.counts.source_conflicts ?? 0}）` },
       { key: "refunds", label: `孤儿 / 候选退款（${data.refunds?.length ?? 0}）` },
       { key: "incomes", label: `待补入账账户（${data.incomes?.length ?? 0}）` },
       { key: "reimbursements", label: `超额报销提醒（${data.reimbursements.length}）` },
@@ -1296,6 +1301,71 @@ export async function buildReviewPage(params: {
     return panel;
   }
 
+  function renderSourceConflicts(rows: ImportConflict[]) {
+    return reviewPanel("多源导入冲突", "暂无多源导入冲突。", rows.map((row) => {
+      const card = node("article", undefined, "ledger-card");
+      const reason = row.disposition_reason ?? "";
+      card.append(node("h3", row.counterparty_name ?? row.source_row_key), node("p",
+        `${row.occurred_on} · ${row.source_platform} · ${formatMoney(row.amount_cents, row.currency)}`, "muted"),
+        node("p", IMPORT_ERRORS[reason] ?? reason));
+      for (const target of row.targets) {
+        if (target.payment_id) card.append(detailRow("目标支付", target.payment_id +
+          (target.payment_amount_cents === null ? "" : ` · ${formatMoney(target.payment_amount_cents, row.currency)}`)));
+      }
+      if (row.batch_status !== "committed") {
+        card.append(node("p", "批次提交后可处理此冲突。", "muted"));
+        return card;
+      }
+      const engage = (resolution: string, note?: string, adjustments?: object) => deps.api(base + "/review-queue/resolve", "POST", {
+        action: "resolve_source_conflict", source_record_id: row.id, expected_version: row.version, resolution,
+        ...(note ? { reason: note, expected_payment_version: row.targets[0]?.payment_version } : {}), ...adjustments,
+      });
+      card.append(reviewButton("保留现有", async () => {
+        await engage("keep_existing");
+        return "新源行已忽略。";
+      }));
+      if (reason === "allocation_frozen") {
+        card.append(node("p", IMPORT_ERRORS.adjust_frozen_allocation_required, "muted"));
+        const target = row.targets.length === 1 ? row.targets[0] : undefined;
+        const frozen = target?.frozen_items.length === 1 ? target.frozen_items[0] : undefined;
+        if (frozen) {
+          const reason = node("input");
+          reason.required = true;
+          reason.maxLength = 500;
+          const amounts = ["原币分摊（分）", "实付分摊（分）", "本位币分摊（分）"].map((label) => {
+            const control = node("input");
+            control.type = "number";
+            control.min = "0";
+            control.step = "1";
+            control.required = true;
+            return { control, label };
+          });
+          card.append(node("p", frozen.title), reviewForm("审计调整并应用新源行", [
+            ...amounts.map(({ control, label }) => labeled(label, control)), labeled("调整原因", reason),
+          ], async () => {
+            await engage("apply_incoming", reason.value, {
+              order_item_id: frozen.id,
+              allocated_order_cents: amounts[0]!.control.valueAsNumber,
+              allocated_payment_cents: amounts[1]!.control.valueAsNumber,
+              allocated_base_cents: amounts[2]!.control.valueAsNumber,
+            });
+            return "新源行已应用并记录审计调整。";
+          }));
+        }
+      } else if ((reason === "manually_edited" || reason === "payment_version_changed") &&
+        row.targets.length === 1 && row.targets[0]?.payment_version) {
+        const note = node("input");
+        note.required = true;
+        note.maxLength = 500;
+        card.append(reviewForm("强制应用新源行", [labeled("强制应用原因", note)], async () => {
+          await engage("apply_incoming", note.value);
+          return "新源行已应用。";
+        }));
+      }
+      return card;
+    }));
+  }
+
   function renderData(data: ReviewQueueResponse): void {
     const frozenTargets = collectFrozenTargets(data);
     const nodes: HTMLElement[] = [
@@ -1316,6 +1386,9 @@ export async function buildReviewPage(params: {
       }
       if (activeSection === "all" || activeSection === "frozen") {
         nodes.push(renderFrozenAdjustSection(frozenTargets));
+      }
+      if (activeSection === "all" || activeSection === "source_conflicts") {
+        nodes.push(renderSourceConflicts(data.source_conflicts ?? []));
       }
       if (activeSection === "all" || activeSection === "payments") {
         nodes.push(renderPaymentsSection(data.payments));

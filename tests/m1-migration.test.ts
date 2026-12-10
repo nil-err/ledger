@@ -107,7 +107,7 @@ async function assertForeignKeys(db: D1Database) {
 afterEach(async () => { await reset(); });
 
 it("applies 0001..0010 to an empty D1 database and enforces the new model", async () => {
-  const { db, migrationResult } = await createTestSeam();
+  const { db, migrationResult } = await createTestSeam({ upToPrefix: "0010" });
   expect(migrationResult?.applied).toHaveLength(10);
   await assertForeignKeys(db);
   const fixture = legacyFixture();
@@ -157,7 +157,7 @@ it("upgrades every populated 0009 dependency, retaining rows and enforcing live 
   await db.batch(tables.flatMap(([table, rows]) => rows.map((row) => insert(db, table, row))));
   const before = new Map<string, Row[]>();
   for (const [table] of tables) before.set(table, (await db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all<Row>()).results);
-  expect((await applyMigrations(db, migrations)).applied).toEqual(["0010_m1_bill_model_core.sql"]);
+  expect((await applyMigrations(db, migrations, { upToPrefix: "0010" })).applied).toEqual(["0010_m1_bill_model_core.sql"]);
   await assertForeignKeys(db);
 
   for (const [table, rows] of before) {

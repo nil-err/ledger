@@ -1,3 +1,4 @@
+import { ImportRollbackConflict } from "../ledger/import-batches";
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { AuthError } from "../auth/identity";
@@ -455,6 +456,7 @@ export function registerMcpRoutes(
         if (error instanceof AuthError) {
           const payload = {
             error: error.code,
+            ...(error instanceof ImportRollbackConflict ? { conflicts: error.conflicts } : {}),
             message: TOOL_ERROR_MESSAGES[error.code] ?? error.code,
           };
           return c.json(

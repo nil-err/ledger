@@ -1,3 +1,4 @@
+import { importBatchInputSchema, manageImportBatch } from "../../ledger/import-batches";
 import { CATEGORY_DIRECTIONS } from "../../ledger/bill-model";
 import { createBeneficiary, deleteBeneficiary, listBeneficiaries, updateBeneficiary } from "../../ledger/beneficiaries";
 import { incomeInputSchema, listIncomes, recordIncome } from "../../ledger/incomes";
@@ -393,6 +394,14 @@ export const recordTransferTool: McpToolDefinition = {
 export function registerLedgerTools(registry: McpToolRegistry): void {
   registry.register(manageLedgerDictionariesTool);
   registry.register(recordTransferTool);
+  registry.register({
+    name: "manage_import_batch",
+    title: "Manage Import Batch",
+    description: "List or preview import batches and Source Records. Commit or roll back in bounded steps until status is terminal.",
+    requiredScope: (args) => args.action === "commit" || args.action === "rollback" ? "ledger:write" : "ledger:read",
+    inputSchema: importBatchInputSchema,
+    execute: (args, ctx) => manageImportBatch(toActorContext(ctx), args),
+  });
   registry.register({
     name: "record_income",
     title: "Record Income",

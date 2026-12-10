@@ -89,10 +89,14 @@ export function registerIdentityRoutes(app: Hono<WebEnv>, { clock, externalOAuth
     c.header("Referrer-Policy", "no-referrer");
     await next();
   });
-  app.use("/api/*", bodyLimit({
-    maxSize: 8192,
+  const apiLimit = (maxSize: number) => bodyLimit({
+    maxSize,
     onError: (c) => c.json({ error: "request_too_large" }, 413),
-  }));
+  });
+  const defaultLimit = apiLimit(8192);
+  const importLimit = apiLimit(512 * 1024);
+  app.use("/api/*", (c, next) =>
+    (c.req.path.startsWith("/api/imports/") ? importLimit : defaultLimit)(c, next));
 
   for (const path of ["/api/web/*", "/api/admin/*", "/api/spaces/*", "/api/tokens/*"]) {
     app.use(path, async (c, next) => {

@@ -1,12 +1,9 @@
 import type { Hono } from "hono";
 import { randomToken } from "../auth/crypto";
 import { AuthError, Identity, LIVE_WEB_SESSION, type WebSession } from "../auth/identity";
-import { authenticateOAuthAccess, oauthServer } from "../auth/oauth-access";
+import { patOnlyMiddleware } from "../auth/pat-middleware";
 import {
-  authenticatePat,
   patWriteGuard,
-  touchPatLastUsed,
-  type LedgerScope,
 } from "../auth/pat";
 import {
   readWebSession,
@@ -77,12 +74,6 @@ async function parseOptionalJsonObject(c: WebContext): Promise<Record<string, un
   return body as Record<string, unknown>;
 }
 
-function parseBearerHeader(header: string | undefined): { present: boolean; token: string | null } {
-  if (header === undefined) return { present: false, token: null };
-  const match = /^Bearer\s+(\S+)$/i.exec(header.trim());
-  return { present: true, token: match?.[1] ?? null };
-}
-
 function parseDispositionQuery(value: string | undefined): "attachment" | "inline" {
   if (value === undefined || value === "" || value === "attachment") return "attachment";
   if (value === "inline") return "inline";
@@ -101,20 +92,6 @@ function assertConfirmBodyHasNoTargetOverrides(body: Record<string, unknown>): v
   const keys = Object.keys(body);
   if (keys.length > 0) {
     throw new AuthError(400, "invalid_arguments");
-  }
-}
-
-async function recordPatLastUsed(
-  c: WebContext,
-  db: D1Database,
-  patId: string,
-  nowIso: string,
-): Promise<void> {
-  const update = touchPatLastUsed(db, patId, nowIso).catch(() => {});
-  try {
-    c.executionCtx.waitUntil(update);
-  } catch {
-    await update;
   }
 }
 
@@ -454,49 +431,7 @@ export function registerAttachmentRoutes(app: Hono<WebEnv>, deps: AppDeps): void
   });
 
   // --- Path B PAT-Only Attachment API (/api/files/*) ---
-  const patFileAuthMiddleware = async (c: WebContext, next: () => Promise<void>) => {
-    c.header("Cache-Control", "no-store");
-    c.header("Referrer-Policy", "no-referrer");
-
-    const bearer = parseBearerHeader(c.req.header("Authorization"));
-    if (!bearer.present) {
-      const session = await readWebSession(c, new Identity(c.env.DB, clock));
-      if (session) {
-        throw new AuthError(403, "credential_not_allowed");
-      }
-      throw new AuthError(401, "unauthorized");
-    }
-
-    if (!bearer.token) {
-      throw new AuthError(401, "invalid_token");
-    }
-
-    const pat = await authenticatePat(c.env.DB, clock, bearer.token);
-    if (!pat) {
-      const mcpResource = oauthServer(c.env)?.resource;
-      const oauthAuth = mcpResource
-        ? await authenticateOAuthAccess(c.env, clock, bearer.token, mcpResource)
-        : null;
-      if (oauthAuth) {
-        throw new AuthError(403, "credential_not_allowed");
-      }
-      throw new AuthError(401, "invalid_token");
-    }
-
-    const requiredScope: LedgerScope =
-      c.req.method === "GET" || c.req.method === "HEAD" ? "ledger:read" : "ledger:write";
-    if (!pat.principal.scopes.includes(requiredScope)) {
-      throw new AuthError(403, "insufficient_scope");
-    }
-
-    if (pat.shouldTouchLastUsed) {
-      await recordPatLastUsed(c, c.env.DB, pat.principal.credentialId, clock.nowIso());
-    }
-
-    c.set("patPrincipal", pat.principal);
-    await next();
-  };
-
+  const patFileAuthMiddleware = patOnlyMiddleware(clock);
   app.use("/api/files", patFileAuthMiddleware);
   app.use("/api/files/*", patFileAuthMiddleware);
 

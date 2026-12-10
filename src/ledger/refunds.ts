@@ -334,6 +334,8 @@ async function planMatchedRefund(
   retryConflict: AuthError,
   m1: boolean,
   existing?: OrphanRefundRow,
+  importing = false,
+  postedInTransaction = false,
 ) {
   const { db, clock, userId } = ctx;
   const { orderItemId, refundAmount, suppliedBase, fxRatio, suppliedDate,
@@ -342,8 +344,8 @@ async function planMatchedRefund(
   if (!target) {
     throw new AuthError(404, "order_item_not_found");
   }
-  if (target.item_reconcile_status === "draft_import" || target.order_reconcile_status === "draft_import" ||
-    target.payment_reconcile_status === "draft_import") {
+  if (!postedInTransaction && (target.item_reconcile_status === "draft_import" || target.order_reconcile_status === "draft_import" ||
+    target.payment_reconcile_status === "draft_import")) {
     throw new AuthError(409, "order_item_not_refundable");
   }
 
@@ -416,7 +418,8 @@ async function planMatchedRefund(
   const refundedOn = suppliedDate ?? formatDateInTimeZone(now, space.timezone);
   const refundId = existing?.id ?? crypto.randomUUID();
   const createdAt = existing?.created_at ?? nowIso;
-  const nextPaymentVersion = target.payment_version + 1;
+  const expectedPaymentVersion = target.payment_version + Number(postedInTransaction);
+  const nextPaymentVersion = expectedPaymentVersion + 1;
   const pCurr = pPrev + principalBase;
   const nextPostRefundBase = allocatedBase - pCurr;
   const reimbPlan = (await hasReimbursementsTable(db))
@@ -484,9 +487,9 @@ async function planMatchedRefund(
              last_write_token = ?,
              updated_at = ?
          WHERE space_id = ? AND id = ? AND version = ? AND reconcile_status != 'draft_import'`,
-      ).bind(attemptToken, nowIso, space.id, target.payment_id, target.payment_version),
+      ).bind(attemptToken, nowIso, space.id, target.payment_id, expectedPaymentVersion),
       ...(existing ? [db.prepare(`UPDATE refunds SET version = version + 1, last_write_token = ?, updated_at = ?
-        WHERE space_id = ? AND id = ? AND version = ? AND match_status != 'matched' AND reconcile_status != 'draft_import'`)
+        WHERE space_id = ? AND id = ? AND version = ? AND match_status != 'matched' AND reconcile_status ${importing ? '=' : '!='} 'draft_import'`)
         .bind(attemptToken, nowIso, space.id, existing.id, existing.version)] : []),
       ...(reimbPlan ? reimbPlan.lockStatements : []),
       batchGuardStatement(
@@ -523,7 +526,7 @@ async function planMatchedRefund(
           reconcile_status = 'reconciled', principal_base_cents = ?, fx_gain_loss_base_cents = ?, manually_edited_at = ?
           WHERE space_id = ? AND id = ? AND last_write_token = ?`)
           .bind(target.item_id, result.refund.principal_base_cents, result.refund.fx_gain_loss_base_cents,
-            nowIso, space.id, refundId, attemptToken),
+            importing ? null : nowIso, space.id, refundId, attemptToken),
       ] : [db.prepare(
         `INSERT INTO refunds (
            id, space_id, order_item_id, currency, amount_cents, principal_base_cents,
@@ -551,6 +554,20 @@ async function planMatchedRefund(
       ...(m1 ? [lockBaseCurrency(db, space.id, nowIso)] : []),
     ],
   };
+}
+
+/** Reuse T7/T9 refund planning while posting a staged Refund in the import transaction. */
+export async function planImportMatchedRefund(ctx: ActorContext, space: ActiveSpace, refundId: string, orderItemId: string,
+  postedInTransaction: boolean,
+) {
+  const existing = await ctx.db.prepare(`${ORPHAN_REFUND_SELECT} WHERE r.space_id = ? AND r.id = ?
+    AND r.reconcile_status = 'draft_import'`).bind(space.id, refundId).first<OrphanRefundRow>();
+  if (!existing) throw new AuthError(409, "draft_refund_missing");
+  return planMatchedRefund(ctx, space, {
+    orderItemId, refundAmount: BigInt(existing.amount_cents), suppliedBase: BigInt(existing.base_amount_cents),
+    fxRatio: null, suppliedDate: existing.refunded_on, externalRefundNo: existing.external_refund_no,
+    note: null, explicitCurrency: existing.currency, idempotencyKey: null, metadata: existing,
+  }, crypto.randomUUID(), new AuthError(409, "refund_write_conflict"), true, existing, true, postedInTransaction);
 }
 
 export async function recordRefund(ctx: ActorContext, input: Record<string, unknown>) {
@@ -766,6 +783,53 @@ export type AdjustAllocationResult = {
   affected_reimbursements: readonly AffectedReimbursementSummary[];
 };
 
+function assertRefundAllocationFloor(order: bigint, base: bigint, refundedOrder: bigint, refundedBase: bigint) {
+  if (order < refundedOrder || base < refundedBase) throw new AuthError(409, "allocation_below_refunded_minimum");
+  // An exhausted Order balance cannot retain unrefundable base principal.
+  if (order === refundedOrder && base !== refundedBase) throw new AuthError(400, "invalid_allocation_adjustment");
+}
+
+type ExplicitImportAllocation = {
+  allocated_order_cents: number; allocated_payment_cents: number; allocated_base_cents: number;
+};
+
+export async function planImportAllocationAdjustment(
+  ctx: ActorContext, space: string, itemId: string, amounts: ExplicitImportAllocation, reason: string, now: string,
+) {
+  const target = await loadRefundTarget(ctx.db, space, itemId);
+  if (!target || !target.allocation_frozen) throw new AuthError(409, "allocation_adjustment_conflict");
+  const { db } = ctx;
+  const { refundedOrder, refundedPrincipalBase } = await loadRefundSums(db, space, itemId, true);
+  const { allocated_order_cents: order, allocated_payment_cents: payment, allocated_base_cents: base } = amounts;
+  assertRefundAllocationFloor(BigInt(order), BigInt(base), refundedOrder, refundedPrincipalBase);
+  const orderAnchor = safeMinorUnits(refundedOrder);
+  const baseAnchor = safeMinorUnits(refundedPrincipalBase);
+  const reimbursement = await planOrderItemReimbursementImpact(db, {
+    spaceId: space, orderItemId: itemId, nextPostRefundBase: BigInt(base) - refundedPrincipalBase,
+    attemptToken: crypto.randomUUID(), nowIso: now, rejectIfBelowReservedOffset: true,
+  });
+  return [
+    ...reimbursement.lockStatements, ...reimbursement.guardStatements,
+    batchGuardStatement(db, `EXISTS (SELECT 1 FROM order_items WHERE space_id = ?1 AND id = ?2
+      AND allocation_frozen = 1 AND allocated_order_cents = ?3 AND allocated_payment_cents = ?4 AND allocated_base_cents = ?5)
+      AND ?6 = (SELECT COALESCE(SUM(amount_cents),0) FROM refunds WHERE space_id = ?1 AND order_item_id = ?2 AND reconcile_status != 'draft_import')
+      AND ?7 = (SELECT COALESCE(SUM(principal_base_cents),0) FROM refunds WHERE space_id = ?1 AND order_item_id = ?2 AND reconcile_status != 'draft_import')`,
+      [space, itemId, target.allocated_order_cents, target.allocated_payment_cents, target.allocated_base_cents, orderAnchor, baseAnchor]),
+    db.prepare(`UPDATE order_items SET allocated_order_cents = ?, allocated_payment_cents = ?, allocated_base_cents = ?,
+      refund_basis_anchor_order_cents = ?, refund_basis_anchor_base_cents = ?, version = version + 1,
+      updated_at = ?, manually_edited_at = ? WHERE space_id = ? AND id = ?`)
+      .bind(order, payment, base, orderAnchor, baseAnchor, now, now, space, itemId),
+    db.prepare(`INSERT INTO allocation_adjustments (
+      id, space_id, order_item_id, old_allocated_order_cents, new_allocated_order_cents,
+      old_allocated_payment_cents, new_allocated_payment_cents, old_allocated_base_cents, new_allocated_base_cents,
+      refund_basis_anchor_order_cents, refund_basis_anchor_base_cents, reason, adjusted_by_user_id, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(crypto.randomUUID(), space, itemId, target.allocated_order_cents, order, target.allocated_payment_cents, payment,
+        target.allocated_base_cents, base, orderAnchor, baseAnchor, reason, ctx.userId, now),
+    ...reimbursement.mutationStatements,
+  ];
+}
+
 export interface AdjustAllocationOptions {
   readonly clearItemReviewOnAdjust?: boolean;
 }
@@ -845,17 +909,7 @@ export async function adjustFrozenAllocation(
         const newPayment = requestedPayment ?? BigInt(target.allocated_payment_cents);
         const newBase = requestedBase ?? BigInt(target.allocated_base_cents);
 
-        // Enforce dual lower bounds (architecture §4.2):
-        // new_allocated_order_cents >= SUM(refunds.amount_cents)
-        // new_allocated_base_cents >= SUM(refunds.principal_base_cents)
-        if (newOrder < refundedOrder || newBase < refundedPrincipalBase) {
-          throw new AuthError(409, "allocation_below_refunded_minimum");
-        }
-        // When remaining refundable order balance reaches 0, remaining unrefunded base
-        // principal must also be 0 so no stranded principal remains unrecoverable.
-        if (newOrder === refundedOrder && newBase !== refundedPrincipalBase) {
-          throw new AuthError(400, "invalid_allocation_adjustment");
-        }
+        assertRefundAllocationFloor(newOrder, newBase, refundedOrder, refundedPrincipalBase);
 
         const newOrderNum = safeMinorUnits(newOrder);
         const newPaymentNum = safeMinorUnits(newPayment);
