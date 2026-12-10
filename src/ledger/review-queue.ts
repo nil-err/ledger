@@ -2,7 +2,7 @@ import { assertKeys, hasBillModel, optionalText, readText } from "./bill-model";
 import { completeIncomeAccount, INCOME_SELECT, type IncomeRow } from "./incomes";
 import {
   buildPaymentLegs, fundingAccountsGuard, insertPaymentLegs, legTotals, loadPaymentLegs, parsePaymentLegs,
-  hasReconciliableFunding, paymentFundingGuard,
+  hasReconciliableFunding, paymentFundingGuard, type PaymentLeg,
 } from "./payment-legs";
 import { AuthError, guardedBatch } from "../auth/identity";
 import { spaceWriteGuard } from "../auth/spaces";
@@ -175,6 +175,7 @@ export interface ReviewQueuePaymentItemSummary {
 }
 
 export interface ReviewQueuePayment {
+  readonly payment_legs?: readonly PaymentLeg[];
   readonly payment_id: string;
   readonly version: number;
   readonly paid_on: CalendarDate;
@@ -1330,8 +1331,9 @@ export async function listReviewQueue(
     const childItems = itemsByPayment.get(head.id) ?? [];
     const metrics = metricsByPaymentId.get(head.id)!;
 
+    const legs = fundingByPayment?.get(head.id) ?? [];
     const missingFunding = m1 && head.funding_account_id === null && head.amount_cents > 0 &&
-      !(fundingByPayment?.get(head.id) ?? []).some((leg) => leg.leg_type === "funding_account");
+      !legs.some((leg) => leg.leg_type === "funding_account");
     const reasons: ReviewPaymentReason[] = [];
     if (missingFunding) reasons.push("missing_funding_account");
     if (metrics.paymentDiff !== 0n || metrics.baseDiff !== 0n) {
@@ -1351,6 +1353,7 @@ export async function listReviewQueue(
     }
 
     return {
+      ...(missingFunding ? { payment_legs: legs } : {}),
       payment_id: head.id,
       version: head.version,
       paid_on: head.paid_on,

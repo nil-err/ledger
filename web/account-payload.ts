@@ -1,5 +1,5 @@
 export type AccountKind = "payment_channel" | "funding_account";
-export type FundingSubtype = "debit_card" | "credit_card" | "cash" | "stored_value" | "other";
+export type FundingSubtype = "debit_card" | "credit_card" | "cash" | "stored_value" | "investment" | "other";
 
 export interface AccountEditBaseline {
   readonly account_kind: AccountKind;
@@ -74,9 +74,6 @@ export function buildAccountUpdatePayload(
     if (nextSubtype === "credit_card") {
       payload.billing_day = parseOptionalDay(values.billing_day ?? "");
       payload.due_day = parseOptionalDay(values.due_day ?? "");
-    } else {
-      payload.billing_day = null;
-      payload.due_day = null;
     }
 
     const rawSnap = (values.balance_snapshot ?? "").trim();

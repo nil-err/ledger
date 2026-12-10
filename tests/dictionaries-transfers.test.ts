@@ -1471,3 +1471,14 @@ describe("T5 MCP tools, Web CSRF/PAT isolation, and Space write barrier", () => 
     ).toThrow(/unsanitized field/);
   });
 });
+
+
+it("omits billing fields when changing an account to investment", () => {
+  expect(buildAccountUpdatePayload({
+    account_kind: "funding_account", currency: "CNY", balance_snapshot_cents: null,
+  }, {
+    name: "示例理财账户", funding_subtype: "investment", billing_day: "5", due_day: "15",
+  })).toEqual({
+    name: "示例理财账户", currency: "CNY", funding_subtype: "investment",
+  });
+});

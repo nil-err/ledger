@@ -1,6 +1,11 @@
-import { centsToDecimalString, type FundingSubtype } from "./account-payload";
+import { centsToDecimalString, parseDecimalToCents, type FundingSubtype } from "./account-payload";
 import { createAttachmentSection } from "./attachments";
-import type { AccountItem, CategoryTreeItem } from "./dictionaries";
+import { categoryOptions, type AccountItem, type BeneficiaryItem, type CategoryTreeItem } from "./dictionaries";
+import {
+  activeAccountOptions, beneficiaryOptions, DETAIL_STATUS_LABELS, idempotencyKeyForSubmission, INCOME_TYPE_LABELS,
+  labelOptions, PAYMENT_LEG_LABELS, refundStatusLabel, SETTLEMENT_ROLE_LABELS,
+  type IncomeItem, type LedgerApi, type OrphanRefund, type PaymentLeg,
+} from "./bill-model";
 
 export type AccountingType =
   | "daily_expense"
@@ -26,10 +31,17 @@ export interface OverviewMember {
   role: "owner" | "member";
 }
 
+const RECORD_TYPE_LABELS = { expenses: "消费明细", incomes: "收入流水", orphan_refunds: "孤儿 / 候选退款" };
+type RecordType = keyof typeof RECORD_TYPE_LABELS;
+
 export interface OverviewFilterState {
   preset: DatePreset;
   date_from: string;
   date_to: string;
+  record_type: RecordType;
+  settlement_role: string;
+  beneficiary_id: string;
+  detail_status: string;
   category_id: string;
   funding_account_id: string;
   channel_account_id: string;
@@ -75,8 +87,13 @@ interface LedgerItemRecord {
   paid_on: string;
   paid_at: string;
   ordered_on: string;
-  funding_account_id: string;
-  funding_account_name: string;
+  funding_account_id: string | null;
+  funding_account_name: string | null;
+  settlement_role?: keyof typeof SETTLEMENT_ROLE_LABELS;
+  detail_status?: keyof typeof DETAIL_STATUS_LABELS;
+  beneficiary_id?: string | null;
+  promo_unsplit?: boolean;
+  payment_legs?: PaymentLeg[];
   funding_subtype: FundingSubtype | null;
   channel_account_id: string | null;
   channel_account_name: string | null;
@@ -143,6 +160,8 @@ interface QueryLedgerResponse {
   offset: number;
   has_more: boolean;
   items: LedgerItemRecord[];
+  incomes?: IncomeItem[];
+  orphan_refunds?: OrphanRefund[];
 }
 
 interface AccountingTypeSummary {
@@ -217,6 +236,19 @@ interface CreditCardCycleSummary {
   needs_review_count: number;
 }
 
+interface IncomeCategorySummary {
+  category_name: string;
+  income_base_cents: number;
+  income_count: number;
+  share_bps: number;
+  children?: IncomeCategorySummary[];
+}
+
+interface ExpenseGroup {
+  item_count: number;
+  net_base_cents: number;
+}
+
 interface SpendingSummaryResponse {
   space_id: string;
   base_currency: string;
@@ -231,6 +263,20 @@ interface SpendingSummaryResponse {
   asset_purchase_net_base_cents: number;
   asset_purchase_count: number;
   total_all_items_net_base_cents: number;
+  unmatched_refunds_base_cents: number;
+  total_net_expense_base_cents: number;
+  total_income_base_cents: number;
+  net_balance_base_cents: number;
+  operating_income_base_cents: number;
+  real_income_base_cents: number;
+  investment_income_base_cents: number;
+  shared_recovery_base_cents: number;
+  asset_sale_proceeds_base_cents: number;
+  income_needs_review_count: number;
+  income_needs_review_base_cents: number;
+  income_by_category: IncomeCategorySummary[];
+  by_settlement_role: Array<ExpenseGroup & { settlement_role: keyof typeof SETTLEMENT_ROLE_LABELS }>;
+  by_beneficiary: Array<ExpenseGroup & { beneficiary_id: string | null }>;
   item_count: number;
   fx_gain_loss_base_cents: number;
   refund_count: number;
@@ -248,13 +294,33 @@ interface SpendingSummaryResponse {
 }
 
 export interface OverviewUiDeps {
-  api<T>(path: string, method?: string, body?: object): Promise<T>;
+  api: LedgerApi;
+  onReviewQueueChanged(): void;
   inform(text: string, isError?: boolean): void;
   onSelectSpace(spaceId: string): Promise<void>;
   onOpenReviewQueue?: () => Promise<void>;
 }
 
 export const OVERVIEW_ERRORS: Readonly<Record<string, string>> = {
+  invalid_settlement_role: "请选择有效的付款角色。",
+  invalid_detail_status: "请选择有效的明细状态。",
+  invalid_record_type: "请选择有效的流水视图。",
+  invalid_income_type: "请选择有效的收入类型。",
+  invalid_category_id: "请选择当前空间中对应方向的可用分类。",
+  invalid_funding_account_id: "请选择当前空间的可用资金账户。",
+  invalid_channel_account_id: "请选择当前空间的可用支付渠道。",
+  invalid_recipient_user_id: "收款人须为当前空间成员。",
+  invalid_linked_order_item_id: "只有 AA 及代付回款可以关联消费明细。",
+  invalid_order_item_id: "请选择当前空间的有效消费明细。",
+  invalid_counterparty_name: "请输入 1–200 个字符的交易对方名称。",
+  invalid_received_on: "请输入有效的入账日期。",
+  invalid_received_at: "入账时间无效。",
+  invalid_external_income_no: "外部收入单号无效。",
+  invalid_note: "备注最多 500 个字符。",
+  invalid_fx_conversion: "跨币种记账请填写有效的本位币实结金额或整数汇率。",
+  income_write_conflict: "收入或相关字典已变化，请刷新后重试。",
+  external_income_already_recorded: "该外部收入单号已登记。",
+  incomes_unavailable: "当前空间暂不支持记录收入。",
   invalid_date_range: "起始日期不能晚于结束日期。",
   invalid_accounting_type: "请选择有效的消费口径。",
   invalid_reconcile_status: "请选择有效的核对状态。",
@@ -349,6 +415,10 @@ export function createDefaultOverviewFilters(timeZone: string): OverviewFilterSt
     preset: "this_month",
     date_from: range.date_from,
     date_to: range.date_to,
+    record_type: "expenses",
+    settlement_role: "",
+    beneficiary_id: "",
+    detail_status: "",
     category_id: "",
     funding_account_id: "",
     channel_account_id: "",
@@ -383,6 +453,9 @@ function buildQueryParams(filters: OverviewFilterState, includeLedgerOnly: boole
   const params = new URLSearchParams();
   if (filters.date_from) params.set("date_from", filters.date_from);
   if (filters.date_to) params.set("date_to", filters.date_to);
+  if (filters.settlement_role) params.set("settlement_role", filters.settlement_role);
+  if (filters.beneficiary_id) params.set("beneficiary_id", filters.beneficiary_id);
+  if (filters.detail_status) params.set("detail_status", filters.detail_status);
   if (filters.category_id) params.set("category_id", filters.category_id);
   if (filters.funding_account_id) params.set("funding_account_id", filters.funding_account_id);
   if (filters.channel_account_id) params.set("channel_account_id", filters.channel_account_id);
@@ -392,6 +465,7 @@ function buildQueryParams(filters: OverviewFilterState, includeLedgerOnly: boole
   params.set("reimbursement_basis", filters.reimbursement_basis);
 
   if (includeLedgerOnly) {
+    params.set("record_type", filters.record_type);
     if (filters.reconcile_status) params.set("reconcile_status", filters.reconcile_status);
     if (filters.search.trim()) params.set("search", filters.search.trim());
     params.set("limit", String(filters.limit));
@@ -487,7 +561,15 @@ function renderMetricsCards(summary: SpendingSummaryResponse): HTMLElement {
     ),
   );
 
-  grid.append(dailyCard, assetCard, fxCard, reviewCard);
+  grid.append(
+    dailyCard,
+    assetCard,
+    metricCard("明细净支出", formatMoney(summary.total_all_items_net_base_cents, cur)),
+    metricCard("未匹配退款冲减", formatMoney(-summary.unmatched_refunds_base_cents, cur, true)),
+    metricCard("区间总净支出", formatMoney(summary.total_net_expense_base_cents, cur, true)),
+    fxCard,
+    reviewCard,
+  );
   return grid;
 }
 
@@ -706,20 +788,21 @@ function renderLedgerList(
   ledger: QueryLedgerResponse,
   spaceId: string,
   isHousehold: boolean,
+  accountNames: ReadonlyMap<string, string>,
+  beneficiaryNames: ReadonlyMap<string, string>,
   deps: OverviewUiDeps,
   onPageChange: (nextOffset: number) => void,
 ): HTMLElement {
   const panel = node("section", undefined, "panel");
   const head = node("div", undefined, "bar-header");
   head.append(
-    node("h2", "流水明细（按 Order Item 唯一真相源）"),
+    node("h2", "消费明细"),
     node("span", `共 ${ledger.total_count} 条明细`, "muted detail"),
   );
   panel.append(head);
 
   if (ledger.items.length === 0) {
     panel.append(node("p", "当前筛选条件下没有匹配的收支明细。", "muted empty-hint"));
-    return panel;
   }
 
   const list = node("div", undefined, "ledger-list");
@@ -741,10 +824,12 @@ function renderLedgerList(
     const categoryPath = item.parent_category_name
       ? `${item.parent_category_name} / ${item.category_name}`
       : item.category_name;
-    const payPath = item.channel_account_name
-      ? `${item.channel_account_name} → ${item.funding_account_name}`
-      : `直连 → ${item.funding_account_name}`;
+    const fundingCount = item.payment_legs?.filter((leg) => leg.leg_type === "funding_account").length ?? 0;
+    const fundingName = item.funding_account_name ?? (fundingCount > 0 ? "多资金腿"
+      : item.payment.amount_cents === 0 ? "零自费" : "待补账户");
+    const payPath = `${item.channel_account_name ?? "直连"} → ${fundingName}`;
     const metaParts = [categoryPath, payPath];
+    if (item.beneficiary_id) metaParts.push(`消费人 / 受益人：${beneficiaryNames.get(item.beneficiary_id) ?? "未命名受益人"}`);
     if (isHousehold && item.payer_display_name) {
       metaParts.push(`付款人：${item.payer_display_name}`);
     }
@@ -760,6 +845,16 @@ function renderLedgerList(
     );
     if (item.reconcile_status === "needs_review") {
       badges.append(node("span", "待核对", "badge badge-warn"));
+    }
+    badges.append(node("span", SETTLEMENT_ROLE_LABELS[item.settlement_role ?? "self"], "badge badge-info"));
+    if (item.detail_status === "summary_only") badges.append(node("span", "占位摘要", "badge badge-warn"));
+    if (item.promo_unsplit) badges.append(node("span", "优惠未拆分", "badge badge-warn"));
+    for (const leg of item.payment_legs ?? []) {
+      const parts = [PAYMENT_LEG_LABELS[leg.leg_type]];
+      if (leg.funding_account_id) parts.push(accountNames.get(leg.funding_account_id) ?? "未命名账户");
+      if (leg.label) parts.push(leg.label);
+      parts.push(formatMoney(leg.amount_cents, item.payment.currency));
+      badges.append(node("span", parts.join(" · "), "badge"));
     }
     if (item.is_estimated) {
       badges.append(node("span", "估算明细", "badge badge-warn"));
@@ -912,10 +1007,17 @@ function renderLedgerList(
   }
   panel.append(list);
 
+  appendLedgerPager(panel, ledger, ledger.items.length, onPageChange);
+  return panel;
+}
+
+function appendLedgerPager(
+  panel: HTMLElement, ledger: QueryLedgerResponse, rowCount: number, onPageChange: (offset: number) => void,
+) {
   if (ledger.total_count > ledger.limit || ledger.offset > 0) {
     const pager = node("div", undefined, "pager");
-    const from = ledger.offset + 1;
-    const to = ledger.offset + ledger.items.length;
+    const from = rowCount ? ledger.offset + 1 : 0;
+    const to = rowCount ? ledger.offset + rowCount : 0;
     const prevBtn = node("button", "上一页");
     prevBtn.type = "button";
     prevBtn.disabled = ledger.offset === 0;
@@ -936,8 +1038,254 @@ function renderLedgerList(
     );
     panel.append(pager);
   }
+}
 
+function metricCard(label: string, value: string) {
+  const card = node("article", undefined, "panel metric-card");
+  card.append(node("p", label, "metric-label"), node("p", value, "metric-value"));
+  return card;
+}
+
+function renderIncomeSummary(summary: SpendingSummaryResponse) {
+  const currency = summary.base_currency;
+  const panel = node("section", undefined, "panel");
+  panel.append(node("h2", "收入与收支结余"));
+  const kpis = node("div", undefined, "metric-grid");
+  kpis.append(
+    metricCard("总收入", formatMoney(summary.total_income_base_cents, currency)),
+    metricCard("收支结余", formatMoney(summary.net_balance_base_cents, currency, true)),
+    metricCard("经营性收入合计（经常性收入与理财收益）", formatMoney(summary.operating_income_base_cents, currency)),
+  );
+  panel.append(kpis);
+  const types = node("div", undefined, "detail-box");
+  for (const type of Object.keys(INCOME_TYPE_LABELS) as Array<keyof typeof INCOME_TYPE_LABELS>) {
+    types.append(detailRow(INCOME_TYPE_LABELS[type], formatMoney(summary[`${type}_base_cents`], currency)));
+  }
+  panel.append(types);
+  if (summary.income_needs_review_count > 0) {
+    panel.append(node("p", `待核对收入 ${summary.income_needs_review_count} 笔 · ${formatMoney(summary.income_needs_review_base_cents, currency)} · ${summary.exclude_needs_review ? "已排除" : "已纳入汇总"}`, "review-block-hint"));
+  }
+
+  const categories = node("ul", undefined, "refund-list");
+  function categoryRow(category: IncomeCategorySummary, child = false) {
+    const row = node("li");
+    row.append(
+      node("span", `${child ? "└ " : ""}${category.category_name} · ${category.income_count} 笔`),
+      node("span", `${formatShare(category.share_bps)} · ${formatMoney(category.income_base_cents, currency)}`),
+    );
+    return row;
+  }
+  for (const category of summary.income_by_category) {
+    categories.append(categoryRow(category));
+    for (const child of category.children ?? []) categories.append(categoryRow(child, true));
+  }
+  if (!categories.childElementCount) categories.append(node("li", "当前区间无收入分类数据。", "muted"));
+  panel.append(node("h3", "收入分类占比"), categories);
   return panel;
+}
+
+function renderExpenseGroups(summary: SpendingSummaryResponse, beneficiaryNames: ReadonlyMap<string, string>) {
+  const panel = node("section", undefined, "panel");
+  panel.append(node("h2", "支出分组"));
+  const grid = node("div", undefined, "detail-grid");
+  function groupList<T extends ExpenseGroup>(heading: string, rows: T[], label: (row: T) => string) {
+    const column = node("div", undefined, "detail-box");
+    column.append(node("h3", heading));
+    for (const row of rows) {
+      column.append(detailRow(`${label(row)} · ${row.item_count} 笔`,
+        formatMoney(row.net_base_cents, summary.base_currency)));
+    }
+    if (!rows.length) column.append(node("p", "暂无数据。", "muted"));
+    return column;
+  }
+  grid.append(
+    groupList("按付款角色", summary.by_settlement_role, (row) => SETTLEMENT_ROLE_LABELS[row.settlement_role]),
+    groupList("按消费人 / 受益人", summary.by_beneficiary, (row) =>
+      row.beneficiary_id ? beneficiaryNames.get(row.beneficiary_id) ?? "未命名受益人" : "未指定"),
+  );
+  panel.append(grid);
+  return panel;
+}
+
+function renderReceipts(
+  ledger: QueryLedgerResponse,
+  view: Exclude<RecordType, "expenses">,
+  accountNames: ReadonlyMap<string, string>,
+  beneficiaryNames: ReadonlyMap<string, string>,
+  onOpenReview: OverviewUiDeps["onOpenReviewQueue"],
+  onPageChange: (offset: number) => void,
+) {
+  const panel = node("section", undefined, "panel");
+  panel.append(node("h2", RECORD_TYPE_LABELS[view]));
+  const list = node("div", undefined, "ledger-list");
+
+  function receiptCard(date: string, title: string, state: string, needsReview: boolean,
+    amount: string, meta: string[], baseAmount?: string) {
+    const card = node("article", undefined, "review-card");
+    const top = node("div", undefined, "ledger-row");
+    const main = node("div", undefined, "ledger-row-main");
+    const titleLine = node("div", undefined, "ledger-title-line");
+    titleLine.append(node("span", date, "date-pill"), node("strong", title),
+      node("span", state, needsReview ? "badge badge-warn" : "badge"));
+    main.append(titleLine, node("p", meta.join(" · "), "muted detail"));
+    const amounts = node("div", undefined, "ledger-row-amount");
+    amounts.append(node("strong", amount));
+    if (baseAmount) amounts.append(node("span", `本位币 ${baseAmount}`, "muted detail"));
+    top.append(main, amounts);
+    card.append(top);
+    return card;
+  }
+
+  if (view === "incomes") {
+    for (const income of ledger.incomes ?? []) {
+      const needsReview = income.reconcile_status === "needs_review";
+      const category = [income.parent_category_name, income.category_name].filter(Boolean).join(" / ");
+      const account = income.destination_account_id
+        ? accountNames.get(income.destination_account_id) ?? "未命名账户" : "待补账户";
+      const beneficiary = income.beneficiary_id
+        ? beneficiaryNames.get(income.beneficiary_id) ?? "未命名受益人" : "未指定";
+      list.append(receiptCard(income.received_on, income.title, needsReview ? "待核对" : "已核对",
+        needsReview, formatMoney(income.amount_cents, income.currency),
+        [INCOME_TYPE_LABELS[income.income_type], category, `对方：${income.counterparty_name}`,
+          `入账：${account}`, `受益人：${beneficiary}`],
+        income.currency !== ledger.base_currency ? formatMoney(income.base_amount_cents, ledger.base_currency) : undefined));
+    }
+  } else {
+    for (const refund of ledger.orphan_refunds ?? []) {
+      const status = refundStatusLabel(refund);
+      const needsReview = refund.reconcile_status === "needs_review";
+      const meta = [`规范化原单号：${refund.original_external_order_no ?? "未提供"}`];
+      if (refund.external_refund_no) meta.push(`退款单号：${refund.external_refund_no}`);
+      if (refund.candidate_order_item_id) {
+        meta.push(`候选明细：${refund.candidate_title ?? refund.candidate_order_item_id}`);
+        if (refund.candidate_merchant_name) meta.push(refund.candidate_merchant_name);
+        if (refund.candidate_currency && refund.candidate_allocated_order_cents !== null) {
+          meta.push(formatMoney(refund.candidate_allocated_order_cents, refund.candidate_currency));
+        }
+      }
+      const card = receiptCard(refund.refunded_on, refund.counterparty_name ?? "对方未提供", status, needsReview,
+        formatMoney(refund.amount_cents, refund.currency), meta,
+        refund.currency !== ledger.base_currency ? formatMoney(refund.base_amount_cents, ledger.base_currency) : undefined);
+      if (needsReview && onOpenReview) {
+        const jump = node("button", "前往待核对处理");
+        jump.type = "button";
+        jump.addEventListener("click", () => void onOpenReview());
+        card.append(jump);
+      }
+      list.append(card);
+    }
+  }
+  if (!list.childElementCount) list.append(node("p", "当前筛选条件下没有匹配的流水。", "muted empty-hint"));
+  panel.append(list);
+  appendLedgerPager(panel, ledger,
+    view === "incomes" ? ledger.incomes?.length ?? 0 : ledger.orphan_refunds?.length ?? 0, onPageChange);
+  return panel;
+}
+
+function renderIncomeForm(
+  space: OverviewSpace, accounts: AccountItem[], incomeCategories: CategoryTreeItem[],
+  beneficiaries: BeneficiaryItem[], deps: OverviewUiDeps, refresh: (message: string) => Promise<void>,
+) {
+  const details = node("details", undefined, "inline-edit");
+  details.append(node("summary", "记录收入"));
+  const form = node("form", undefined, "filter-form");
+  function input(name: string, value = "", maxLength = 200) {
+    const control = node("input");
+    control.name = name;
+    control.defaultValue = value;
+    control.maxLength = maxLength;
+    return control;
+  }
+  const title = input("title");
+  const counterparty = input("counterparty_name");
+  const amount = input("amount");
+  title.required = counterparty.required = amount.required = true;
+  amount.inputMode = "decimal";
+  const currency = input("currency", space.base_currency, 3);
+  currency.required = true;
+  currency.pattern = "[A-Za-z]{3}";
+  const baseAmount = input("base_amount");
+  baseAmount.inputMode = "decimal";
+  const baseField = labeled(`本位币实结金额（${space.base_currency}）`, baseAmount);
+  const date = input("received_on");
+  date.type = "date";
+  const type = makeSelect("income_type", labelOptions(INCOME_TYPE_LABELS), "real_income");
+  const category = makeSelect("category_id", [
+    { value: "", label: "选择收入分类" }, ...categoryOptions(incomeCategories),
+  ], "");
+  category.required = true;
+  const destination = makeSelect("destination_account_id", [
+    { value: "", label: "待补账户" }, ...activeAccountOptions(accounts, "funding_account"),
+  ], "");
+  const channel = makeSelect("channel_account_id", [
+    { value: "", label: "无渠道" }, ...activeAccountOptions(accounts, "payment_channel"),
+  ], "");
+  const beneficiary = makeSelect("beneficiary_id", [
+    { value: "", label: "未指定" }, ...beneficiaryOptions(beneficiaries),
+  ], "");
+  const linkedItem = input("linked_order_item_id", "", 128);
+  const linkedField = labeled("关联消费明细 ID（可选）", linkedItem);
+  const note = input("note", "", 500);
+
+  function syncFields() {
+    const foreign = currency.value.trim().toUpperCase() !== space.base_currency;
+    baseField.hidden = !foreign;
+    baseAmount.disabled = !foreign;
+    baseAmount.required = foreign;
+    linkedField.hidden = type.value !== "shared_recovery";
+    linkedItem.disabled = linkedField.hidden;
+  }
+  currency.addEventListener("input", syncFields);
+  type.addEventListener("change", syncFields);
+  syncFields();
+
+  const submit = node("button", "保存收入", "primary");
+  submit.type = "submit";
+  form.append(
+    labeled("标题", title), labeled("交易对方", counterparty), labeled("收入类型", type),
+    labeled("收入分类", category), labeled("入账账户", destination), labeled("支付渠道", channel),
+    labeled("受益人", beneficiary), linkedField, labeled("金额", amount), labeled("币种", currency),
+    baseField, labeled("入账日期（默认空间当日）", date), labeled("备注", note), submit,
+  );
+
+  let submissionKey = idempotencyKeyForSubmission();
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    submit.disabled = true;
+    deps.inform("");
+    try {
+      const amountCents = parseDecimalToCents(amount.value, false);
+      if (!amountCents) throw new Error("收入金额必须大于零。");
+      const payload = {
+        title: title.value.trim(),
+        counterparty_name: counterparty.value.trim(),
+        income_type: type.value,
+        category_id: category.value,
+        destination_account_id: destination.value || null,
+        channel_account_id: channel.value || null,
+        beneficiary_id: beneficiary.value || null,
+        ...(type.value === "shared_recovery" ? { linked_order_item_id: linkedItem.value.trim() || null } : {}),
+        amount_cents: amountCents,
+        currency: currency.value.trim().toUpperCase(),
+        ...(baseAmount.disabled ? {} : { base_amount_cents: parseDecimalToCents(baseAmount.value, false) }),
+        ...(date.value ? { received_on: date.value } : {}),
+        note: note.value.trim() || null,
+      };
+      await deps.api(`/api/spaces/${space.id}/incomes`, "POST", payload, submissionKey(payload));
+      form.reset();
+      syncFields();
+      details.open = false;
+      submissionKey = idempotencyKeyForSubmission();
+      await refresh(payload.destination_account_id ? "收入已记录。" : "收入已记录，请在待核对队列补齐入账账户。");
+    } catch (error) {
+      deps.inform(error instanceof Error ? error.message : "记录收入失败，请稍后重试。", true);
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  details.append(form);
+  return details;
 }
 
 export async function buildOverviewPage(params: {
@@ -947,10 +1295,12 @@ export async function buildOverviewPage(params: {
   members: OverviewMember[];
   accounts: AccountItem[];
   categoryTree: CategoryTreeItem[];
+  incomeCategoryTree: CategoryTreeItem[];
+  beneficiaries: BeneficiaryItem[];
   filters: OverviewFilterState;
   deps: OverviewUiDeps;
 }): Promise<HTMLElement> {
-  const { spaces, selectedSpace, defaultSpaceId, members, accounts, categoryTree, filters, deps } = params;
+  const { spaces, selectedSpace, defaultSpaceId, members, accounts, categoryTree, incomeCategoryTree, beneficiaries, filters, deps } = params;
   const container = node("div", undefined, "overview");
   const isHousehold = selectedSpace.kind === "household";
 
@@ -1025,20 +1375,18 @@ export async function buildOverviewPage(params: {
   }
   syncPresetHighlight();
 
-  const categoryOptions: Array<{ value: string; label: string }> = [{ value: "", label: "全部分类" }];
-  for (const root of categoryTree) {
-    categoryOptions.push({
-      value: root.id,
-      label: root.is_archived ? `${root.name}（已归档）` : root.name,
-    });
-    for (const child of root.children) {
-      categoryOptions.push({
-        value: child.id,
-        label: `└ ${child.name}${child.is_archived ? "（已归档）" : ""}`,
-      });
-    }
-  }
-  const categorySelect = makeSelect("category_id", categoryOptions, filters.category_id);
+  const categorySelect = makeSelect("category_id", [
+    { value: "", label: "全部分类" }, ...categoryOptions(categoryTree, true),
+  ], filters.category_id);
+  const settlementSelect = makeSelect("settlement_role", [
+    { value: "", label: "全部" }, ...labelOptions(SETTLEMENT_ROLE_LABELS),
+  ], filters.settlement_role);
+  const beneficiarySelect = makeSelect("beneficiary_id", [
+    { value: "", label: "全部" }, ...beneficiaryOptions(beneficiaries, true),
+  ], filters.beneficiary_id);
+  const detailSelect = makeSelect("detail_status", [
+    { value: "", label: "全部" }, ...labelOptions(DETAIL_STATUS_LABELS),
+  ], filters.detail_status);
 
   const fundingOptions = [
     { value: "", label: "全部资金账户" },
@@ -1119,7 +1467,10 @@ export async function buildOverviewPage(params: {
   filterForm.append(
     labeled("开始日期", dateFromInput),
     labeled("结束日期", dateToInput),
-    labeled("分类", categorySelect),
+    labeled("支出分类", categorySelect),
+    labeled("付款角色", settlementSelect),
+    labeled("消费人 / 受益人", beneficiarySelect),
+    labeled("明细状态", detailSelect),
     labeled("资金账户", fundingSelect),
     labeled("支付渠道", channelSelect),
     ...(isHousehold ? [labeled("付款人", payerSelect)] : []),
@@ -1140,6 +1491,9 @@ export async function buildOverviewPage(params: {
     filters.date_from = dateFromInput.value;
     filters.date_to = dateToInput.value;
     filters.category_id = categorySelect.value;
+    filters.settlement_role = settlementSelect.value;
+    filters.beneficiary_id = beneficiarySelect.value;
+    filters.detail_status = detailSelect.value;
     filters.funding_account_id = fundingSelect.value;
     filters.channel_account_id = channelSelect.value;
     filters.payer_user_id = isHousehold ? payerSelect.value : "";
@@ -1159,10 +1513,13 @@ export async function buildOverviewPage(params: {
 
   resetBtn.addEventListener("click", () => {
     const fresh = createDefaultOverviewFilters(selectedSpace.timezone);
-    Object.assign(filters, fresh);
+    Object.assign(filters, fresh, { record_type: filters.record_type });
     dateFromInput.value = filters.date_from;
     dateToInput.value = filters.date_to;
     categorySelect.value = "";
+    settlementSelect.value = "";
+    beneficiarySelect.value = "";
+    detailSelect.value = "";
     fundingSelect.value = "";
     channelSelect.value = "";
     payerSelect.value = "";
@@ -1180,16 +1537,47 @@ export async function buildOverviewPage(params: {
 
   const resultsRegion = node("div", undefined, "overview-results");
   container.append(resultsRegion);
+  const ledgerPanel = node("section", undefined, "overview-results");
+  const ledgerToolbar = node("div", undefined, "panel");
+  const recordType = makeSelect("record_type", labelOptions(RECORD_TYPE_LABELS), filters.record_type);
+  recordType.addEventListener("change", () => {
+    filters.record_type = recordType.value as RecordType;
+    filters.offset = 0;
+    syncRecordType();
+    void refreshData();
+  });
+
+  const incomeForm = renderIncomeForm(selectedSpace, accounts, incomeCategoryTree, beneficiaries, deps, async (message) => {
+    deps.onReviewQueueChanged();
+    filters.offset = 0;
+    await refreshData(message);
+  });
+  const ledgerRegion = node("div");
+  ledgerToolbar.append(labeled("流水视图", recordType), incomeForm);
+  ledgerPanel.append(ledgerToolbar, ledgerRegion);
+  container.append(ledgerPanel);
+
+  function syncRecordType() {
+    incomeForm.hidden = filters.record_type !== "incomes";
+    searchInput.placeholder = filters.record_type === "expenses" ? "商品 / 商户 / 备注"
+      : filters.record_type === "incomes" ? "标题 / 对方" : "退款单号 / 对方";
+  }
+
+  syncRecordType();
+  const accountNames = new Map(accounts.map((entry) => [entry.id, entry.name]));
+  const beneficiaryNames = new Map(beneficiaries.map((entry) => [entry.id, entry.name]));
 
   const base = `/api/spaces/${selectedSpace.id}`;
   let requestSeq = 0;
 
-  async function refreshData(): Promise<void> {
+  async function refreshData(message?: string): Promise<void> {
     const seq = ++requestSeq;
     deps.inform("");
     applyBtn.disabled = true;
     resultsRegion.setAttribute("aria-busy", "true");
+    ledgerRegion.setAttribute("aria-busy", "true");
     try {
+      const view = filters.record_type;
       const [summary, ledger] = await Promise.all([
         deps.api<SpendingSummaryResponse>(`${base}/summary${buildQueryParams(filters, false)}`),
         deps.api<QueryLedgerResponse>(`${base}/ledger${buildQueryParams(filters, true)}`),
@@ -1208,6 +1596,9 @@ export async function buildOverviewPage(params: {
             filters.exclude_needs_review = false;
             excludeCheckbox.checked = false;
           }
+          filters.record_type = "expenses";
+          recordType.value = "expenses";
+          syncRecordType();
           reconcileSelect.value = filters.reconcile_status;
           filters.offset = 0;
           void refreshData();
@@ -1225,14 +1616,17 @@ export async function buildOverviewPage(params: {
       );
       nodes.push(split);
 
-      nodes.push(
-        renderLedgerList(ledger, selectedSpace.id, isHousehold, deps, (nextOffset) => {
-          filters.offset = nextOffset;
-          void refreshData();
-        }),
-      );
-
+      nodes.push(renderIncomeSummary(summary), renderExpenseGroups(summary, beneficiaryNames));
+      const onPageChange = (nextOffset: number) => {
+        filters.offset = nextOffset;
+        void refreshData();
+      };
+      const list = view === "expenses"
+        ? renderLedgerList(ledger, selectedSpace.id, isHousehold, accountNames, beneficiaryNames, deps, onPageChange)
+        : renderReceipts(ledger, view, accountNames, beneficiaryNames, deps.onOpenReviewQueue, onPageChange);
       resultsRegion.replaceChildren(...nodes);
+      ledgerRegion.replaceChildren(list);
+      if (message) deps.inform(message);
     } catch (error) {
       if (seq !== requestSeq) return;
       const msg = error instanceof Error ? error.message : "读取收支总览失败，请稍后重试。";
@@ -1241,6 +1635,7 @@ export async function buildOverviewPage(params: {
       if (seq === requestSeq) {
         applyBtn.disabled = false;
         resultsRegion.setAttribute("aria-busy", "false");
+        ledgerRegion.setAttribute("aria-busy", "false");
       }
     }
   }

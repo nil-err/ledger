@@ -1,10 +1,13 @@
 import { ATTACHMENT_ERRORS } from "./attachments";
 import {
   accountsPanel,
+  beneficiariesPanel,
   categoriesPanel,
   DICTIONARY_ERRORS,
   transfersPanel,
   type AccountItem,
+  type BeneficiaryItem,
+  type CategoryDirection,
   type CategoryTreeItem,
   type TransferItem,
 } from "./dictionaries";
@@ -121,11 +124,13 @@ let selectedId: string | null = null;
 let activeTab: ActiveTab = "overview";
 let reviewBadgeCount: number | null = null;
 let reviewBadgeSeq = 0;
+const categoryDirectionBySpace = new Map<string, CategoryDirection>();
 const overviewFiltersBySpace = new Map<string, OverviewFilterState>();
 
-async function api<T>(path: string, method = "GET", body?: object): Promise<T> {
+async function api<T>(path: string, method = "GET", body?: object, idempotencyKey?: string): Promise<T> {
   const headers = new Headers({ Accept: "application/json" });
   if (body !== undefined) headers.set("Content-Type", "application/json");
+  if (idempotencyKey) headers.set("Idempotency-Key", idempotencyKey);
   if (method !== "GET" && me) headers.set("X-CSRF-Token", me.csrf_token);
   const response = await fetch(path, { method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   if (!response.ok) {
@@ -540,6 +545,7 @@ function renderHeaderChrome(view: Me) {
     activeTab = "overview";
     reviewBadgeCount = null;
     overviewFiltersBySpace.clear();
+    categoryDirectionBySpace.clear();
     await reload("已退出登录。");
   }));
 }
@@ -580,10 +586,12 @@ async function renderOverview(view: Me) {
 
   const base = "/api/spaces/" + selected.id;
   const household = selected.kind === "household";
-  const [membersRes, accountData, categoryData] = await Promise.all([
+  const [membersRes, accountData, categoryData, incomeCategories, beneficiaryData] = await Promise.all([
     household ? api<{ members: Member[] }>(base + "/members") : null,
     api<{ accounts: AccountItem[] }>(base + "/accounts?include_archived=true"),
-    api<{ tree: CategoryTreeItem[] }>(base + "/categories?include_archived=true"),
+    api<{ tree: CategoryTreeItem[] }>(base + "/categories?direction=expense&include_archived=true"),
+    api<{ tree: CategoryTreeItem[] }>(base + "/categories?direction=income&include_archived=true"),
+    api<{ beneficiaries: BeneficiaryItem[] }>(base + "/beneficiaries?include_archived=true"),
   ]);
 
   let filters = overviewFiltersBySpace.get(selected.id);
@@ -599,6 +607,8 @@ async function renderOverview(view: Me) {
     members: membersRes?.members ?? [],
     accounts: accountData.accounts,
     categoryTree: categoryData.tree,
+    incomeCategoryTree: incomeCategories.tree,
+    beneficiaries: beneficiaryData.beneficiaries,
     filters,
     deps: {
       api,
@@ -607,6 +617,7 @@ async function renderOverview(view: Me) {
         selectedId = spaceId;
         await reload();
       },
+      onReviewQueueChanged: () => syncReviewBadge(view, selected.id),
       onOpenReviewQueue: async () => {
         activeTab = "review";
         await reload();
@@ -632,13 +643,21 @@ async function renderReview(view: Me) {
   }
 
   const base = "/api/spaces/" + selected.id;
-  const categoryData = await api<{ tree: CategoryTreeItem[] }>(base + "/categories?include_archived=true");
+  const [categoryData, incomeCategories, accountData, beneficiaryData] = await Promise.all([
+    api<{ tree: CategoryTreeItem[] }>(base + "/categories?direction=expense&include_archived=true"),
+    api<{ tree: CategoryTreeItem[] }>(base + "/categories?direction=income&include_archived=true"),
+    api<{ accounts: AccountItem[] }>(base + "/accounts?include_archived=true"),
+    api<{ beneficiaries: BeneficiaryItem[] }>(base + "/beneficiaries?include_archived=true"),
+  ]);
 
   const page = await buildReviewPage({
     spaces: view.spaces,
     selectedSpace: selected,
     defaultSpaceId: view.default_space_id,
     categoryTree: categoryData.tree,
+    incomeCategoryTree: incomeCategories.tree,
+    accounts: accountData.accounts,
+    beneficiaries: beneficiaryData.beneficiaries,
     deps: {
       api,
       inform,
@@ -711,13 +730,15 @@ async function renderSettings(view: Me, join: AuthOptions) {
   const base = selected ? "/api/spaces/" + selected.id : "";
   const household = selected?.kind === "household";
   const owner = selected?.role === "owner";
-  const [members, householdInvites, signupInvites, pats, accountData, categoryData, transferData] = await Promise.all([
+  const [members, householdInvites, signupInvites, pats, accountData, categoryData, incomeCategories, beneficiaryData, transferData] = await Promise.all([
     household ? api<{ members: Member[] }>(base + "/members") : null,
     household && owner ? api<{ invites: Invite[] }>(base + "/invites") : null,
     view.user.is_admin ? api<{ invites: Invite[] }>("/api/admin/invites") : null,
     api<{ tokens: PatToken[] }>("/api/tokens"),
     selected ? api<{ accounts: AccountItem[] }>(base + "/accounts?include_archived=true") : null,
-    selected ? api<{ tree: CategoryTreeItem[] }>(base + "/categories?include_archived=true") : null,
+    selected ? api<{ tree: CategoryTreeItem[] }>(base + "/categories?direction=expense&include_archived=true") : null,
+    selected ? api<{ tree: CategoryTreeItem[] }>(base + "/categories?direction=income&include_archived=true") : null,
+    selected ? api<{ beneficiaries: BeneficiaryItem[] }>(base + "/beneficiaries?include_archived=true") : null,
     selected ? api<{ transfers: TransferItem[] }>(base + "/transfers?limit=20") : null,
   ]);
 
@@ -766,7 +787,16 @@ async function renderSettings(view: Me, join: AuthOptions) {
       formatDateTime: (iso: string) => dateTime.format(new Date(iso)),
     };
     if (accountData) column.append(accountsPanel(selected, accountData.accounts, dictDeps));
-    if (categoryData) column.append(categoriesPanel(selected, categoryData.tree, dictDeps));
+    if (categoryData && incomeCategories && beneficiaryData) {
+      const direction = categoryDirectionBySpace.get(selected.id) ?? "expense";
+      column.append(
+        categoriesPanel(selected, { expense: categoryData.tree, income: incomeCategories.tree },
+          direction, (value) => categoryDirectionBySpace.set(selected.id, value), dictDeps),
+        beneficiariesPanel(selected, beneficiaryData.beneficiaries,
+          members?.members ?? [{ user_id: view.user.id, display_name: view.user.display_name }],
+          categoryData.tree, dictDeps),
+      );
+    }
     if (accountData && transferData) {
       column.append(transfersPanel(selected, accountData.accounts, transferData.transfers, dictDeps));
     }
