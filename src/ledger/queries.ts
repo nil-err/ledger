@@ -1,3 +1,4 @@
+import { hasImportReconcileSchema, listSourceRecords } from "./import-batches";
 import { DETAIL_STATUSES, SETTLEMENT_ROLES, hasBillModel, readEnum } from "./bill-model";
 import { INCOME_SELECT, INCOME_TYPES, incomeWhere, type IncomeRow } from "./incomes";
 import { loadPaymentLegs, type PaymentLeg } from "./payment-legs";
@@ -39,7 +40,7 @@ export type ReimbursementBasis = (typeof REIMBURSEMENT_BASES)[number];
 
 export type FxSource = "same_currency" | "actual_settlement" | "manual_ratio";
 
-const RECORD_TYPES = ["expenses", "incomes", "orphan_refunds"] as const;
+const RECORD_TYPES = ["expenses", "incomes", "orphan_refunds", "source_records"] as const;
 const BILL_FILTER_PROPERTIES = {
   settlement_role: { type: "string", enum: SETTLEMENT_ROLES },
   detail_status: { type: "string", enum: DETAIL_STATUSES },
@@ -202,6 +203,7 @@ export type QueryLedgerResult = {
   readonly items: readonly LedgerItemRecord[];
   readonly record_type?: (typeof RECORD_TYPES)[number];
   readonly incomes?: readonly IncomeRow[];
+  readonly source_records?: readonly Record<string, unknown>[];
   readonly orphan_refunds?: readonly Record<string, unknown>[];
 };
 
@@ -1031,6 +1033,12 @@ export async function queryLedger(
   if (dateFrom !== null && dateTo !== null && dateFrom > dateTo) {
     throw new AuthError(400, "invalid_date_range");
   }
+  if (input.record_type === "source_records") {
+    if (!await hasImportReconcileSchema(ctx.db)) throw new AuthError(404, "import_schema_unavailable");
+    const listed = await listSourceRecords(ctx, space, input);
+    return { ...listed, base_currency: space.base_currency, timezone: space.timezone, items: [],
+      record_type: "source_records", has_more: listed.offset + listed.source_records.length < listed.total_count };
+  }
   const reimbursementBasis = parseOptionalReimbursementBasis(input.reimbursement_basis);
 
   const m1 = await hasBillModel(ctx.db);
@@ -1056,7 +1064,7 @@ export async function queryLedger(
   const offset = parseOptionalInt(input.offset, 0, 0, 100_000, "invalid_offset");
 
   const recordType = input.record_type === undefined ? "expenses" : readEnum(input.record_type, RECORD_TYPES, "record_type");
-  if (recordType !== "expenses") return queryReceipts(ctx.db, space, filters, recordType, limit, offset);
+  if (recordType === "incomes" || recordType === "orphan_refunds") return queryReceipts(ctx.db, space, filters, recordType, limit, offset);
 
   const where = buildItemWhereClause(space.id, filters, {
     includeReconcileFilters: true,

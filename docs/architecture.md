@@ -1660,6 +1660,11 @@ CREATE TABLE import_batches (
     source_layer IN ('ecommerce', 'consumer_channel', 'payer_channel', 'bank_statement')
   ),
   filename TEXT NOT NULL,
+  source_file_sha256 TEXT CHECK (
+    source_file_sha256 IS NULL OR
+    (length(source_file_sha256) = 64 AND source_file_sha256 NOT GLOB '*[^0-9a-f]*')
+  ),
+  summary_json TEXT NOT NULL DEFAULT '{}',
   status TEXT NOT NULL CHECK (status IN ('draft', 'committing', 'committed', 'rolling_back', 'rolled_back')),
   row_count INTEGER NOT NULL DEFAULT 0 CHECK (row_count >= 0 AND row_count <= 50000),
   chunk_count INTEGER NOT NULL DEFAULT 0 CHECK (chunk_count >= 0),
@@ -2170,6 +2175,7 @@ stateDiagram-v2
    - **1 银行合并扣款 ↔ N 子单 `bank_promo` 分摊**：当 1 条银行实扣匹配 N 条未锁定且未冻结的通道 `payments` 且 `bank_debit < SUM(pre_funding_legs)` 时，总差额 `total_bank_promo = SUM(pre_funding_legs) - bank_debit` 按既有确定性最大余数法（权重为各子单原资金腿金额，同余按 `payment.id ASC`）分配到 N 条支付的 `bank_promo` 腿，同步重算各子单未冻结 `order_items` 并清除 `promo_unsplit = 0`。
 3. **50,000 行本地 CLI 解析、分片上传与可续传 `commit` / `rollback` 状态机（Q11）**：
    - **本地 CLI 预处理**：微信加密 `.xlsx` 解密与支付宝 `GB18030` `.csv` 解码全部在本地 CLI 执行，输出规范化 JSON 分片（每片 50–100 行，单行带确定性 `source_row_key`），通过 PAT 调用 `/api/imports/batches` 建批次与 `/api/imports/batches/:id/chunks` 逐片上传（支持断点续传；单批累计 `row_count <= 50,000`）。
+   - 建批次传 `source_platform`、`source_layer`、`filename`，可带 `space_id` 和文件 SHA-256。分片传 `chunk_index` 与 `rows`，每片接受 1–100 行，JSON 上限 512 KiB。规范化行包含 `source_row_key`、`direction`、整数 `amount_cents`，可附 `occurred_on` / `occurred_at`、币种、原单号、商户单号、银行参考号与 `raw_payload`。导入端点仅接受 PAT。Web 会话通过空间路由预览、提交和撤销。
    - **双重幂等防重**：分片级由 `idempotency_records(scope = 'import_batch_chunk', idempotency_key = '<batch_id>:<chunk_index>')` 防重放，行级由 `source_records UNIQUE(space_id, source_platform, source_row_key)` 跨分片、跨重叠账期自动去重（仅净新增行计入本批 `row_count`）。
    - **草稿零污染历史原则**：分片写入 `draft` 阶段，仅将**本批全新实体**物化为 `reconcile_status = 'draft_import'`（对全部正式报表不可见）；所有涉及修改既有已提交记录的操作（亲属卡明细补全、银行立减校准、既有孤儿退款回挂、Tier-1 退款挂接既有已提交明细）仅写入 `source_records.planned_action_json` 供整批预览统计，**绝不在 `draft` 阶段改写已提交记录**，确保 `rollback` 绝对安全可逆。
    - **有界可续传 `commit` / `rollback`**：

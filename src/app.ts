@@ -1,10 +1,12 @@
 import { Hono } from "hono";
 import type { AppDeps } from "./env";
+import { ImportRollbackConflict } from "./ledger/import-batches";
 import { AuthError } from "./auth/identity";
 import { ProviderOAuth } from "./auth/external-oauth";
 import { registerIdentityRoutes, type WebEnv } from "./auth/routes";
 import { registerOAuthRoutes } from "./auth/oauth-routes";
 import { registerAttachmentRoutes } from "./ledger/attachment-routes";
+import { registerImportRoutes } from "./ledger/import-routes";
 import { registerLedgerRoutes } from "./ledger/routes";
 import { registerMcpRoutes } from "./mcp/gateway";
 import { SystemClock } from "./platform/clock";
@@ -93,12 +95,14 @@ export function createApp(partialDeps: Partial<AppDeps> = {}): Hono<WebEnv> {
   });
 
   app.onError((error, c) => {
+    if (error instanceof ImportRollbackConflict) return c.json({ error: error.code, conflicts: error.conflicts }, 409);
     if (error instanceof AuthError) return c.json({ error: error.code }, error.status);
     return c.json({ error: "internal_error" }, 500);
   });
   registerIdentityRoutes(app, deps);
   registerOAuthRoutes(app, deps);
   registerLedgerRoutes(app, deps);
+  registerImportRoutes(app, deps);
   registerAttachmentRoutes(app, deps);
   registerMcpRoutes(app, deps);
 

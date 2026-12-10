@@ -1,3 +1,4 @@
+import { buildImportsPage, IMPORT_ERRORS } from "./imports";
 import { ATTACHMENT_ERRORS } from "./attachments";
 import {
   accountsPanel,
@@ -108,16 +109,17 @@ const errors = new Map(Object.entries({
   ...REIMBURSEMENT_ERRORS,
   ...ATTACHMENT_ERRORS,
   ...REVIEW_ERRORS,
+  ...IMPORT_ERRORS,
 }));
 const dateTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
 
 class ApiError extends Error {
-  constructor(readonly status: number, readonly code: string) {
+  constructor(readonly status: number, readonly code: string, readonly conflicts?: { type: string; id: string }[]) {
     super(errors.get(code) ?? "操作失败，请刷新页面或稍后重试。");
   }
 }
 
-type ActiveTab = "overview" | "review" | "reimbursements" | "settings";
+type ActiveTab = "overview" | "imports" | "review" | "reimbursements" | "settings";
 
 let me: Me | null = null;
 let selectedId: string | null = null;
@@ -135,7 +137,7 @@ async function api<T>(path: string, method = "GET", body?: object, idempotencyKe
   const response = await fetch(path, { method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   if (!response.ok) {
     const result = await response.json().catch(() => ({}));
-    throw new ApiError(response.status, result.error ?? "");
+    throw new ApiError(response.status, result.error ?? "", result.conflicts);
   }
   return response.status === 204 ? undefined as T : response.json();
 }
@@ -520,6 +522,7 @@ function renderHeaderChrome(view: Me) {
     ...([
       ["overview", "收支总览"],
       ["review", "待核对队列"],
+      ["imports", "导入审核"],
       ["reimbursements", "报销管理"],
       ["settings", "设置"],
     ] as const).map(([tab, label]) => {
@@ -625,6 +628,21 @@ async function renderOverview(view: Me) {
     },
   });
   content.replaceChildren(page);
+}
+
+async function renderImports(view: Me) {
+  const selected = view.spaces.find((space) => space.id === selectedId)
+    ?? view.spaces.find((space) => space.id === view.default_space_id) ?? view.spaces[0];
+  selectedId = selected?.id ?? null;
+  renderHeaderChrome(view);
+  if (!selected) {
+    content.replaceChildren(node("p", "当前账号暂无可用空间。", "muted"));
+    return;
+  }
+  content.replaceChildren(await buildImportsPage(api, view.spaces, selected.id, async (id) => {
+    selectedId = id;
+    await reload();
+  }, () => { syncReviewBadge(view, selected.id); }));
 }
 
 async function renderReview(view: Me) {
@@ -821,6 +839,8 @@ async function reload(message?: string) {
     if (me) {
       if (activeTab === "overview") {
         await renderOverview(me);
+      } else if (activeTab === "imports") {
+        await renderImports(me);
       } else if (activeTab === "review") {
         await renderReview(me);
       } else if (activeTab === "reimbursements") {
