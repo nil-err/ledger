@@ -1,5 +1,7 @@
 import { reset } from "cloudflare:test";
 import { afterEach, expect, it } from "vitest";
+import { completeIncomeAccount, recordIncome } from "../src/ledger/incomes";
+import { recordRefund } from "../src/ledger/refunds";
 import { resolveReviewItem } from "../src/ledger/review-queue";
 import { batchGuardStatement } from "../src/platform/d1";
 import { FakeExternalOAuth } from "./helpers/fake-external-oauth";
@@ -71,6 +73,190 @@ type Refund = { refund: Identified };
 type Income = { income: Identified };
 
 afterEach(async () => { await reset(); });
+
+it("upserts archived 0010 Categories in each direction without changing their IDs", async () => {
+  const app = await setup();
+  const name = "示例归档分类";
+  for (const direction of ["expense", "income"]) {
+    const { category } = await json<{ category: { id: string } }>(
+      await app.req("POST", "/categories", { name, direction, sort_order: 1 }), 201,
+    );
+    expect(await json(await app.req("PATCH", `/categories/${category.id}`, { is_archived: true }), 200))
+      .toMatchObject({ category: { is_archived: true } });
+    app.clock.advanceByMinutes(1);
+    expect(await app.call("manage_ledger_dictionaries", {
+      action: "create_category", name, direction, upsert: true, sort_order: 42,
+    })).toMatchObject({
+      category: { id: category.id, direction, sort_order: 42, is_archived: false, updated_at: app.clock.nowIso() },
+    });
+  }
+});
+
+it("excludes draft refunds from the Payment and Reimbursement review queue amounts", async () => {
+  const app = await setup();
+  const funding = await app.account("示例资金账户");
+  const purchase = await app.call<Purchase>("record_purchase", {
+    idempotency_key: "review-purchase", merchant_name: "示例商户", category_id: app.categoryId,
+    funding_account_id: funding, accounting_type: "reimbursable_advance", amount_cents: 100,
+  });
+  const itemId = purchase.items[0]!.id;
+  const { reimbursement } = await app.call<{ reimbursement: Identified }>("manage_reimbursement", {
+    action: "create", title: "示例报销", items: [{ order_item_id: itemId, claimed_base_cents: 80 }],
+  });
+  await app.call("manage_reimbursement", { action: "submit", reimbursement_id: reimbursement.id });
+  await app.call("manage_reimbursement", {
+    action: "record_payout", idempotency_key: "review-payout", reimbursement_id: reimbursement.id,
+    order_item_id: itemId, cash_payout_base_cents: 80,
+  });
+  await app.call("record_refund", { idempotency_key: "review-live-refund", order_item_id: itemId, amount_cents: 40 });
+  const now = app.clock.nowIso();
+  await app.db.batch([
+    app.db.prepare(`INSERT INTO import_batches (id, space_id, created_by_user_id, source_platform, filename, status, created_at)
+      VALUES ('demo-review-batch', ?, ?, 'demo_csv', 'demo.csv', 'draft', ?)`).bind(app.spaceId, app.owner.id, now),
+    app.db.prepare(`INSERT INTO refunds (id, space_id, order_item_id, currency, amount_cents, principal_base_cents,
+      base_amount_cents, fx_source, refunded_on, reconcile_status, import_batch_id, idempotency_key,
+      created_by_user_id, created_at, updated_at)
+      VALUES ('demo-draft-refund', ?, ?, 'CNY', 30, 30, 30, 'same_currency', '2026-06-16', 'draft_import',
+        'demo-review-batch', 'review-draft-refund', ?, ?, ?)`).bind(app.spaceId, itemId, app.owner.id, now, now),
+    app.db.prepare("UPDATE payments SET reconcile_status = 'needs_review' WHERE id = ?").bind(purchase.payment.id),
+  ]);
+  const queue = await json(await app.req("GET", "/review-queue"), 200);
+  expect(queue).toMatchObject({
+    payments: [{ payment_id: purchase.payment.id, items: [{
+      order_item_id: itemId, refunded_order_cents: 40, refunded_principal_base_cents: 40,
+    }] }],
+    reimbursements: [{ reimbursement_id: reimbursement.id, items: [{
+      order_item_id: itemId, refunded_principal_base_cents: 40, post_refund_base_cents: 60, max_claimable_base_cents: 60,
+    }] }],
+  });
+});
+
+it("rejects draft references at every purchase layer and rejects archived receipt accounts and Categories", async () => {
+  const app = await setup();
+  const funding = await app.account("示例入账账户");
+  const { account: channel } = await json<{ account: Identified }>(await app.req("POST", "/accounts", {
+    name: "示例支付渠道", account_kind: "payment_channel",
+  }), 201);
+  const purchase = await app.call<Purchase & { order: Identified }>("record_purchase", {
+    idempotency_key: "receipt-purchase", merchant_name: "示例商户", category_id: app.categoryId,
+    funding_account_id: funding, amount_cents: 100,
+  });
+  const itemId = purchase.items[0]!.id;
+  const receipt = { category_id: app.incomeCategoryId, counterparty_name: "示例对方", title: "示例收入", amount_cents: 25 };
+  const pending = await json<Income>(await app.req("POST", "/incomes", {
+    ...receipt, income_type: "real_income", idempotency_key: "review-pending-income",
+  }), 201);
+  const recovery = await json<Income>(await app.req("POST", "/incomes", {
+    ...receipt, income_type: "shared_recovery", idempotency_key: "review-pending-recovery", linked_order_item_id: itemId,
+  }), 201);
+  for (const [table, id] of [["order_items", itemId], ["orders", purchase.order.id], ["payments", purchase.payment.id]] as const) {
+    await app.db.prepare(`UPDATE ${table} SET reconcile_status = 'draft_import' WHERE id = ?`).bind(id).run();
+    expect(await json(await app.req("POST", "/incomes", { ...receipt, income_type: "shared_recovery",
+      idempotency_key: `draft-income-${table}`, linked_order_item_id: itemId, destination_account_id: funding,
+    }), 400)).toMatchObject({ error: "invalid_order_item_id" });
+    expect(await json(await app.req("POST", "/refunds", { idempotency_key: `draft-refund-${table}`,
+      candidate_order_item_id: itemId, amount_cents: 25,
+    }), 400)).toMatchObject({ error: "invalid_order_item_id" });
+    expect(await json(await app.req("POST", "/review-queue/resolve", { action: "complete_income_account",
+      income_id: recovery.income.id, destination_account_id: funding,
+    }), 400)).toMatchObject({ error: "invalid_order_item_id" });
+    await app.db.prepare(`UPDATE ${table} SET reconcile_status = 'reconciled' WHERE id = ?`).bind(id).run();
+  }
+  const complete = { action: "complete_income_account", income_id: pending.income.id, destination_account_id: funding };
+  await json(await app.req("PATCH", `/accounts/${funding}`, { is_archived: true }), 200);
+  for (const [path, input] of [
+    ["/incomes", { ...receipt, income_type: "real_income", idempotency_key: "inactive-funding-income", destination_account_id: funding }],
+    ["/refunds", { amount_cents: 25, idempotency_key: "inactive-funding-refund", destination_account_id: funding }],
+    ["/review-queue/resolve", complete],
+  ] as const) {
+    expect(await json(await app.req("POST", path, input), 400)).toMatchObject({ error: "invalid_funding_account_id" });
+  }
+  await json(await app.req("PATCH", `/accounts/${funding}`, { is_archived: false }), 200);
+  await json(await app.req("PATCH", `/accounts/${channel.id}`, { is_archived: true }), 200);
+  expect(await json(await app.req("POST", "/refunds", { amount_cents: 25, idempotency_key: "inactive-channel-refund",
+    channel_account_id: channel.id }), 400)).toMatchObject({ error: "invalid_channel_account_id" });
+  await json(await app.req("PATCH", `/categories/${app.incomeCategoryId}`, { is_archived: true }), 200);
+  expect(await json(await app.req("POST", "/incomes", { ...receipt, income_type: "real_income",
+    idempotency_key: "inactive-category-income", destination_account_id: funding }), 400)).toMatchObject({ error: "invalid_category_id" });
+  expect(await json(await app.req("POST", "/review-queue/resolve", complete), 400))
+    .toMatchObject({ error: "invalid_category_id" });
+  expect(await app.db.prepare("SELECT reconcile_status, version FROM incomes WHERE id = ?").bind(pending.income.id).first())
+    .toEqual({ reconcile_status: "needs_review", version: 1 });
+});
+
+it("rolls back Income and candidate Refund writes when references change after validation", async () => {
+  const app = await setup();
+  const funding = await app.account("示例入账账户");
+  const purchase = await app.call<Purchase & { order: Identified }>("record_purchase", {
+    idempotency_key: "race-reference-purchase", merchant_name: "示例商户", category_id: app.categoryId,
+    funding_account_id: funding, amount_cents: 100,
+  });
+  const receipt = { space_id: app.spaceId, category_id: app.incomeCategoryId, counterparty_name: "示例对方",
+    title: "示例收入", amount_cents: 25, income_type: "real_income" };
+  const pending = await json<Income>(await app.req("POST", "/incomes",
+    { ...receipt, idempotency_key: "race-pending-income" }), 201);
+  function actorWithConcurrentWrite(statement: D1PreparedStatement) {
+    let intervened = false;
+    const db = new Proxy(app.db, {
+      get(target, key) {
+        if (key === "batch") return async (statements: D1PreparedStatement[]) => {
+          if (!intervened) {
+            intervened = true;
+            await statement.run();
+          }
+          return target.batch(statements);
+        };
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    return { db, clock: app.clock, userId: app.owner.id, credentialNamespace: "web" as const,
+      credentialGuard: () => batchGuardStatement(db, "1") };
+  }
+
+  const categoryActor = actorWithConcurrentWrite(
+    app.db.prepare("UPDATE categories SET is_archived = 1 WHERE id = ?").bind(app.incomeCategoryId),
+  );
+  await expect(recordIncome(categoryActor, { ...receipt, idempotency_key: "race-write-income", destination_account_id: funding }))
+    .rejects.toMatchObject({ status: 409 });
+  await app.db.prepare("UPDATE categories SET is_archived = 0 WHERE id = ?").bind(app.incomeCategoryId).run();
+
+  const fundingActor = actorWithConcurrentWrite(app.db.prepare("UPDATE accounts SET is_archived = 1 WHERE id = ?").bind(funding));
+  await expect(completeIncomeAccount(fundingActor, app.spaceId, { income_id: pending.income.id, destination_account_id: funding }))
+    .rejects.toMatchObject({ status: 400, code: "invalid_funding_account_id" });
+  expect(await app.db.prepare("SELECT reconcile_status, version FROM incomes WHERE id = ?").bind(pending.income.id).first())
+    .toEqual({ reconcile_status: "needs_review", version: 1 });
+
+  const refundActor = actorWithConcurrentWrite(
+    app.db.prepare("UPDATE orders SET reconcile_status = 'draft_import' WHERE id = ?").bind(purchase.order.id),
+  );
+  await expect(recordRefund(refundActor, { space_id: app.spaceId, idempotency_key: "race-write-refund",
+    candidate_order_item_id: purchase.items[0]!.id, amount_cents: 25 }))
+    .rejects.toMatchObject({ status: 400, code: "invalid_order_item_id" });
+  expect(await app.db.prepare("SELECT COUNT(*) AS count FROM idempotency_records WHERE idempotency_key IN ('race-write-income', 'race-write-refund')")
+    .first("count")).toBe(0);
+  expect(await app.db.prepare("SELECT COUNT(*) AS count FROM refunds").first("count")).toBe(0);
+});
+
+it("uses the same expense-only filters for the balance summary and the Income ledger", async () => {
+  const app = await setup();
+  const funding = await app.account("示例资金账户");
+  await app.call("record_purchase", { idempotency_key: "filtered-purchase", merchant_name: "示例商户",
+    category_id: app.categoryId, funding_account_id: funding, settlement_role: "family_card",
+    detail_status: "summary_only", accounting_type: "asset_purchase", amount_cents: 30 });
+  await json(await app.req("POST", "/incomes", {
+    category_id: app.incomeCategoryId, idempotency_key: "filtered-income", income_type: "real_income",
+    counterparty_name: "示例对方", title: "示例收入", amount_cents: 100, destination_account_id: funding,
+  }), 201);
+  expect(await json(await app.req("GET", "/summary"), 200))
+    .toMatchObject({ total_income_base_cents: 100, total_net_expense_base_cents: 30, net_balance_base_cents: 70 });
+  for (const filter of ["settlement_role=family_card", "accounting_type=asset_purchase", "detail_status=summary_only"]) {
+    expect(await json(await app.req("GET", `/summary?${filter}`), 200))
+      .toMatchObject({ total_income_base_cents: 0, total_net_expense_base_cents: 30, net_balance_base_cents: -30 });
+    expect(await json(await app.req("GET", `/ledger?record_type=incomes&${filter}`), 200))
+      .toMatchObject({ total_count: 0, incomes: [] });
+  }
+});
 
 it("initializes directional categories, guards Beneficiary references and keeps investment principal outside income and expense", async () => {
   const app = await setup();

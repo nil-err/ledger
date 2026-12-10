@@ -767,9 +767,7 @@ export async function createCategory(
   const id = crypto.randomUUID();
   const nowIso = ctx.clock.nowIso();
 
-  const conflict = m1
-    ? "DO NOTHING"
-    : "DO UPDATE SET sort_order = excluded.sort_order, is_archived = 0, updated_at = excluded.updated_at";
+  const conflict = "DO UPDATE SET sort_order = excluded.sort_order, is_archived = 0, updated_at = excluded.updated_at";
   const insertSql = `INSERT INTO categories (
     id, space_id, level, parent_id, parent_level, name, sort_order, is_archived, created_at, updated_at${directionColumn}
   ) VALUES (?, ?, ?, ?, 1, ?, ?, 0, ?, ?${m1 ? ", ?" : ""})

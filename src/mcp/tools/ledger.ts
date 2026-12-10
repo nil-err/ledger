@@ -156,7 +156,7 @@ export const manageLedgerDictionariesTool: McpToolDefinition = {
     "list includes archived entries by default and can filter Accounts by account_kind. " +
     "create_account requires name and account_kind, plus funding_subtype for a Funding Account. Currency defaults to the Space Base Currency. " +
     "Only credit_card Funding Accounts accept billing_day and due_day. Funding Account balance snapshots use signed minor units and a UTC timestamp. " +
-    "create_category requires name and a same-direction level-1 parent_id for level 2. Default direction is expense. Set upsert to reuse a matching Category. " +
+    "create_category requires name and a same-direction level-1 parent_id for level 2. Default direction is expense. Set upsert to update sort_order and unarchive a matching Category. " +
     "create_beneficiary requires name and accepts linked_user_id and default_category_id. Updates, archive/unarchive and deletes require the applicable ID. seed_default_categories restores defaults.",
   requiredScope: (args) => (args.action === "list" ? "ledger:read" : "ledger:write"),
   inputSchema: {

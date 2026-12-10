@@ -582,8 +582,8 @@ export async function recordRefund(ctx: ActorContext, input: Record<string, unkn
         actorUserId: userId, credentialNamespace: ctx.credentialNamespace, canonicalPayload,
         async verifyAccess() { await resolveActiveSpace(db, userId, space.id); },
         async prepareCommit({ insertIdempotencyStatement, pruneExpiredIdempotencyStatement }) {
-          if (m1) await checkBillReferences(db, space.id, {
-            channelId: metadata.channel_account_id, fundingId: metadata.destination_account_id, itemId: candidateId,
+          if (m1 && orderItemId) await checkBillReferences(db, space.id, {
+            channelId: metadata.channel_account_id, fundingId: metadata.destination_account_id,
           });
           const plan = orderItemId
             ? await planMatchedRefund(ctx, space, { orderItemId, refundAmount, suppliedBase, fxRatio, suppliedDate,
@@ -609,6 +609,9 @@ async function planOrphanRefund(
   explicitCurrency: string | null, key: string, token: string, guardFailure: AuthError,
 ) {
   const { db, clock, userId } = ctx;
+  const referenceGuards = await checkBillReferences(db, space.id, {
+    channelId: metadata.channel_account_id, fundingId: metadata.destination_account_id, itemId: candidateId,
+  }, "active");
   const now = clock.now();
   const nowIso = normalizeUtcTimestamp(now);
   const currency = explicitCurrency ?? space.base_currency;
@@ -627,6 +630,7 @@ async function planOrphanRefund(
     guardFailure,
     statements: [
       ctx.credentialGuard(), spaceWriteGuard(db, space.id, userId),
+      ...referenceGuards,
       batchGuardStatement(db, "EXISTS (SELECT 1 FROM spaces WHERE id = ? AND base_currency = ? AND timezone = ?)",
         [space.id, space.base_currency, space.timezone]),
       db.prepare(`INSERT INTO refunds (space_id, ${Object.keys(refund).join(", ")}, external_refund_no,

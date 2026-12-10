@@ -911,6 +911,9 @@ function orphanRefundWhere(spaceId: string, filters: FilterConditions) {
 }
 
 function incomeSummaryWhere(space: ActiveSpace, filters: FilterConditions) {
+  if (filters.accountingType || filters.settlementRole || filters.detailStatus) {
+    return { sql: "0", bindings: [] };
+  }
   return incomeWhere(space, {
     from_on: filters.dateFrom ?? undefined, to_on: filters.dateTo ?? undefined,
     beneficiary_id: filters.beneficiaryId, category_id: filters.categoryId,
@@ -931,7 +934,6 @@ async function queryReceipts(
   const incomeFilter = incomeSummaryWhere(space, filters);
   const where = income ? { sql: incomeFilter.sql, params: incomeFilter.bindings } : orphanRefundWhere(space.id, filters);
   const clauses = [where.sql];
-  if (income && (filters.accountingType || filters.settlementRole || filters.detailStatus)) clauses.push("0");
   if (filters.excludeNeedsReview || filters.reconcileStatus === "reconciled") clauses.push(`${alias}.reconcile_status = 'reconciled'`);
   if (filters.reconcileStatus === "needs_review") clauses.push(`${alias}.reconcile_status = 'needs_review'`);
   if (filters.search) {

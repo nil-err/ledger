@@ -113,7 +113,9 @@ export async function recordIncome(ctx: ActorContext, input: Record<string, unkn
         const itemId = optionalText(input.linked_order_item_id, "linked_order_item_id");
         const recipientId = optionalText(input.recipient_user_id, "recipient_user_id") ?? userId;
         if (itemId && incomeType !== "shared_recovery") throw new AuthError(400, "invalid_linked_order_item_id");
-        await checkBillReferences(db, space.id, { categoryId, direction: "income", channelId, fundingId, beneficiaryId, itemId });
+        const referenceGuards = await checkBillReferences(db, space.id, {
+          categoryId, direction: "income", channelId, fundingId, beneficiaryId, itemId,
+        }, "active");
         if (!await db.prepare("SELECT 1 FROM space_members WHERE space_id = ? AND user_id = ?")
           .bind(space.id, recipientId).first()) throw new AuthError(400, "invalid_recipient_user_id");
 
@@ -147,6 +149,7 @@ export async function recordIncome(ctx: ActorContext, input: Record<string, unkn
           statements: [
             ctx.credentialGuard(),
             spaceWriteGuard(db, space.id, userId),
+            ...referenceGuards,
             batchGuardStatement(db, `EXISTS (SELECT 1 FROM spaces WHERE id = ? AND base_currency = ? AND timezone = ?)
               AND EXISTS (SELECT 1 FROM space_members WHERE space_id = ? AND user_id = ?)`,
             [space.id, space.base_currency, space.timezone, space.id, recipientId]),
@@ -259,17 +262,25 @@ export async function completeIncomeAccount(
   const conflict = new AuthError(409, "income_write_conflict");
   try {
     const { value } = await runWithOptimisticLockRetry(async ({ attemptToken }) => {
-      const row = await db.prepare("SELECT category_id, beneficiary_id, reconcile_note, reconcile_status, version FROM incomes WHERE space_id = ? AND id = ?")
-        .bind(space.id, id).first<IncomeRow & { reconcile_note: string | null }>();
+      const row = await db.prepare(`SELECT category_id, beneficiary_id, channel_account_id, linked_order_item_id,
+        reconcile_note, reconcile_status, version FROM incomes WHERE space_id = ? AND id = ?`)
+        .bind(space.id, id).first<Pick<IncomeRow, "category_id" | "beneficiary_id" | "reconcile_status" | "version"> & {
+          channel_account_id: string | null;
+          linked_order_item_id: string | null;
+          reconcile_note: string | null;
+        }>();
       if (!row) throw new AuthError(404, "income_not_found");
       if ((expectedVersion && row.version !== expectedVersion) || row.reconcile_status !== "needs_review") throw conflict;
       const categoryId = input.category_id === undefined ? row.category_id : readText(input.category_id, "category_id");
       const beneficiaryId = input.beneficiary_id === undefined ? row.beneficiary_id : optionalText(input.beneficiary_id, "beneficiary_id");
       const note = input.reconcile_note === undefined ? row.reconcile_note : optionalText(input.reconcile_note, "reconcile_note", 500);
-      await checkBillReferences(db, space.id, { categoryId, direction: "income", beneficiaryId, fundingId });
+      const referenceGuards = await checkBillReferences(db, space.id, {
+        categoryId, direction: "income", beneficiaryId, fundingId, channelId: row.channel_account_id, itemId: row.linked_order_item_id,
+      }, "active");
       const now = ctx.clock.nowIso();
       await guardedBatch(db, [
         ctx.credentialGuard(), spaceWriteGuard(db, space.id, userId),
+        ...referenceGuards,
         db.prepare(`UPDATE incomes SET destination_account_id = ?, category_id = ?, beneficiary_id = ?, reconcile_note = ?,
           reconcile_status = 'reconciled', version = version + 1, last_write_token = ?, manually_edited_at = ?, updated_at = ?
           WHERE space_id = ? AND id = ? AND version = ? AND reconcile_status = 'needs_review'`)

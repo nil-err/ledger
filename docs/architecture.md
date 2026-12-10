@@ -1944,7 +1944,7 @@ Workers D1 binding 拒绝应用层发送 `BEGIN` / `COMMIT` / `ROLLBACK`，仅�
    - **首次并发冲突重读**：两路并发首次请求同键竞态时，后到者捕获 `UNIQUE(space_id, scope, idempotency_key)` 冲突后重读已提交的 `idempotency_records`，校验主体与 `request_hash`（一致返回原结果，不一致返 `409`）。
    - **保留期与草稿撤销清理**：默认 7 天滚动过期清理（`expires_at`）；属于某 `draft` `import_batch_id` 的幂等记录在草稿撤销同批一并删除，避免撤销后重新导入返回已删实体。
 2. **显式完整 `ON CONFLICT` 契约**：
-   - 分类（M1 升级后）：`ON CONFLICT(space_id, direction, COALESCE(parent_id, ''), name) DO NOTHING`（M1 之前基线为 `ON CONFLICT(space_id, COALESCE(parent_id, ''), name)`）。
+   - 分类（M1 升级后）：冲突目标为 `ON CONFLICT(space_id, direction, COALESCE(parent_id, ''), name)`（M1 之前基线为 `ON CONFLICT(space_id, COALESCE(parent_id, ''), name)`）。默认分类播种使用 `DO NOTHING`。创建分类传入 `upsert: true` 时更新排序与修改时间，并解除归档。
    - 带外部单号支付：`ON CONFLICT(space_id, COALESCE(channel_account_id, ''), external_payment_no) WHERE external_payment_no IS NOT NULL DO UPDATE SET updated_at = excluded.updated_at RETURNING id`（原地复用 `payment.id`；空渠道查询统一用 `COALESCE(channel_account_id, '') = COALESCE(?, '')`）。
    - 带外部单号收入：`ON CONFLICT(space_id, COALESCE(channel_account_id, ''), external_income_no) WHERE external_income_no IS NOT NULL DO NOTHING`。
    - 原始账单行去重（M2）：`ON CONFLICT(space_id, source_platform, source_row_key) DO NOTHING`。

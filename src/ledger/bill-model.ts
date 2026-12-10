@@ -1,4 +1,5 @@
 import { AuthError } from "../auth/identity";
+import { batchGuardStatement } from "../platform/d1";
 
 export const CATEGORY_DIRECTIONS = ["expense", "income"] as const;
 export const SETTLEMENT_ROLES = ["self", "family_card", "proxy_pay"] as const;
@@ -40,17 +41,32 @@ export async function checkBillReferences(
     fundingId?: string | null;
     itemId?: string | null;
   },
-): Promise<void> {
+  mode: "existing" | "active" = "existing",
+): Promise<D1PreparedStatement[]> {
+  const active = mode === "active" ? " AND ref.is_archived = 0" : "";
+  const itemSource = `order_items ref
+    JOIN orders o ON o.space_id = ref.space_id AND o.id = ref.order_id
+    JOIN payments p ON p.space_id = o.space_id AND p.id = o.payment_id`;
+  const posted = ` AND ref.reconcile_status != 'draft_import'
+    AND o.reconcile_status != 'draft_import' AND p.reconcile_status != 'draft_import'`;
   const checks = [
-    [refs.categoryId, "categories", "direction", refs.direction, "invalid_category_id"],
-    [refs.beneficiaryId, "beneficiaries", null, null, "invalid_beneficiary_id"],
-    [refs.channelId, "accounts", "account_kind", "payment_channel", "invalid_channel_account_id"],
-    [refs.fundingId, "accounts", "account_kind", "funding_account", "invalid_funding_account_id"],
-    [refs.itemId, "order_items", null, null, "invalid_order_item_id"],
+    [refs.categoryId, "categories ref", ` AND ref.direction = ?${active}`, [refs.direction], "invalid_category_id"],
+    [refs.beneficiaryId, "beneficiaries ref", "", [], "invalid_beneficiary_id"],
+    [refs.channelId, "accounts ref", ` AND ref.account_kind = 'payment_channel'${active}`, [], "invalid_channel_account_id"],
+    [refs.fundingId, "accounts ref", ` AND ref.account_kind = 'funding_account'${active}`, [], "invalid_funding_account_id"],
+    [refs.itemId, itemSource, posted, [], "invalid_order_item_id"],
   ] as const;
-  await Promise.all(checks.map(async ([id, table, column, expected, error]) => {
-    if (!id) return;
-    const stmt = db.prepare(`SELECT 1 FROM ${table} WHERE space_id = ? AND id = ?${column ? ` AND ${column} = ?` : ""}`);
-    if (!await stmt.bind(spaceId, id, ...(column ? [expected] : [])).first()) throw new AuthError(400, error);
+  const references = checks.flatMap(([id, source, condition, values, error]) => id ? [{
+    sql: `SELECT 1 FROM ${source} WHERE ref.space_id = ? AND ref.id = ?${condition}`,
+    bindings: [spaceId, id, ...values],
+    error,
+  }] : []);
+  await Promise.all(references.map(async ({ sql, bindings, error }) => {
+    if (!await db.prepare(sql).bind(...bindings).first()) throw new AuthError(400, error);
   }));
+  if (mode !== "active" || references.length === 0) return [];
+
+  // Reuse the preflight predicates so archive or import transitions cannot race the write.
+  return [batchGuardStatement(db, references.map(({ sql }) => `EXISTS (${sql})`).join(" AND "),
+    references.flatMap(({ bindings }) => bindings))];
 }

@@ -626,6 +626,7 @@ async function loadPaymentOrdersAndItems(
   db: D1Database,
   spaceId: string,
   paymentIds: readonly string[],
+  m1: boolean,
 ): Promise<{
   ordersByPayment: Map<string, PaymentOrderDbRow[]>;
   itemsByPayment: Map<string, PaymentOrderItemDbRow[]>;
@@ -686,7 +687,7 @@ async function loadPaymentOrdersAndItems(
                SUM(amount_cents) AS refunded_order_cents,
                SUM(principal_base_cents) AS refunded_principal_base_cents
              FROM refunds
-             WHERE space_id = ?
+             WHERE space_id = ? ${m1 ? "AND reconcile_status != 'draft_import'" : ""}
              GROUP BY order_item_id
            ) rf ON rf.order_item_id = oi.id
            WHERE oi.space_id = ?
@@ -817,6 +818,7 @@ async function loadReimbursementReviewAlerts(
   db: D1Database,
   spaceId: string,
   baseCurrency: string,
+  m1: boolean,
 ): Promise<ReviewQueueReimbursement[]> {
   if (!(await hasReimbursementsTable(db))) {
     return [];
@@ -876,7 +878,7 @@ async function loadReimbursementReviewAlerts(
            LEFT JOIN (
              SELECT order_item_id, SUM(principal_base_cents) AS refunded_principal_base_cents
              FROM refunds
-             WHERE space_id = ?
+             WHERE space_id = ? ${m1 ? "AND reconcile_status != 'draft_import'" : ""}
              GROUP BY order_item_id
            ) rf ON rf.order_item_id = ri.order_item_id
            WHERE ri.space_id = ? AND ri.reimbursement_id IN (${slots})
@@ -1182,7 +1184,7 @@ export async function listReviewQueue(
           .all<PaymentHeadDbRow>()
       : Promise.resolve({ results: [] as PaymentHeadDbRow[] }),
     includeReimbursements
-      ? loadReimbursementReviewAlerts(ctx.db, space.id, space.base_currency)
+      ? loadReimbursementReviewAlerts(ctx.db, space.id, space.base_currency, m1)
       : Promise.resolve([] as ReviewQueueReimbursement[]),
     m1 && (filterType === null || filterType === "refunds")
       ? ctx.db.prepare(`${ORPHAN_REFUND_SELECT} WHERE r.space_id = ? AND r.match_status != 'matched'
@@ -1247,6 +1249,7 @@ export async function listReviewQueue(
     ctx.db,
     space.id,
     paymentIdsToInspect,
+    m1,
   );
 
   const metricsByPaymentId = new Map<string, ReturnType<typeof buildPaymentBalanceMetrics>>();
@@ -2295,7 +2298,7 @@ async function completePaymentFunding(ctx: ActorContext, requestedSpaceId: unkno
         AND account_kind = 'funding_account' AND id IN (${accountIds.map(() => "?").join(",")})`)
         .bind(space.id, ...accountIds).first<number>("count");
       if (usable !== accountIds.length) throw new AuthError(400, "invalid_funding_account_id");
-      const { ordersByPayment, itemsByPayment } = await loadPaymentOrdersAndItems(db, space.id, [id]);
+      const { ordersByPayment, itemsByPayment } = await loadPaymentOrdersAndItems(db, space.id, [id], true);
       const orders = ordersByPayment.get(id) ?? [];
       const items = itemsByPayment.get(id) ?? [];
       const metrics = buildPaymentBalanceMetrics(row, orders, items);
