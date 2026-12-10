@@ -1,8 +1,10 @@
+import { hasReconciliableFunding, paymentFundingGuard } from "./payment-legs";
+import { assertKeys, checkBillReferences, hasBillModel } from "./bill-model";
 import { AuthError, guardedBatch } from "../auth/identity";
 import { spaceWriteGuard } from "../auth/spaces";
 import { formatDateInTimeZone, isValidCalendarDate, normalizeUtcTimestamp } from "../platform/clock";
 import { batchGuardStatement, OptimisticLockConflictError, runWithOptimisticLockRetry } from "../platform/d1";
-import { parseCurrency, resolveActiveSpace, type ActorContext } from "./dictionaries";
+import { parseCurrency, resolveActiveSpace, type ActorContext, type ActiveSpace } from "./dictionaries";
 import { executeIdempotentCommand, parseIdempotencyKey } from "./idempotency";
 import {
   hasReimbursementsTable,
@@ -13,6 +15,7 @@ import {
   calculateRefundPrincipalBase,
   computePaymentReconcileStatus,
   roundHalfUp,
+  resolveReceiptFx,
   safeMinorUnits,
   safeSignedMinorUnits,
   type Ratio,
@@ -31,6 +34,11 @@ export const refundInputSchema = {
     space_id: { type: "string" },
     idempotency_key: { type: "string" },
     order_item_id: { type: "string" },
+    candidate_order_item_id: { type: "string" },
+    channel_account_id: { type: "string" },
+    destination_account_id: { type: "string" },
+    counterparty_name: { type: "string" },
+    original_external_order_no: { type: "string" },
     currency: { type: "string" },
     amount_cents: { type: "integer" },
     base_amount_cents: { type: "integer" },
@@ -40,7 +48,7 @@ export const refundInputSchema = {
     external_refund_no: { type: "string" },
     note: { type: "string" },
   },
-  required: ["idempotency_key", "order_item_id", "amount_cents"],
+  required: ["idempotency_key", "amount_cents"],
   additionalProperties: false,
 };
 
@@ -68,6 +76,7 @@ interface RefundTargetRow {
   refund_basis_anchor_order_cents: number;
   refund_basis_anchor_base_cents: number;
   allocation_frozen: number;
+  order_reconcile_status: "reconciled" | "needs_review" | "draft_import";
   item_reconcile_status: "reconciled" | "needs_review" | "draft_import";
   order_currency: string;
   payment_id: string;
@@ -164,7 +173,7 @@ function errorMessageOf(error: unknown): string {
 
 function isRefundExternalUniqueError(error: unknown): boolean {
   const msg = errorMessageOf(error);
-  return msg.includes("UNIQUE constraint failed") && msg.includes("external_refund_no");
+  return msg.includes("UNIQUE constraint failed") && (msg.includes("external_refund_no") || msg.includes("uq_refunds_unmatched_external_no"));
 }
 
 async function loadRefundTarget(
@@ -184,6 +193,7 @@ async function loadRefundTarget(
        oi.allocation_frozen,
        oi.reconcile_status AS item_reconcile_status,
        o.currency AS order_currency,
+       o.reconcile_status AS order_reconcile_status,
        p.id AS payment_id,
        p.currency AS payment_currency,
        p.amount_cents AS payment_amount_cents,
@@ -203,13 +213,14 @@ async function loadRefundSums(
   db: D1Database,
   spaceId: string,
   orderItemId: string,
+  m1: boolean,
 ): Promise<{ refundedOrder: bigint; refundedPrincipalBase: bigint }> {
   const row = await db.prepare(
     `SELECT
        COALESCE(SUM(amount_cents), 0) AS refunded_order_cents,
        COALESCE(SUM(principal_base_cents), 0) AS refunded_principal_base_cents
      FROM refunds
-     WHERE space_id = ? AND order_item_id = ?`,
+     WHERE space_id = ? AND order_item_id = ?${m1 ? " AND reconcile_status != 'draft_import'" : ""}`,
   ).bind(spaceId, orderItemId).first<RefundSumsRow>();
   return {
     refundedOrder: BigInt(row?.refunded_order_cents ?? 0),
@@ -247,254 +258,464 @@ export type RefundResult = {
     fx_source: "same_currency" | "actual_settlement" | "manual_ratio";
     refunded_on: string;
     created_at: string;
+    match_status?: "matched";
+    reconcile_status?: "reconciled";
+    version?: number;
   };
   affected_reimbursements: readonly AffectedReimbursementSummary[];
 };
 
+type RefundMetadata = {
+  channel_account_id: string | null;
+  destination_account_id: string | null;
+  counterparty_name: string | null;
+  original_external_order_no: string | null;
+};
+
+function refundMetadata(input: Record<string, unknown>): RefundMetadata {
+  return {
+    channel_account_id: readOptionalText(input.channel_account_id, "channel_account_id"),
+    destination_account_id: readOptionalText(input.destination_account_id, "destination_account_id"),
+    counterparty_name: readOptionalText(input.counterparty_name, "counterparty_name", 200),
+    original_external_order_no: readOptionalText(input.original_external_order_no, "original_external_order_no"),
+  };
+}
+
+function lockBaseCurrency(db: D1Database, spaceId: string, nowIso: string) {
+  return db.prepare("UPDATE spaces SET base_currency_locked = 1, updated_at = ? WHERE id = ? AND base_currency_locked = 0")
+    .bind(nowIso, spaceId);
+}
+
+interface OrphanRefundRow extends RefundMetadata {
+  id: string;
+  order_item_id: null;
+  candidate_order_item_id: string | null;
+  match_status: "unmatched" | "candidate" | "matched";
+  reconcile_status: "needs_review" | "reconciled" | "draft_import";
+  version: number;
+  currency: string;
+  amount_cents: number;
+  base_amount_cents: number;
+  fx_rate_num: number | null;
+  fx_rate_den: number | null;
+  fx_source: "same_currency" | "actual_settlement" | "manual_ratio";
+  refunded_on: string;
+  created_at: string;
+  external_refund_no: string | null;
+}
+
+export const ORPHAN_REFUND_SELECT = `SELECT r.id, r.space_id, r.order_item_id, r.candidate_order_item_id,
+  r.match_status, r.reconcile_status, r.reconcile_note, r.version, r.currency, r.amount_cents, r.base_amount_cents,
+  r.principal_base_cents, r.fx_gain_loss_base_cents, r.fx_rate_num, r.fx_rate_den, r.fx_source, r.refunded_on,
+  r.created_at, r.external_refund_no, r.original_external_order_no, r.counterparty_name, r.channel_account_id,
+  r.destination_account_id, r.note, oi.title AS candidate_title, o.merchant_name AS candidate_merchant_name,
+  o.currency AS candidate_currency, oi.allocated_order_cents AS candidate_allocated_order_cents
+  FROM refunds r LEFT JOIN order_items oi ON oi.space_id = r.space_id AND oi.id = r.candidate_order_item_id
+  LEFT JOIN orders o ON o.space_id = oi.space_id AND o.id = oi.order_id`;
+
+type MatchedRefundInput = {
+  orderItemId: string;
+  refundAmount: bigint;
+  suppliedBase: bigint | null;
+  fxRatio: Ratio | null;
+  suppliedDate: string | null;
+  externalRefundNo: string | null;
+  note: string | null;
+  explicitCurrency: string | null;
+  idempotencyKey: string | null;
+  metadata: RefundMetadata;
+};
+
+async function planMatchedRefund(
+  ctx: ActorContext,
+  space: ActiveSpace,
+  input: MatchedRefundInput,
+  attemptToken: string,
+  retryConflict: AuthError,
+  m1: boolean,
+  existing?: OrphanRefundRow,
+) {
+  const { db, clock, userId } = ctx;
+  const { orderItemId, refundAmount, suppliedBase, fxRatio, suppliedDate,
+    externalRefundNo, note, explicitCurrency, idempotencyKey, metadata } = input;
+  const target = await loadRefundTarget(db, space.id, orderItemId);
+  if (!target) {
+    throw new AuthError(404, "order_item_not_found");
+  }
+  if (target.item_reconcile_status === "draft_import" || target.order_reconcile_status === "draft_import" ||
+    target.payment_reconcile_status === "draft_import") {
+    throw new AuthError(409, "order_item_not_refundable");
+  }
+
+  const refundCurrency = explicitCurrency ?? target.order_currency;
+  if (refundCurrency !== target.order_currency) {
+    throw new AuthError(400, "refund_currency_mismatch");
+  }
+
+  if (externalRefundNo !== null) {
+    const dup = await db.prepare(
+      `SELECT 1 FROM refunds WHERE space_id = ? AND order_item_id = ? AND external_refund_no = ?`,
+    ).bind(space.id, orderItemId, externalRefundNo).first();
+    if (dup) throw new AuthError(409, "external_refund_already_recorded");
+  }
+
+  const { refundedOrder: cPrev, refundedPrincipalBase: pPrev } = await loadRefundSums(
+    db,
+    space.id,
+    orderItemId,
+    m1,
+  );
+
+  const allocatedOrder = BigInt(target.allocated_order_cents);
+  const allocatedBase = BigInt(target.allocated_base_cents);
+  const anchorOrder = BigInt(target.refund_basis_anchor_order_cents);
+  const anchorBase = BigInt(target.refund_basis_anchor_base_cents);
+
+  const cCurr = cPrev + refundAmount;
+  if (cCurr > allocatedOrder) {
+    throw new AuthError(409, "refund_exceeds_allocated_order");
+  }
+
+  const principalBase = calculateRefundPrincipalBase({
+    allocatedOrder,
+    allocatedBase,
+    anchorOrder,
+    anchorBase,
+    previousRefundedOrder: cPrev,
+    previousRefundedPrincipalBase: pPrev,
+    refundOrderAmount: refundAmount,
+  });
+  safeMinorUnits(principalBase);
+
+  const sameCurrency = refundCurrency === space.base_currency;
+  if (!existing && sameCurrency && (fxRatio !== null || (suppliedBase !== null && suppliedBase !== refundAmount))) {
+    throw new AuthError(400, "invalid_fx_conversion");
+  }
+  if (!sameCurrency && suppliedBase === null && fxRatio === null) {
+    throw new AuthError(400, "invalid_fx_conversion");
+  }
+
+  const appliedRatio = suppliedBase === null ? fxRatio : null;
+  const actualBase = existing ? BigInt(existing.base_amount_cents) : sameCurrency
+    ? refundAmount
+    : appliedRatio
+      ? roundHalfUp(refundAmount, appliedRatio)
+      : suppliedBase!;
+  safeMinorUnits(actualBase);
+
+  const fxSource = existing?.fx_source ?? (sameCurrency
+    ? "same_currency"
+    : suppliedBase !== null
+      ? "actual_settlement"
+      : "manual_ratio");
+  const fxGainLossBase = actualBase - principalBase;
+  const fxGainLossNum = safeSignedMinorUnits(fxGainLossBase);
+
+  const now = clock.now();
+  const nowIso = normalizeUtcTimestamp(now);
+  const refundedOn = suppliedDate ?? formatDateInTimeZone(now, space.timezone);
+  const refundId = existing?.id ?? crypto.randomUUID();
+  const createdAt = existing?.created_at ?? nowIso;
+  const nextPaymentVersion = target.payment_version + 1;
+  const pCurr = pPrev + principalBase;
+  const nextPostRefundBase = allocatedBase - pCurr;
+  const reimbPlan = (await hasReimbursementsTable(db))
+    ? await planOrderItemReimbursementImpact(db, {
+        spaceId: space.id,
+        orderItemId: target.item_id,
+        nextPostRefundBase,
+        attemptToken,
+        nowIso,
+      })
+    : null;
+
+  // Only sanitized stable business fields are persisted in idempotency_records.
+  const result: RefundResult = {
+    space_id: space.id,
+    payment_id: target.payment_id,
+    payment_version: nextPaymentVersion,
+    order_id: target.order_id,
+    order_item: {
+      id: target.item_id,
+      allocation_frozen: true,
+      allocated_order_cents: target.allocated_order_cents,
+      allocated_base_cents: target.allocated_base_cents,
+      refund_basis_anchor_order_cents: target.refund_basis_anchor_order_cents,
+      refund_basis_anchor_base_cents: target.refund_basis_anchor_base_cents,
+      cumulative_refunded_order_cents: safeMinorUnits(cCurr),
+      cumulative_refunded_principal_base_cents: safeMinorUnits(pCurr),
+      remaining_refundable_order_cents: safeMinorUnits(allocatedOrder - cCurr),
+    },
+    refund: {
+      id: refundId,
+      order_item_id: target.item_id,
+      currency: refundCurrency,
+      base_currency: space.base_currency,
+      amount_cents: safeMinorUnits(refundAmount),
+      principal_base_cents: safeMinorUnits(principalBase),
+      base_amount_cents: safeMinorUnits(actualBase),
+      fx_gain_loss_base_cents: fxGainLossNum,
+      fx_rate_num: existing ? existing.fx_rate_num : appliedRatio ? Number(appliedRatio.num) : null,
+      fx_rate_den: existing ? existing.fx_rate_den : appliedRatio ? Number(appliedRatio.den) : null,
+      fx_source: fxSource,
+      refunded_on: refundedOn,
+      created_at: createdAt,
+      ...(m1 ? { match_status: "matched" as const, reconcile_status: "reconciled" as const,
+        version: (existing?.version ?? 0) + 1 } : {}),
+    },
+    affected_reimbursements: reimbPlan ? reimbPlan.affectedReimbursements : [],
+  };
+
+  return {
+    resourceId: refundId,
+    result,
+    guardFailure: retryConflict,
+    statements: [
+      ctx.credentialGuard(),
+      spaceWriteGuard(db, space.id, userId),
+      batchGuardStatement(
+        db,
+        `EXISTS (SELECT 1 FROM spaces WHERE id = ? AND base_currency = ? AND timezone = ?)`,
+        [space.id, space.base_currency, space.timezone],
+      ),
+      db.prepare(
+        `UPDATE payments
+         SET version = version + 1,
+             last_write_token = ?,
+             updated_at = ?
+         WHERE space_id = ? AND id = ? AND version = ? AND reconcile_status != 'draft_import'`,
+      ).bind(attemptToken, nowIso, space.id, target.payment_id, target.payment_version),
+      ...(existing ? [db.prepare(`UPDATE refunds SET version = version + 1, last_write_token = ?, updated_at = ?
+        WHERE space_id = ? AND id = ? AND version = ? AND match_status != 'matched' AND reconcile_status != 'draft_import'`)
+        .bind(attemptToken, nowIso, space.id, existing.id, existing.version)] : []),
+      ...(reimbPlan ? reimbPlan.lockStatements : []),
+      batchGuardStatement(
+        db,
+        `EXISTS (
+           SELECT 1 FROM payments
+           WHERE space_id = ? AND id = ? AND version = ? AND last_write_token = ?
+         )
+         AND EXISTS (
+           SELECT 1 FROM order_items
+           WHERE space_id = ? AND id = ? AND order_id = ?
+             AND allocated_order_cents = ?
+             AND allocated_base_cents = ?
+             AND refund_basis_anchor_order_cents = ?
+             AND refund_basis_anchor_base_cents = ?
+             AND reconcile_status != 'draft_import'
+         )
+         AND COALESCE((SELECT SUM(amount_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?${m1 ? " AND reconcile_status != 'draft_import'" : ""}), 0) = ?
+         AND COALESCE((SELECT SUM(principal_base_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?${m1 ? " AND reconcile_status != 'draft_import'" : ""}), 0) = ?`,
+        [
+          space.id, target.payment_id, nextPaymentVersion, attemptToken,
+          space.id, target.item_id, target.order_id,
+          target.allocated_order_cents, target.allocated_base_cents,
+          target.refund_basis_anchor_order_cents, target.refund_basis_anchor_base_cents,
+          space.id, target.item_id, safeMinorUnits(cPrev),
+          space.id, target.item_id, safeMinorUnits(pPrev),
+        ],
+      ),
+      ...(reimbPlan ? reimbPlan.guardStatements : []),
+      ...(existing ? [
+        batchGuardStatement(db, "EXISTS (SELECT 1 FROM refunds WHERE space_id = ? AND id = ? AND last_write_token = ?)",
+          [space.id, refundId, attemptToken]),
+        db.prepare(`UPDATE refunds SET match_status = 'matched', order_item_id = ?, candidate_order_item_id = NULL,
+          reconcile_status = 'reconciled', principal_base_cents = ?, fx_gain_loss_base_cents = ?, manually_edited_at = ?
+          WHERE space_id = ? AND id = ? AND last_write_token = ?`)
+          .bind(target.item_id, result.refund.principal_base_cents, result.refund.fx_gain_loss_base_cents,
+            nowIso, space.id, refundId, attemptToken),
+      ] : [db.prepare(
+        `INSERT INTO refunds (
+           id, space_id, order_item_id, currency, amount_cents, principal_base_cents,
+           base_amount_cents, fx_gain_loss_base_cents, fx_rate_num, fx_rate_den, fx_source,
+           refunded_on, external_refund_no, idempotency_key, note, created_by_user_id, created_at
+           ${m1 ? ", channel_account_id, destination_account_id, counterparty_name, original_external_order_no, last_write_token, updated_at" : ""}
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${m1 ? ", ?, ?, ?, ?, ?, ?" : ""})`,
+      ).bind(
+        refundId, space.id, target.item_id, refundCurrency,
+        result.refund.amount_cents, result.refund.principal_base_cents,
+        result.refund.base_amount_cents, result.refund.fx_gain_loss_base_cents,
+        result.refund.fx_rate_num, result.refund.fx_rate_den, result.refund.fx_source,
+        refundedOn, externalRefundNo, idempotencyKey, note, userId, nowIso,
+        ...(m1 ? [metadata.channel_account_id, metadata.destination_account_id, metadata.counterparty_name,
+          metadata.original_external_order_no, attemptToken, nowIso] : []),
+      )]),
+      db.prepare(
+        `UPDATE order_items
+         SET allocation_frozen = 1,
+             version = version + 1,
+             updated_at = ?
+         WHERE space_id = ? AND id = ?`,
+      ).bind(nowIso, space.id, target.item_id),
+      ...(reimbPlan ? reimbPlan.mutationStatements : []),
+      ...(m1 ? [lockBaseCurrency(db, space.id, nowIso)] : []),
+    ],
+  };
+}
+
 export async function recordRefund(ctx: ActorContext, input: Record<string, unknown>) {
   validateFields(input, refundInputSchema.properties);
   const idempotencyKey = parseIdempotencyKey(input.idempotency_key);
-  const orderItemId = readText(input.order_item_id, "order_item_id");
+  const { db, clock, userId } = ctx;
+  const m1 = await hasBillModel(db);
+  const orderItemId = m1 ? readOptionalText(input.order_item_id, "order_item_id") : readText(input.order_item_id, "order_item_id");
+  const candidateId = readOptionalText(input.candidate_order_item_id, "candidate_order_item_id");
+  const metadata = refundMetadata(input);
+  if ((!m1 && (candidateId || Object.values(metadata).some(Boolean))) || (candidateId && orderItemId)) {
+    throw new AuthError(400, "invalid_arguments");
+  }
   const refundAmount = readAmount(input.amount_cents, 1);
-  const suppliedBase = input.base_amount_cents == null ? null : readAmount(input.base_amount_cents, 0);
+  const suppliedBase = input.base_amount_cents == null ? null : readAmount(input.base_amount_cents);
   const fxRatio = readRatio(input.fx_rate_num, input.fx_rate_den);
   const suppliedDate = readDate(input.refunded_on);
   const externalRefundNo = readOptionalText(input.external_refund_no, "external_refund_no");
   const note = readOptionalText(input.note, "note", 500);
-  const explicitCurrency = input.currency == null ? null : parseCurrency(input.currency, "CNY");
-
-  const { db, clock, userId } = ctx;
+  const explicitCurrency = input.currency == null ? null : parseCurrency(input.currency);
   const retryConflict = new AuthError(409, "refund_write_conflict");
   const { space_id, idempotency_key, ...canonicalPayload } = input;
 
   try {
-    const { value: command } = await runWithOptimisticLockRetry(
-      async ({ attemptToken }) => {
-        const space = await resolveActiveSpace(db, userId, input.space_id);
-        return executeIdempotentCommand<RefundResult>({
-          db,
-          clock,
-          spaceId: space.id,
-          scope: "record_refund",
-          idempotencyKey,
-          actorUserId: userId,
-          credentialNamespace: ctx.credentialNamespace,
-          canonicalPayload,
-          async verifyAccess() {
-            await resolveActiveSpace(db, userId, space.id);
-          },
-          async prepareCommit({ insertIdempotencyStatement, pruneExpiredIdempotencyStatement }) {
-            const target = await loadRefundTarget(db, space.id, orderItemId);
-            if (!target) {
-              throw new AuthError(404, "order_item_not_found");
-            }
-            if (target.item_reconcile_status === "draft_import" || target.payment_reconcile_status === "draft_import") {
-              throw new AuthError(409, "order_item_not_refundable");
-            }
-
-            const refundCurrency = explicitCurrency ?? target.order_currency;
-            if (refundCurrency !== target.order_currency) {
-              throw new AuthError(400, "refund_currency_mismatch");
-            }
-
-            if (externalRefundNo !== null) {
-              const dup = await db.prepare(
-                `SELECT 1 FROM refunds WHERE space_id = ? AND order_item_id = ? AND external_refund_no = ?`,
-              ).bind(space.id, orderItemId, externalRefundNo).first();
-              if (dup) throw new AuthError(409, "external_refund_already_recorded");
-            }
-
-            const { refundedOrder: cPrev, refundedPrincipalBase: pPrev } = await loadRefundSums(
-              db,
-              space.id,
-              orderItemId,
-            );
-
-            const allocatedOrder = BigInt(target.allocated_order_cents);
-            const allocatedBase = BigInt(target.allocated_base_cents);
-            const anchorOrder = BigInt(target.refund_basis_anchor_order_cents);
-            const anchorBase = BigInt(target.refund_basis_anchor_base_cents);
-
-            const cCurr = cPrev + refundAmount;
-            if (cCurr > allocatedOrder) {
-              throw new AuthError(409, "refund_exceeds_allocated_order");
-            }
-
-            const principalBase = calculateRefundPrincipalBase({
-              allocatedOrder,
-              allocatedBase,
-              anchorOrder,
-              anchorBase,
-              previousRefundedOrder: cPrev,
-              previousRefundedPrincipalBase: pPrev,
-              refundOrderAmount: refundAmount,
-            });
-            safeMinorUnits(principalBase);
-
-            const sameCurrency = refundCurrency === space.base_currency;
-            if (sameCurrency && (fxRatio !== null || (suppliedBase !== null && suppliedBase !== refundAmount))) {
-              throw new AuthError(400, "invalid_fx_conversion");
-            }
-            if (!sameCurrency && suppliedBase === null && fxRatio === null) {
-              throw new AuthError(400, "invalid_fx_conversion");
-            }
-
-            const appliedRatio = suppliedBase === null ? fxRatio : null;
-            const actualBase = sameCurrency
-              ? refundAmount
-              : appliedRatio
-                ? roundHalfUp(refundAmount, appliedRatio)
-                : suppliedBase!;
-            safeMinorUnits(actualBase);
-
-            const fxSource: "same_currency" | "actual_settlement" | "manual_ratio" = sameCurrency
-              ? "same_currency"
-              : suppliedBase !== null
-                ? "actual_settlement"
-                : "manual_ratio";
-            const fxGainLossBase = actualBase - principalBase;
-            const fxGainLossNum = safeSignedMinorUnits(fxGainLossBase);
-
-            const now = clock.now();
-            const nowIso = normalizeUtcTimestamp(now);
-            const refundedOn = suppliedDate ?? formatDateInTimeZone(now, space.timezone);
-            const refundId = crypto.randomUUID();
-            const nextPaymentVersion = target.payment_version + 1;
-            const pCurr = pPrev + principalBase;
-            const nextPostRefundBase = allocatedBase - pCurr;
-            const reimbPlan = (await hasReimbursementsTable(db))
-              ? await planOrderItemReimbursementImpact(db, {
-                  spaceId: space.id,
-                  orderItemId: target.item_id,
-                  nextPostRefundBase,
-                  attemptToken,
-                  nowIso,
-                })
-              : null;
-
-            // Only sanitized stable business fields are persisted in idempotency_records.
-            const result: RefundResult = {
-              space_id: space.id,
-              payment_id: target.payment_id,
-              payment_version: nextPaymentVersion,
-              order_id: target.order_id,
-              order_item: {
-                id: target.item_id,
-                allocation_frozen: true,
-                allocated_order_cents: target.allocated_order_cents,
-                allocated_base_cents: target.allocated_base_cents,
-                refund_basis_anchor_order_cents: target.refund_basis_anchor_order_cents,
-                refund_basis_anchor_base_cents: target.refund_basis_anchor_base_cents,
-                cumulative_refunded_order_cents: safeMinorUnits(cCurr),
-                cumulative_refunded_principal_base_cents: safeMinorUnits(pCurr),
-                remaining_refundable_order_cents: safeMinorUnits(allocatedOrder - cCurr),
-              },
-              refund: {
-                id: refundId,
-                order_item_id: target.item_id,
-                currency: refundCurrency,
-                base_currency: space.base_currency,
-                amount_cents: safeMinorUnits(refundAmount),
-                principal_base_cents: safeMinorUnits(principalBase),
-                base_amount_cents: safeMinorUnits(actualBase),
-                fx_gain_loss_base_cents: fxGainLossNum,
-                fx_rate_num: appliedRatio ? Number(appliedRatio.num) : null,
-                fx_rate_den: appliedRatio ? Number(appliedRatio.den) : null,
-                fx_source: fxSource,
-                refunded_on: refundedOn,
-                created_at: nowIso,
-              },
-              affected_reimbursements: reimbPlan ? reimbPlan.affectedReimbursements : [],
-            };
-
-            return {
-              resourceId: refundId,
-              result,
-              guardFailure: retryConflict,
-              statements: [
-                ctx.credentialGuard(),
-                spaceWriteGuard(db, space.id, userId),
-                batchGuardStatement(
-                  db,
-                  `EXISTS (SELECT 1 FROM spaces WHERE id = ? AND base_currency = ? AND timezone = ?)`,
-                  [space.id, space.base_currency, space.timezone],
-                ),
-                db.prepare(
-                  `UPDATE payments
-                   SET version = version + 1,
-                       last_write_token = ?,
-                       updated_at = ?
-                   WHERE space_id = ? AND id = ? AND version = ? AND reconcile_status != 'draft_import'`,
-                ).bind(attemptToken, nowIso, space.id, target.payment_id, target.payment_version),
-                ...(reimbPlan ? reimbPlan.lockStatements : []),
-                batchGuardStatement(
-                  db,
-                  `EXISTS (
-                     SELECT 1 FROM payments
-                     WHERE space_id = ? AND id = ? AND version = ? AND last_write_token = ?
-                   )
-                   AND EXISTS (
-                     SELECT 1 FROM order_items
-                     WHERE space_id = ? AND id = ? AND order_id = ?
-                       AND allocated_order_cents = ?
-                       AND allocated_base_cents = ?
-                       AND refund_basis_anchor_order_cents = ?
-                       AND refund_basis_anchor_base_cents = ?
-                       AND reconcile_status != 'draft_import'
-                   )
-                   AND COALESCE((SELECT SUM(amount_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?), 0) = ?
-                   AND COALESCE((SELECT SUM(principal_base_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?), 0) = ?`,
-                  [
-                    space.id, target.payment_id, nextPaymentVersion, attemptToken,
-                    space.id, target.item_id, target.order_id,
-                    target.allocated_order_cents, target.allocated_base_cents,
-                    target.refund_basis_anchor_order_cents, target.refund_basis_anchor_base_cents,
-                    space.id, target.item_id, safeMinorUnits(cPrev),
-                    space.id, target.item_id, safeMinorUnits(pPrev),
-                  ],
-                ),
-                ...(reimbPlan ? reimbPlan.guardStatements : []),
-                pruneExpiredIdempotencyStatement,
-                insertIdempotencyStatement(refundId, result),
-                db.prepare(
-                  `INSERT INTO refunds (
-                     id, space_id, order_item_id, currency, amount_cents, principal_base_cents,
-                     base_amount_cents, fx_gain_loss_base_cents, fx_rate_num, fx_rate_den, fx_source,
-                     refunded_on, external_refund_no, idempotency_key, note, created_by_user_id, created_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                ).bind(
-                  refundId, space.id, target.item_id, refundCurrency,
-                  result.refund.amount_cents, result.refund.principal_base_cents,
-                  result.refund.base_amount_cents, result.refund.fx_gain_loss_base_cents,
-                  result.refund.fx_rate_num, result.refund.fx_rate_den, result.refund.fx_source,
-                  refundedOn, externalRefundNo, idempotencyKey, note, userId, nowIso,
-                ),
-                db.prepare(
-                  `UPDATE order_items
-                   SET allocation_frozen = 1,
-                       version = version + 1,
-                       updated_at = ?
-                   WHERE space_id = ? AND id = ?`,
-                ).bind(nowIso, space.id, target.item_id),
-                ...(reimbPlan ? reimbPlan.mutationStatements : []),
-              ],
-            };
-          },
-        });
-      },
-      {
-        maxAttempts: 3,
-        isConflictError: (error) => error === retryConflict,
-      },
-    );
+    const { value: command } = await runWithOptimisticLockRetry(async ({ attemptToken }) => {
+      const space = await resolveActiveSpace(db, userId, space_id);
+      return executeIdempotentCommand<RefundResult | Awaited<ReturnType<typeof planOrphanRefund>>["result"]>({
+        db, clock, spaceId: space.id, scope: "record_refund", idempotencyKey,
+        actorUserId: userId, credentialNamespace: ctx.credentialNamespace, canonicalPayload,
+        async verifyAccess() { await resolveActiveSpace(db, userId, space.id); },
+        async prepareCommit({ insertIdempotencyStatement, pruneExpiredIdempotencyStatement }) {
+          if (m1) await checkBillReferences(db, space.id, {
+            channelId: metadata.channel_account_id, fundingId: metadata.destination_account_id, itemId: candidateId,
+          });
+          const plan = orderItemId
+            ? await planMatchedRefund(ctx, space, { orderItemId, refundAmount, suppliedBase, fxRatio, suppliedDate,
+              externalRefundNo, note, explicitCurrency, idempotencyKey, metadata }, attemptToken, retryConflict, m1)
+            : await planOrphanRefund(ctx, space, input, metadata, candidateId, suppliedDate, externalRefundNo, note,
+              explicitCurrency, idempotencyKey, attemptToken, retryConflict);
+          return { ...plan, statements: [pruneExpiredIdempotencyStatement,
+            insertIdempotencyStatement(plan.resourceId, plan.result), ...plan.statements] };
+        },
+      });
+    }, { isConflictError: (error) => error === retryConflict });
     return { ...command.result, idempotent_replay: command.replayed };
   } catch (error) {
-    if (error instanceof OptimisticLockConflictError) {
-      throw retryConflict;
-    }
-    if (isRefundExternalUniqueError(error)) {
-      throw new AuthError(409, "external_refund_already_recorded");
-    }
+    if (error instanceof OptimisticLockConflictError) throw retryConflict;
+    if (isRefundExternalUniqueError(error)) throw new AuthError(409, "external_refund_already_recorded");
+    throw error;
+  }
+}
+
+async function planOrphanRefund(
+  ctx: ActorContext, space: ActiveSpace, input: Record<string, unknown>, metadata: RefundMetadata,
+  candidateId: string | null, date: string | null, externalNo: string | null, note: string | null,
+  explicitCurrency: string | null, key: string, token: string, guardFailure: AuthError,
+) {
+  const { db, clock, userId } = ctx;
+  const now = clock.now();
+  const nowIso = normalizeUtcTimestamp(now);
+  const currency = explicitCurrency ?? space.base_currency;
+  const fx = resolveReceiptFx(input, currency === space.base_currency);
+  const refund = {
+    id: crypto.randomUUID(), match_status: candidateId ? "candidate" as const : "unmatched" as const,
+    order_item_id: null, candidate_order_item_id: candidateId, currency, ...fx,
+    principal_base_cents: fx.base_amount_cents, fx_gain_loss_base_cents: 0,
+    reconcile_status: "needs_review" as const, version: 1,
+    refunded_on: date ?? formatDateInTimeZone(now, space.timezone), created_at: nowIso,
+    channel_account_id: metadata.channel_account_id, destination_account_id: metadata.destination_account_id,
+  };
+  return {
+    resourceId: refund.id, result: { space_id: space.id, refund: { ...refund, base_currency: space.base_currency },
+      payment_id: null, payment_version: null, order_id: null, order_item: null, affected_reimbursements: [] },
+    guardFailure,
+    statements: [
+      ctx.credentialGuard(), spaceWriteGuard(db, space.id, userId),
+      batchGuardStatement(db, "EXISTS (SELECT 1 FROM spaces WHERE id = ? AND base_currency = ? AND timezone = ?)",
+        [space.id, space.base_currency, space.timezone]),
+      db.prepare(`INSERT INTO refunds (space_id, ${Object.keys(refund).join(", ")}, external_refund_no,
+        counterparty_name, original_external_order_no, note, idempotency_key, last_write_token, created_by_user_id, updated_at)
+        VALUES (?, ${Object.keys(refund).map(() => "?").join(", ")}, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .bind(space.id, ...Object.values(refund), externalNo, metadata.counterparty_name,
+          metadata.original_external_order_no, note, key, token, userId, nowIso),
+      lockBaseCurrency(db, space.id, nowIso),
+    ],
+  };
+}
+
+export async function reviewOrphanRefund(
+  ctx: ActorContext,
+  spaceId: unknown,
+  action: "link_orphan_refund" | "reject_refund_candidate" | "confirm_orphan_refund",
+  input: Record<string, unknown>,
+) {
+  assertKeys(input, action === "link_orphan_refund"
+    ? ["refund_id", "order_item_id", "idempotency_key", "expected_version"]
+    : ["refund_id", "expected_version"]);
+  const refundId = readText(input.refund_id, "refund_id");
+  const expected = input.expected_version === undefined ? null : Number(readAmount(input.expected_version, 1));
+  const key = input.idempotency_key === undefined ? null : parseIdempotencyKey(input.idempotency_key);
+  const suppliedTarget = readOptionalText(input.order_item_id, "order_item_id");
+  const { db, clock, userId } = ctx;
+  const conflict = new AuthError(409, "refund_write_conflict");
+  if (!await hasBillModel(db)) throw new AuthError(404, "refund_not_found");
+  try {
+    const { value } = await runWithOptimisticLockRetry(async ({ attemptToken }) => {
+      const space = await resolveActiveSpace(db, userId, spaceId);
+      const readRefund = async () => {
+        const row = await db.prepare("SELECT * FROM refunds WHERE space_id = ? AND id = ?")
+          .bind(space.id, refundId).first<OrphanRefundRow>();
+        if (!row) throw new AuthError(404, "refund_not_found");
+        if (row.match_status === "matched" || row.reconcile_status === "draft_import" ||
+          (expected !== null && expected !== row.version)) throw conflict;
+        return row;
+      };
+      if (action === "link_orphan_refund") {
+        const prepare = async () => {
+          const row = await readRefund();
+          const orderItemId = suppliedTarget ?? row.candidate_order_item_id;
+          if (!orderItemId) throw new AuthError(400, "invalid_order_item_id");
+          return planMatchedRefund(ctx, space, {
+            orderItemId, refundAmount: BigInt(row.amount_cents), suppliedBase: BigInt(row.base_amount_cents),
+            fxRatio: null, suppliedDate: row.refunded_on, externalRefundNo: row.external_refund_no,
+            note: null, explicitCurrency: row.currency, idempotencyKey: null, metadata: row,
+          }, attemptToken, conflict, true, row);
+        };
+        if (key) {
+          const command = await executeIdempotentCommand<RefundResult>({
+            db, clock, spaceId: space.id, scope: "link_unmatched_refund", idempotencyKey: key,
+            actorUserId: userId, credentialNamespace: ctx.credentialNamespace,
+            canonicalPayload: { refundId, orderItemId: suppliedTarget, expected },
+            async verifyAccess() { await resolveActiveSpace(db, userId, space.id); },
+            async prepareCommit({ insertIdempotencyStatement, pruneExpiredIdempotencyStatement }) {
+              const plan = await prepare();
+              return { ...plan, statements: [pruneExpiredIdempotencyStatement,
+                insertIdempotencyStatement(refundId, plan.result), ...plan.statements] };
+            },
+          });
+          return { action, ...command.result, idempotent_replay: command.replayed };
+        }
+        const plan = await prepare();
+        await guardedBatch(db, plan.statements, conflict);
+        return { action, ...plan.result, idempotent_replay: false };
+      }
+      const row = await readRefund();
+      if (row.reconcile_status !== "needs_review" || row.match_status !==
+        (action === "reject_refund_candidate" ? "candidate" : "unmatched")) throw conflict;
+      const status = action === "reject_refund_candidate" ? "needs_review" : "reconciled";
+      const now = clock.nowIso();
+      await guardedBatch(db, [
+        ctx.credentialGuard(), spaceWriteGuard(db, space.id, userId),
+        db.prepare(`UPDATE refunds SET match_status = 'unmatched', candidate_order_item_id = NULL,
+          reconcile_status = ?, version = version + 1, last_write_token = ?, updated_at = ?, manually_edited_at = ?
+          WHERE space_id = ? AND id = ? AND version = ?`).bind(status, attemptToken, now, now, space.id, refundId, row.version),
+        batchGuardStatement(db, "EXISTS (SELECT 1 FROM refunds WHERE space_id = ? AND id = ? AND last_write_token = ?)",
+          [space.id, refundId, attemptToken]),
+      ], conflict);
+      return { action, space_id: space.id,
+        refund: { id: refundId, match_status: "unmatched" as const, candidate_order_item_id: null,
+          reconcile_status: status, version: row.version + 1 } };
+    }, { isConflictError: (error) => error === conflict });
+    return value;
+  } catch (error) {
+    if (error instanceof OptimisticLockConflictError) throw conflict;
+    if (isRefundExternalUniqueError(error)) throw new AuthError(409, "external_refund_already_recorded");
     throw error;
   }
 }
@@ -586,15 +807,17 @@ export async function adjustFrozenAllocation(
         if (!target) {
           throw new AuthError(404, "order_item_not_found");
         }
-        if (target.item_reconcile_status === "draft_import" || target.payment_reconcile_status === "draft_import") {
+        if (target.item_reconcile_status === "draft_import" || target.order_reconcile_status === "draft_import" ||
+    target.payment_reconcile_status === "draft_import") {
           throw new AuthError(409, "order_item_not_adjustable");
         }
         if (expectedPaymentVersion !== null && target.payment_version !== expectedPaymentVersion) {
           throw conflictError;
         }
 
+        const m1 = await hasBillModel(db);
         const [{ refundedOrder, refundedPrincipalBase }, siblingOrdersRes, siblingItemsRes] = await Promise.all([
-          loadRefundSums(db, space.id, orderItemId),
+          loadRefundSums(db, space.id, orderItemId, m1),
           db.prepare(
             `SELECT id, currency, order_to_payment_rate_num, order_to_payment_rate_den,
                     subtotal_cents, order_discount_cents, shipping_cents,
@@ -674,6 +897,8 @@ export async function adjustFrozenAllocation(
           orders: orderInputs,
           items: itemInputs,
         });
+        const nextPaymentStatus = m1 && !await hasReconciliableFunding(db, space.id, target.payment_id)
+          ? "needs_review" : nextReconcileStatus;
         const nextTargetItemReconcileStatus: ReconcileStatus = clearItemReview
           ? "reconciled"
           : nextReconcileStatus;
@@ -763,7 +988,7 @@ export async function adjustFrozenAllocation(
                  reconcile_status = ?,
                  updated_at = ?
              WHERE space_id = ? AND id = ? AND version = ? AND reconcile_status != 'draft_import'`,
-          ).bind(attemptToken, nextReconcileStatus, nowIso, space.id, target.payment_id, target.payment_version),
+          ).bind(attemptToken, nextPaymentStatus, nowIso, space.id, target.payment_id, target.payment_version),
           ...(reimbPlan ? reimbPlan.lockStatements : []),
           batchGuardStatement(
             db,
@@ -779,13 +1004,13 @@ export async function adjustFrozenAllocation(
                  AND allocated_base_cents = ?
                  AND reconcile_status != 'draft_import'
              )
-             AND COALESCE((SELECT SUM(amount_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?), 0) = ?
-             AND COALESCE((SELECT SUM(principal_base_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?), 0) = ?
-             AND ? >= COALESCE((SELECT SUM(amount_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?), 0)
-             AND ? >= COALESCE((SELECT SUM(principal_base_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?), 0)
+             AND COALESCE((SELECT SUM(amount_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?${m1 ? " AND reconcile_status != 'draft_import'" : ""}), 0) = ?
+             AND COALESCE((SELECT SUM(principal_base_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?${m1 ? " AND reconcile_status != 'draft_import'" : ""}), 0) = ?
+             AND ? >= COALESCE((SELECT SUM(amount_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?${m1 ? " AND reconcile_status != 'draft_import'" : ""}), 0)
+             AND ? >= COALESCE((SELECT SUM(principal_base_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?${m1 ? " AND reconcile_status != 'draft_import'" : ""}), 0)
              AND (
-               ? > COALESCE((SELECT SUM(amount_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?), 0)
-               OR ? = COALESCE((SELECT SUM(principal_base_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?), 0)
+               ? > COALESCE((SELECT SUM(amount_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?${m1 ? " AND reconcile_status != 'draft_import'" : ""}), 0)
+               OR ? = COALESCE((SELECT SUM(principal_base_cents) FROM refunds WHERE space_id = ? AND order_item_id = ?${m1 ? " AND reconcile_status != 'draft_import'" : ""}), 0)
              )`,
             [
               space.id, target.payment_id, nextPaymentVersion, attemptToken,
@@ -840,6 +1065,7 @@ export async function adjustFrozenAllocation(
           ),
           ...siblingOrderUpdates,
           ...siblingItemStatusUpdates,
+          ...(m1 ? [paymentFundingGuard(db, space.id, target.payment_id)] : []),
           ...(reimbPlan ? reimbPlan.mutationStatements : []),
         ];
 
@@ -850,7 +1076,7 @@ export async function adjustFrozenAllocation(
           payment: {
             id: target.payment_id,
             version: nextPaymentVersion,
-            reconcile_status: nextReconcileStatus,
+            reconcile_status: nextPaymentStatus,
           },
           order: {
             id: target.order_id,

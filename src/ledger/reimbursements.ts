@@ -1,3 +1,4 @@
+import { hasBillModel } from "./bill-model";
 import { AuthError, guardedBatch } from "../auth/identity";
 import { spaceWriteGuard } from "../auth/spaces";
 import {
@@ -794,6 +795,7 @@ async function loadOrderItemsWithRefunds(
 ): Promise<Map<string, OrderItemBaseRow>> {
   const byId = new Map<string, OrderItemBaseRow>();
   const unique = uniqueSorted(orderItemIds);
+  const m1 = unique.length > 0 && await hasBillModel(db);
   for (let i = 0; i < unique.length; i += SQL_IN_CHUNK_SIZE) {
     const chunk = unique.slice(i, i + SQL_IN_CHUNK_SIZE);
     const placeholders = chunk.map(() => "?").join(", ");
@@ -816,6 +818,7 @@ async function loadOrderItemsWithRefunds(
            SELECT order_item_id, SUM(principal_base_cents) AS refunded_principal_base_cents
            FROM refunds
            WHERE space_id = ? AND order_item_id IN (${placeholders})
+             ${m1 ? "AND reconcile_status != 'draft_import'" : ""}
            GROUP BY order_item_id
          ) rf ON rf.order_item_id = oi.id
          WHERE oi.space_id = ? AND oi.id IN (${placeholders})`,
@@ -1482,6 +1485,7 @@ async function hydrateReimbursements(
 ): Promise<ReimbursementRecord[]> {
   if (heads.length === 0) return [];
   const reimbIds = heads.map((h) => h.id);
+  const m1 = await hasBillModel(db);
 
   const itemRows: ReimbursementItemRow[] = [];
   const payoutRows: ReimbursementPayoutRow[] = [];
@@ -1516,7 +1520,7 @@ async function hydrateReimbursements(
            LEFT JOIN (
              SELECT order_item_id, SUM(principal_base_cents) AS refunded_principal_base_cents
              FROM refunds
-             WHERE space_id = ?
+             WHERE space_id = ? ${m1 ? "AND reconcile_status != 'draft_import'" : ""}
              GROUP BY order_item_id
            ) rf ON rf.order_item_id = oi.id
            WHERE ri.space_id = ? AND ri.reimbursement_id IN (${placeholders})
@@ -2633,6 +2637,7 @@ function buildOrderItemNonDraftCapGuard(
   db: D1Database,
   spaceId: string,
   orderItemId: string,
+  m1: boolean,
 ): D1PreparedStatement {
   return batchGuardStatement(
     db,
@@ -2669,6 +2674,7 @@ function buildOrderItemNonDraftCapGuard(
        SELECT oi.allocated_base_cents - COALESCE((
          SELECT SUM(rf.principal_base_cents) FROM refunds rf
          WHERE rf.space_id = oi.space_id AND rf.order_item_id = oi.id
+           ${m1 ? "AND rf.reconcile_status != 'draft_import'" : ""}
        ), 0)
        FROM order_items oi
        WHERE oi.space_id = ? AND oi.id = ?
@@ -2827,6 +2833,7 @@ export async function submitReimbursement(
     const { value } = await runWithOptimisticLockRetry(
       async ({ attemptToken }) => {
         const space = await resolveActiveSpace(ctx.db, ctx.userId, spaceIdInput);
+        const m1 = await hasBillModel(ctx.db);
         const existing = await fetchSingleReimbursement(ctx.db, space.id, reimbursementId);
         if (!existing) throw new AuthError(404, "reimbursement_not_found");
         if (existing.status !== "draft") throw new AuthError(409, "reimbursement_not_draft");
@@ -2953,7 +2960,7 @@ export async function submitReimbursement(
               .bind(nowIso, space.id, oiId),
           ),
           // Atomically verify every mounted Order Item's cumulative non-draft claim <= post_refund_base
-          ...orderItemIds.map((oiId) => buildOrderItemNonDraftCapGuard(ctx.db, space.id, oiId)),
+          ...orderItemIds.map((oiId) => buildOrderItemNonDraftCapGuard(ctx.db, space.id, oiId, m1)),
           ...siblingPlan.mutationStatements,
         ];
 
@@ -3204,6 +3211,7 @@ export async function recordReimbursementPayout(
     const { value: command } = await runWithOptimisticLockRetry(
       async ({ attemptToken }) => {
         const space = await resolveActiveSpace(ctx.db, ctx.userId, input.space_id);
+        const m1 = await hasBillModel(ctx.db);
         return executeIdempotentCommand<RecordPayoutResult>({
           db: ctx.db,
           clock: ctx.clock,
@@ -3913,7 +3921,7 @@ export async function recordReimbursementPayout(
                    )
                    AND COALESCE((
                      SELECT SUM(principal_base_cents) FROM refunds
-                     WHERE space_id = ? AND order_item_id = ?
+                     WHERE space_id = ? AND order_item_id = ? ${m1 ? "AND reconcile_status != 'draft_import'" : ""}
                    ), 0) = ?
                    AND (
                      SELECT COUNT(*) FROM reimbursement_items

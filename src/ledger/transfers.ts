@@ -15,6 +15,8 @@ export const TRANSFER_TYPES = [
   "credit_repayment",
   "top_up",
   "withdrawal",
+  "investment_purchase",
+  "investment_redeem",
   "other",
 ] as const;
 export type TransferType = (typeof TRANSFER_TYPES)[number];

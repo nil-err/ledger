@@ -1,3 +1,7 @@
+import { DETAIL_STATUSES, SETTLEMENT_ROLES, hasBillModel, readEnum } from "./bill-model";
+import { INCOME_SELECT, INCOME_TYPES, incomeWhere, type IncomeRow } from "./incomes";
+import { loadPaymentLegs, type PaymentLeg } from "./payment-legs";
+import { ORPHAN_REFUND_SELECT } from "./refunds";
 import { AuthError } from "../auth/identity";
 import {
   daysInMonth,
@@ -7,9 +11,10 @@ import {
 import {
   resolveActiveSpace,
   type ActorContext,
+  type ActiveSpace,
   type FundingSubtype,
 } from "./dictionaries";
-import { roundHalfUp, safeMinorUnits, safeSignedMinorUnits } from "./purchase-amounts";
+import { allocateMinorUnits, roundHalfUp, safeMinorUnits, safeSignedMinorUnits } from "./purchase-amounts";
 import {
   computeEffectiveReimbursementDeduction,
   hasReimbursementsTable,
@@ -34,9 +39,21 @@ export type ReimbursementBasis = (typeof REIMBURSEMENT_BASES)[number];
 
 export type FxSource = "same_currency" | "actual_settlement" | "manual_ratio";
 
+const RECORD_TYPES = ["expenses", "incomes", "orphan_refunds"] as const;
+const BILL_FILTER_PROPERTIES = {
+  settlement_role: { type: "string", enum: SETTLEMENT_ROLES },
+  detail_status: { type: "string", enum: DETAIL_STATUSES },
+  beneficiary_id: { type: "string" },
+} as const;
+const BILL_ITEM_COLUMNS = `p.settlement_role, p.detail_status, p.promo_unsplit,
+  COALESCE(oi.beneficiary_id, p.beneficiary_id) AS beneficiary_id`;
+type SettlementRole = (typeof SETTLEMENT_ROLES)[number];
+type DetailStatus = (typeof DETAIL_STATUSES)[number];
+
 export const queryLedgerInputSchema = {
   type: "object",
   properties: {
+    ...BILL_FILTER_PROPERTIES,
     space_id: { type: "string" },
     date_from: { type: "string" },
     date_to: { type: "string" },
@@ -48,6 +65,7 @@ export const queryLedgerInputSchema = {
     reconcile_status: { type: "string", enum: [...QUERY_RECONCILE_STATUSES] },
     exclude_needs_review: { type: "boolean" },
     reimbursement_basis: { type: "string", enum: [...REIMBURSEMENT_BASES] },
+    record_type: { type: "string", enum: RECORD_TYPES },
     search: { type: "string" },
     limit: { type: "integer" },
     offset: { type: "integer" },
@@ -58,6 +76,7 @@ export const queryLedgerInputSchema = {
 export const spendingSummaryInputSchema = {
   type: "object",
   properties: {
+    ...BILL_FILTER_PROPERTIES,
     space_id: { type: "string" },
     date_from: { type: "string" },
     date_to: { type: "string" },
@@ -93,6 +112,11 @@ export interface LedgerItemRecord {
   readonly space_id: string;
   readonly order_id: string;
   readonly payment_id: string;
+  readonly settlement_role?: SettlementRole;
+  readonly detail_status?: DetailStatus;
+  readonly promo_unsplit?: boolean;
+  readonly beneficiary_id?: string | null;
+  readonly payment_legs?: readonly PaymentLeg[];
   readonly title: string;
   readonly merchant_name: string;
   readonly category_id: string;
@@ -105,8 +129,8 @@ export interface LedgerItemRecord {
   readonly paid_on: CalendarDate;
   readonly paid_at: string;
   readonly ordered_on: CalendarDate;
-  readonly funding_account_id: string;
-  readonly funding_account_name: string;
+  readonly funding_account_id: string | null;
+  readonly funding_account_name: string | null;
   readonly funding_subtype: FundingSubtype | null;
   readonly channel_account_id: string | null;
   readonly channel_account_name: string | null;
@@ -176,6 +200,9 @@ export type QueryLedgerResult = {
   readonly offset: number;
   readonly has_more: boolean;
   readonly items: readonly LedgerItemRecord[];
+  readonly record_type?: (typeof RECORD_TYPES)[number];
+  readonly incomes?: readonly IncomeRow[];
+  readonly orphan_refunds?: readonly Record<string, unknown>[];
 };
 
 export interface AccountingTypeSummary {
@@ -268,6 +295,9 @@ export type SpendingSummaryResult = {
     readonly channel_account_id: string | null;
     readonly payer_user_id: string | null;
     readonly accounting_type: AccountingType | null;
+    readonly settlement_role?: SettlementRole | null;
+    readonly detail_status?: DetailStatus | null;
+    readonly beneficiary_id?: string | null;
     readonly exclude_needs_review: boolean;
   };
   readonly reimbursement_basis: ReimbursementBasis;
@@ -280,6 +310,21 @@ export type SpendingSummaryResult = {
   readonly asset_purchase_count: number;
   readonly total_all_items_net_base_cents: number;
   readonly item_count: number;
+  readonly item_level_net_expense_base_cents: number;
+  readonly total_net_expense_base_cents: number;
+  readonly unmatched_refunds_base_cents: number;
+  readonly total_income_base_cents: number;
+  readonly real_income_base_cents: number;
+  readonly investment_income_base_cents: number;
+  readonly shared_recovery_base_cents: number;
+  readonly asset_sale_proceeds_base_cents: number;
+  readonly operating_income_base_cents: number;
+  readonly income_needs_review_count: number;
+  readonly income_needs_review_base_cents: number;
+  readonly income_by_category: readonly IncomeCategorySummary[];
+  readonly net_balance_base_cents: number;
+  readonly by_settlement_role: readonly (ExpenseGroup & { settlement_role: SettlementRole })[];
+  readonly by_beneficiary: readonly (ExpenseGroup & { beneficiary_id: string | null })[];
   readonly fx_gain_loss_base_cents: number;
   readonly refund_count: number;
   readonly exclude_needs_review: boolean;
@@ -295,7 +340,18 @@ export type SpendingSummaryResult = {
   readonly credit_card_cycles: readonly CreditCardCycleSummary[];
 };
 
-interface QueryItemRow {
+type IncomeCategorySummary = {
+  category_id: string; category_name: string; income_base_cents: number; income_count: number; share_bps: number;
+  children?: readonly IncomeCategorySummary[];
+};
+type ExpenseGroup = { item_count: number; net_base_cents: number };
+type BillItemFields = {
+  settlement_role: SettlementRole;
+  detail_status: DetailStatus;
+  promo_unsplit: number;
+  beneficiary_id: string | null;
+};
+interface QueryItemRow extends BillItemFields {
   id: string;
   space_id: string;
   order_id: string;
@@ -312,8 +368,8 @@ interface QueryItemRow {
   paid_on: string;
   paid_at: string;
   ordered_on: string;
-  funding_account_id: string;
-  funding_account_name: string;
+  funding_account_id: string | null;
+  funding_account_name: string | null;
   funding_subtype: FundingSubtype | null;
   channel_account_id: string | null;
   channel_account_name: string | null;
@@ -370,7 +426,8 @@ interface RefundRow {
   created_at: string;
 }
 
-interface SummaryItemRow {
+interface SummaryItemRow extends BillItemFields {
+  payment_id: string;
   id: string;
   accounting_type: AccountingType;
   allocated_base_cents: number;
@@ -380,10 +437,10 @@ interface SummaryItemRow {
   category_level: 1 | 2;
   parent_category_id: string | null;
   parent_category_name: string | null;
-  funding_account_id: string;
-  funding_account_name: string;
+  funding_account_id: string | null;
+  funding_account_name: string | null;
   funding_subtype: FundingSubtype | null;
-  funding_account_currency: string;
+  funding_account_currency: string | null;
   channel_account_id: string | null;
   channel_account_name: string | null;
   payer_user_id: string | null;
@@ -393,7 +450,7 @@ interface SummaryItemRow {
 
 interface RefundFxAggregateRow {
   refund_count: number;
-  fx_gain_loss_base_cents: number;
+  fx_gain_loss_base_cents: string;
 }
 
 interface CreditCardAccountRow {
@@ -405,7 +462,9 @@ interface CreditCardAccountRow {
 }
 
 interface CreditCardCycleItemRow {
-  funding_account_id: string;
+  item_id: string;
+  funding_account_id: string | null;
+  payment_id: string;
   paid_on: string;
   accounting_type: AccountingType;
   allocated_base_cents: number;
@@ -601,6 +660,19 @@ interface FilterConditions {
   readonly reconcileStatus: QueryReconcileStatus | null;
   readonly excludeNeedsReview: boolean;
   readonly search: string | null;
+  readonly settlementRole: SettlementRole | null;
+  readonly detailStatus: DetailStatus | null;
+  readonly beneficiaryId: string | null;
+  readonly m1: boolean;
+}
+
+function parseBillFilters(input: Record<string, unknown>, m1: boolean) {
+  return {
+    m1,
+    settlementRole: input.settlement_role == null ? null : readEnum(input.settlement_role, SETTLEMENT_ROLES, "settlement_role"),
+    detailStatus: input.detail_status == null ? null : readEnum(input.detail_status, DETAIL_STATUSES, "detail_status"),
+    beneficiaryId: parseOptionalId(input.beneficiary_id, "invalid_beneficiary_id"),
+  };
 }
 
 function buildItemWhereClause(
@@ -632,8 +704,10 @@ function buildItemWhereClause(
     params.push(filters.categoryId, filters.categoryId);
   }
   if (filters.fundingAccountId !== null) {
-    clauses.push("p.funding_account_id = ?");
-    params.push(filters.fundingAccountId);
+    clauses.push(filters.m1 ? `(p.funding_account_id = ? OR EXISTS (
+      SELECT 1 FROM payment_legs pl WHERE pl.space_id = p.space_id AND pl.payment_id = p.id
+      AND pl.leg_type = 'funding_account' AND pl.funding_account_id = ?))` : "p.funding_account_id = ?");
+    params.push(filters.fundingAccountId, ...(filters.m1 ? [filters.fundingAccountId] : []));
   }
   if (filters.channelAccountId !== null) {
     clauses.push("p.channel_account_id = ?");
@@ -646,6 +720,19 @@ function buildItemWhereClause(
   if (filters.accountingType !== null) {
     clauses.push("oi.accounting_type = ?");
     params.push(filters.accountingType);
+  }
+
+  if (filters.settlementRole !== null) {
+    clauses.push(filters.m1 ? "p.settlement_role = ?" : "'self' = ?");
+    params.push(filters.settlementRole);
+  }
+  if (filters.detailStatus !== null) {
+    clauses.push(filters.m1 ? "p.detail_status = ?" : "'detailed' = ?");
+    params.push(filters.detailStatus);
+  }
+  if (filters.beneficiaryId !== null) {
+    clauses.push(filters.m1 ? "COALESCE(oi.beneficiary_id, p.beneficiary_id) = ?" : "NULL = ?");
+    params.push(filters.beneficiaryId);
   }
 
   if (options.includeReconcileFilters) {
@@ -680,6 +767,7 @@ async function loadRefundsByOrderItemIds(
   db: D1Database,
   spaceId: string,
   orderItemIds: readonly string[],
+  m1: boolean,
 ): Promise<Map<string, LedgerRefundDetail[]>> {
   const byItem = new Map<string, LedgerRefundDetail[]>();
   if (orderItemIds.length === 0) return byItem;
@@ -694,6 +782,7 @@ async function loadRefundsByOrderItemIds(
                 fx_source, refunded_on, external_refund_no, note, created_at
          FROM refunds
          WHERE space_id = ? AND order_item_id IN (${placeholders})
+           ${m1 ? "AND reconcile_status != 'draft_import'" : ""}
          ORDER BY refunded_on ASC, created_at ASC, id ASC`,
       )
       .bind(spaceId, ...chunk)
@@ -808,6 +897,126 @@ async function loadReimbursementStatsByOrderItemIds(
   return byItem;
 }
 
+function orphanRefundWhere(spaceId: string, filters: FilterConditions) {
+  const terms = ["r.space_id = ?", "r.match_status != 'matched'", "r.reconcile_status != 'draft_import'"];
+  const params: unknown[] = [spaceId];
+  if (filters.categoryId || filters.accountingType || filters.beneficiaryId ||
+    filters.settlementRole || filters.detailStatus || filters.payerUserId) terms.push("0");
+  if (filters.dateFrom) { terms.push("r.refunded_on >= ?"); params.push(filters.dateFrom); }
+  if (filters.dateTo) { terms.push("r.refunded_on <= ?"); params.push(filters.dateTo); }
+  if (filters.fundingAccountId) { terms.push("r.destination_account_id = ?"); params.push(filters.fundingAccountId); }
+  if (filters.channelAccountId) { terms.push("r.channel_account_id = ?"); params.push(filters.channelAccountId); }
+  if (filters.excludeNeedsReview) terms.push("r.reconcile_status = 'reconciled'");
+  return { sql: terms.join(" AND "), params };
+}
+
+function incomeSummaryWhere(space: ActiveSpace, filters: FilterConditions) {
+  return incomeWhere(space, {
+    from_on: filters.dateFrom ?? undefined, to_on: filters.dateTo ?? undefined,
+    beneficiary_id: filters.beneficiaryId, category_id: filters.categoryId,
+    destination_account_id: filters.fundingAccountId, channel_account_id: filters.channelAccountId,
+    recipient_user_id: filters.payerUserId,
+  });
+}
+
+async function queryReceipts(
+  db: D1Database, space: ActiveSpace, filters: FilterConditions, type: "incomes" | "orphan_refunds", limit: number, offset: number,
+): Promise<QueryLedgerResult> {
+  const income = type === "incomes";
+  const base = { space_id: space.id, base_currency: space.base_currency, timezone: space.timezone,
+    limit, offset, items: [], record_type: type };
+  if (!filters.m1) return { ...base, [type]: [], total_count: 0, has_more: false };
+  const alias = income ? "i" : "r";
+  const day = income ? "received_on" : "refunded_on";
+  const incomeFilter = incomeSummaryWhere(space, filters);
+  const where = income ? { sql: incomeFilter.sql, params: incomeFilter.bindings } : orphanRefundWhere(space.id, filters);
+  const clauses = [where.sql];
+  if (income && (filters.accountingType || filters.settlementRole || filters.detailStatus)) clauses.push("0");
+  if (filters.excludeNeedsReview || filters.reconcileStatus === "reconciled") clauses.push(`${alias}.reconcile_status = 'reconciled'`);
+  if (filters.reconcileStatus === "needs_review") clauses.push(`${alias}.reconcile_status = 'needs_review'`);
+  if (filters.search) {
+    clauses.push(income ? "(instr(lower(i.title), lower(?)) > 0 OR instr(lower(i.counterparty_name), lower(?)) > 0)"
+      : "(instr(lower(r.external_refund_no), lower(?)) > 0 OR instr(lower(r.counterparty_name), lower(?)) > 0)");
+    where.params.push(filters.search, filters.search);
+  }
+  const sql = `${income ? INCOME_SELECT : ORPHAN_REFUND_SELECT} WHERE ${clauses.join(" AND ")}`;
+  const [page, count] = await Promise.all([
+    db.prepare(`${sql} ORDER BY ${alias}.${day} DESC, ${alias}.id DESC LIMIT ? OFFSET ?`)
+      .bind(...where.params, limit, offset).all(),
+    db.prepare(`SELECT COUNT(*) AS count FROM (${sql})`).bind(...where.params).first<number>("count"),
+  ]);
+  return { ...base, [type]: page.results, total_count: count ?? 0, has_more: offset + page.results.length < (count ?? 0) };
+}
+
+function fundingShare(value: bigint, legs: readonly PaymentLeg[], accountId: string): bigint {
+  const funding = legs.filter((leg) => leg.leg_type === "funding_account");
+  const ids = funding.map((leg) => leg.funding_account_id!);
+  const index = ids.indexOf(accountId);
+  if (index < 0) return 0n;
+  const weights = funding.map((leg) => BigInt(leg.base_amount_cents ?? 0));
+  const basis = weights.some((weight) => weight > 0n) ? weights : funding.map((leg) => BigInt(leg.amount_cents));
+  const shares = allocateMinorUnits(value < 0n ? -value : value, basis, ids);
+  return value < 0n ? -shares[index]! : shares[index]!;
+}
+
+async function receiptSummary(db: D1Database, space: ActiveSpace, filters: FilterConditions) {
+  const totals = new Map(INCOME_TYPES.map((type) => [type, 0n]));
+  let needsReviewCount = 0;
+  let needsReview = 0n;
+  let total = 0n;
+  let orphanRefunds = 0n;
+  type Bucket = { category_id: string; category_name: string; cents: bigint; count: number; children: Map<string, Bucket> };
+  const breakdown = new Map<string, Bucket>();
+  const add = (buckets: Map<string, Bucket>, id: string, name: string, amount: bigint) => {
+    const bucket = buckets.get(id) ?? { category_id: id, category_name: name, cents: 0n, count: 0, children: new Map() };
+    bucket.cents += amount;
+    bucket.count++;
+    buckets.set(id, bucket);
+    return bucket;
+  };
+  if (filters.m1) {
+    const incomeFilter = incomeSummaryWhere(space, filters);
+    const orphanFilter = orphanRefundWhere(space.id, filters);
+    const [incomes, refunds] = await Promise.all([
+      db.prepare(`${INCOME_SELECT} WHERE ${incomeFilter.sql}`).bind(...incomeFilter.bindings).all<IncomeRow>(),
+      db.prepare(`SELECT CAST(COALESCE(SUM(r.base_amount_cents), 0) AS TEXT) AS total
+        FROM refunds r WHERE ${orphanFilter.sql}`).bind(...orphanFilter.params).first<string>("total"),
+    ]);
+    orphanRefunds = BigInt(refunds ?? 0);
+    for (const row of incomes.results) {
+      const amount = BigInt(row.base_amount_cents);
+      if (row.reconcile_status === "needs_review") {
+        needsReviewCount++;
+        needsReview += amount;
+        if (filters.excludeNeedsReview) continue;
+      }
+      totals.set(row.income_type, totals.get(row.income_type)! + amount);
+      total += amount;
+      const parent = add(breakdown, row.parent_category_id ?? row.category_id,
+        row.parent_category_name ?? row.category_name, amount);
+      if (row.parent_category_id) add(parent.children, row.category_id, row.category_name, amount);
+    }
+  }
+  const render = (buckets: Map<string, Bucket>): IncomeCategorySummary[] => [...buckets.values()]
+    .sort((a, b) => a.cents === b.cents ? a.category_id.localeCompare(b.category_id) : a.cents > b.cents ? -1 : 1)
+    .map(({ category_id, category_name, cents, count, children }) => ({
+      category_id, category_name, income_base_cents: safeMinorUnits(cents), income_count: count,
+      share_bps: shareBasisPoints(cents, total), ...(children.size ? { children: render(children) } : {}),
+    }));
+  return {
+    unmatched_refunds_base_cents: safeMinorUnits(orphanRefunds),
+    total_income_base_cents: safeMinorUnits(total),
+    real_income_base_cents: safeMinorUnits(totals.get("real_income")!),
+    investment_income_base_cents: safeMinorUnits(totals.get("investment_income")!),
+    shared_recovery_base_cents: safeMinorUnits(totals.get("shared_recovery")!),
+    asset_sale_proceeds_base_cents: safeMinorUnits(totals.get("asset_sale_proceeds")!),
+    operating_income_base_cents: safeMinorUnits(totals.get("real_income")! + totals.get("investment_income")!),
+    income_by_category: render(breakdown),
+    income_needs_review_count: needsReviewCount,
+    income_needs_review_base_cents: safeMinorUnits(needsReview),
+  };
+}
+
 export async function queryLedger(
   ctx: ActorContext,
   input: Record<string, unknown>,
@@ -822,7 +1031,9 @@ export async function queryLedger(
   }
   const reimbursementBasis = parseOptionalReimbursementBasis(input.reimbursement_basis);
 
+  const m1 = await hasBillModel(ctx.db);
   const filters: FilterConditions = {
+    ...parseBillFilters(input, m1),
     dateFrom,
     dateTo,
     categoryId: parseOptionalId(input.category_id, "invalid_category_id"),
@@ -841,6 +1052,9 @@ export async function queryLedger(
 
   const limit = parseOptionalInt(input.limit, 50, 1, 200, "invalid_limit");
   const offset = parseOptionalInt(input.offset, 0, 0, 100_000, "invalid_offset");
+
+  const recordType = input.record_type === undefined ? "expenses" : readEnum(input.record_type, RECORD_TYPES, "record_type");
+  if (recordType !== "expenses") return queryReceipts(ctx.db, space, filters, recordType, limit, offset);
 
   const where = buildItemWhereClause(space.id, filters, {
     includeReconcileFilters: true,
@@ -866,6 +1080,7 @@ export async function queryLedger(
            oi.space_id,
            oi.order_id,
            o.payment_id,
+           ${m1 ? BILL_ITEM_COLUMNS + "," : ""}
            oi.title,
            o.merchant_name,
            oi.category_id,
@@ -922,7 +1137,7 @@ export async function queryLedger(
          JOIN payments p ON p.space_id = o.space_id AND p.id = o.payment_id
          JOIN categories c ON c.space_id = oi.space_id AND c.id = oi.category_id
          LEFT JOIN categories pc ON pc.space_id = c.space_id AND pc.id = c.parent_id
-         JOIN accounts fa ON fa.space_id = p.space_id AND fa.id = p.funding_account_id
+         LEFT JOIN accounts fa ON fa.space_id = p.space_id AND fa.id = p.funding_account_id
          LEFT JOIN accounts ca ON ca.space_id = p.space_id AND ca.id = p.channel_account_id
          LEFT JOIN users pu ON pu.id = p.payer_user_id
          WHERE ${where.sql}
@@ -935,9 +1150,10 @@ export async function queryLedger(
 
   const totalCount = countRow?.total_count ?? 0;
   const pageItemIds = itemRows.results.map((row) => row.id);
-  const [refundsByItem, reimbByItem] = await Promise.all([
-    loadRefundsByOrderItemIds(ctx.db, space.id, pageItemIds),
+  const [refundsByItem, reimbByItem, legsByPayment] = await Promise.all([
+    loadRefundsByOrderItemIds(ctx.db, space.id, pageItemIds, m1),
     loadReimbursementStatsByOrderItemIds(ctx.db, space.id, pageItemIds),
+    m1 ? loadPaymentLegs(ctx.db, space.id, [...new Set(itemRows.results.map((row) => row.payment_id))]) : null,
   ]);
 
   const items: LedgerItemRecord[] = itemRows.results.map((row) => {
@@ -977,6 +1193,9 @@ export async function queryLedger(
       space_id: row.space_id,
       order_id: row.order_id,
       payment_id: row.payment_id,
+      ...(m1 ? { settlement_role: row.settlement_role, detail_status: row.detail_status,
+        promo_unsplit: row.promo_unsplit === 1, beneficiary_id: row.beneficiary_id,
+        payment_legs: legsByPayment?.get(row.payment_id) ?? [] } : {}),
       title: row.title,
       merchant_name: row.merchant_name,
       category_id: row.category_id,
@@ -1089,7 +1308,9 @@ export async function getSpendingSummary(
   );
   const reimbursementBasis = parseOptionalReimbursementBasis(input.reimbursement_basis);
 
+  const m1 = await hasBillModel(ctx.db);
   const filters: FilterConditions = {
+    ...parseBillFilters(input, m1),
     dateFrom,
     dateTo,
     categoryId,
@@ -1115,6 +1336,7 @@ export async function getSpendingSummary(
     includeDateFilters: false,
   });
   const refundClauses = [refundWhere.sql];
+  if (m1) refundClauses.push("r.reconcile_status != 'draft_import'");
   const refundParams = [...refundWhere.params];
   if (dateFrom !== null) {
     refundClauses.push("r.refunded_on >= ?");
@@ -1127,11 +1349,33 @@ export async function getSpendingSummary(
 
   const today = ctx.clock.todayInTimeZone(space.timezone);
 
-  const [itemRows, refundFxRow, creditCardRows] = await Promise.all([
+  const refundSources = `FROM refunds r
+    JOIN order_items oi ON oi.space_id = r.space_id AND oi.id = r.order_item_id
+    JOIN orders o ON o.space_id = oi.space_id AND o.id = oi.order_id
+    JOIN payments p ON p.space_id = o.space_id AND p.id = o.payment_id
+    JOIN categories c ON c.space_id = oi.space_id AND c.id = oi.category_id
+    WHERE ${refundClauses.join(" AND ")}`;
+  const refundFx = async (): Promise<RefundFxAggregateRow | null> => {
+    if (m1 && fundingAccountId !== null) {
+      const rows = (await ctx.db.prepare(`SELECT p.id AS payment_id, r.fx_gain_loss_base_cents ${refundSources}`)
+        .bind(...refundParams).all<{ payment_id: string; fx_gain_loss_base_cents: number }>()).results;
+      const legs = await loadPaymentLegs(ctx.db, space.id, [...new Set(rows.map((row) => row.payment_id))]);
+      const cents = rows.reduce((sum, row) => sum + fundingShare(BigInt(row.fx_gain_loss_base_cents),
+        legs.get(row.payment_id) ?? [], fundingAccountId), 0n);
+      return { refund_count: rows.length, fx_gain_loss_base_cents: cents.toString() };
+    }
+    return ctx.db.prepare(`SELECT COUNT(*) AS refund_count,
+      CAST(COALESCE(SUM(r.fx_gain_loss_base_cents), 0) AS TEXT) AS fx_gain_loss_base_cents ${refundSources}`)
+      .bind(...refundParams).first<RefundFxAggregateRow>();
+  };
+
+  const [itemRows, refundFxRow, creditCardRows, receipts] = await Promise.all([
     ctx.db
       .prepare(
         `SELECT
            oi.id,
+           p.id AS payment_id,
+           ${m1 ? BILL_ITEM_COLUMNS + "," : ""}
            oi.accounting_type,
            oi.allocated_base_cents,
            CASE
@@ -1160,33 +1404,20 @@ export async function getSpendingSummary(
          JOIN payments p ON p.space_id = o.space_id AND p.id = o.payment_id
          JOIN categories c ON c.space_id = oi.space_id AND c.id = oi.category_id
          LEFT JOIN categories pc ON pc.space_id = c.space_id AND pc.id = c.parent_id
-         JOIN accounts fa ON fa.space_id = p.space_id AND fa.id = p.funding_account_id
+         LEFT JOIN accounts fa ON fa.space_id = p.space_id AND fa.id = p.funding_account_id
          LEFT JOIN accounts ca ON ca.space_id = p.space_id AND ca.id = p.channel_account_id
          LEFT JOIN users pu ON pu.id = p.payer_user_id
          LEFT JOIN (
            SELECT order_item_id, SUM(principal_base_cents) AS refunded_principal_base_cents
            FROM refunds
-           WHERE space_id = ?
+           WHERE space_id = ? ${m1 ? "AND reconcile_status != 'draft_import'" : ""}
            GROUP BY order_item_id
          ) rf ON rf.order_item_id = oi.id
          WHERE ${itemWhere.sql}`,
       )
       .bind(space.id, ...itemWhere.params)
       .all<SummaryItemRow>(),
-    ctx.db
-      .prepare(
-        `SELECT
-           COUNT(*) AS refund_count,
-           COALESCE(SUM(r.fx_gain_loss_base_cents), 0) AS fx_gain_loss_base_cents
-         FROM refunds r
-         JOIN order_items oi ON oi.space_id = r.space_id AND oi.id = r.order_item_id
-         JOIN orders o ON o.space_id = oi.space_id AND o.id = oi.order_id
-         JOIN payments p ON p.space_id = o.space_id AND p.id = o.payment_id
-         JOIN categories c ON c.space_id = oi.space_id AND c.id = oi.category_id
-         WHERE ${refundClauses.join(" AND ")}`,
-      )
-      .bind(...refundParams)
-      .first<RefundFxAggregateRow>(),
+    refundFx(),
     ctx.db
       .prepare(
         `SELECT id, name, currency, billing_day, due_day
@@ -1200,13 +1431,32 @@ export async function getSpendingSummary(
       )
       .bind(space.id, fundingAccountId, fundingAccountId, fundingAccountId)
       .all<CreditCardAccountRow>(),
+    receiptSummary(ctx.db, space, filters),
   ]);
 
-  const reimbByItem = await loadReimbursementStatsByOrderItemIds(
-    ctx.db,
-    space.id,
-    itemRows.results.map((row) => row.id),
-  );
+  const [reimbByItem, legsByPayment] = await Promise.all([
+    loadReimbursementStatsByOrderItemIds(ctx.db, space.id, itemRows.results.map((row) => row.id)),
+    m1 ? loadPaymentLegs(ctx.db, space.id, [...new Set(itemRows.results.map((row) => row.payment_id))])
+      : new Map<string, PaymentLeg[]>(),
+  ]);
+  const accountIds = [...new Set([...legsByPayment.values()].flatMap((legs) =>
+    legs.flatMap((leg) => leg.funding_account_id ? [leg.funding_account_id] : [])))];
+  const fundingAccounts = new Map<string, { name: string; currency: string; funding_subtype: FundingSubtype | null }>();
+  for (let start = 0; start < accountIds.length; start += SQL_IN_CHUNK_SIZE) {
+    const chunk = accountIds.slice(start, start + SQL_IN_CHUNK_SIZE);
+    const { results } = await ctx.db.prepare(
+      `SELECT id, name, currency, funding_subtype FROM accounts WHERE space_id = ? AND id IN (${chunk.map(() => "?").join(",")})`,
+    ).bind(space.id, ...chunk).all<{ id: string; name: string; currency: string; funding_subtype: FundingSubtype | null }>();
+    for (const account of results) fundingAccounts.set(account.id, account);
+  }
+  const roleBuckets = new Map<SettlementRole, { count: number; net: bigint }>();
+  const beneficiaryBuckets = new Map<string | null, { count: number; net: bigint }>();
+  function addExpense<K>(map: Map<K, { count: number; net: bigint }>, key: K, net: bigint) {
+    const bucket = map.get(key) ?? { count: 0, net: 0n };
+    bucket.count++;
+    bucket.net += net;
+    map.set(key, bucket);
+  }
 
   let dailyGross = 0n;
   let dailyRefundedPrincipal = 0n;
@@ -1288,9 +1538,11 @@ export async function getSpendingSummary(
   >();
 
   for (const row of itemRows.results) {
-    const allocated = BigInt(row.allocated_base_cents);
-    const refundedPrincipal = BigInt(row.refunded_principal_base_cents);
-    const postRefundBase = allocated - refundedPrincipal;
+    const legs = legsByPayment.get(row.payment_id) ?? [];
+    const selectedShare = (cents: bigint) => m1 && fundingAccountId ? fundingShare(cents, legs, fundingAccountId) : cents;
+    const originalAllocated = BigInt(row.allocated_base_cents);
+    const originalRefunded = BigInt(row.refunded_principal_base_cents);
+    const postRefundBase = originalAllocated - originalRefunded;
     const reimbStats = reimbByItem.get(row.id);
     const effectiveReimb = reimbStats
       ? computeEffectiveReimbursementDeduction({
@@ -1301,7 +1553,11 @@ export async function getSpendingSummary(
           basis: reimbursementBasis,
         })
       : 0n;
-    const net = postRefundBase - effectiveReimb;
+    const originalNet = postRefundBase - effectiveReimb;
+    const refundedPrincipal = selectedShare(originalRefunded);
+    const reimbursed = selectedShare(effectiveReimb);
+    const net = selectedShare(originalNet);
+    const allocated = net + refundedPrincipal + reimbursed;
     const isAsset = row.accounting_type === "asset_purchase";
     const isNeedsReview = row.effective_reconcile_status === "needs_review";
 
@@ -1317,12 +1573,16 @@ export async function getSpendingSummary(
     }
 
     includedItemCount += 1;
-    totalReimbursementDeduction += effectiveReimb;
+    totalReimbursementDeduction += reimbursed;
+    if (m1) {
+      addExpense(roleBuckets, row.settlement_role, net);
+      addExpense(beneficiaryBuckets, row.beneficiary_id, net);
+    }
     const accBucket = accountingBuckets.get(row.accounting_type)!;
     accBucket.itemCount += 1;
     accBucket.allocated += allocated;
     accBucket.refundedPrincipal += refundedPrincipal;
-    accBucket.reimbursementDeduction += effectiveReimb;
+    accBucket.reimbursementDeduction += reimbursed;
     accBucket.net += net;
 
     if (isAsset) {
@@ -1370,26 +1630,27 @@ export async function getSpendingSummary(
       }
     }
 
-    let fBucket = fundingBuckets.get(row.funding_account_id);
-    if (!fBucket) {
-      fBucket = {
-        funding_account_id: row.funding_account_id,
-        funding_account_name: row.funding_account_name,
-        funding_subtype: row.funding_subtype,
-        currency: row.funding_account_currency,
-        itemCount: 0,
-        net: 0n,
-        assetCount: 0,
-        assetNet: 0n,
+    const accountShares = m1
+      ? legs.flatMap((leg) => leg.funding_account_id && (!fundingAccountId || leg.funding_account_id === fundingAccountId)
+        ? [{ id: leg.funding_account_id, net: fundingShare(originalNet, legs, leg.funding_account_id) }] : [])
+      : row.funding_account_id ? [{ id: row.funding_account_id, net }] : [];
+    for (const share of accountShares) {
+      const acct = fundingAccounts.get(share.id);
+      const bucket = fundingBuckets.get(share.id) ?? {
+        funding_account_id: share.id,
+        funding_account_name: acct?.name ?? row.funding_account_name ?? share.id,
+        funding_subtype: acct?.funding_subtype ?? row.funding_subtype,
+        currency: acct?.currency ?? row.funding_account_currency ?? space.base_currency,
+        itemCount: 0, net: 0n, assetCount: 0, assetNet: 0n,
       };
-      fundingBuckets.set(row.funding_account_id, fBucket);
-    }
-    if (isAsset) {
-      fBucket.assetCount += 1;
-      fBucket.assetNet += net;
-    } else {
-      fBucket.itemCount += 1;
-      fBucket.net += net;
+      if (isAsset) {
+        bucket.assetCount++;
+        bucket.assetNet += share.net;
+      } else {
+        bucket.itemCount++;
+        bucket.net += share.net;
+      }
+      fundingBuckets.set(share.id, bucket);
     }
 
     const chKey = row.channel_account_id ?? "__direct__";
@@ -1528,9 +1789,20 @@ export async function getSpendingSummary(
     today,
     creditCardRows.results,
     excludeNeedsReview,
+    m1,
   );
 
+  const itemLevelNet = dailyNet + assetNet;
+  const totalNet = itemLevelNet - BigInt(receipts.unmatched_refunds_base_cents);
   return {
+    ...receipts,
+    item_level_net_expense_base_cents: safeSignedMinorUnits(itemLevelNet),
+    total_net_expense_base_cents: safeSignedMinorUnits(totalNet),
+    net_balance_base_cents: safeSignedMinorUnits(BigInt(receipts.total_income_base_cents) - totalNet),
+    by_settlement_role: [...roleBuckets].map(([settlement_role, { count, net }]) =>
+      ({ settlement_role, item_count: count, net_base_cents: safeSignedMinorUnits(net) })),
+    by_beneficiary: [...beneficiaryBuckets].map(([beneficiary_id, { count, net }]) =>
+      ({ beneficiary_id, item_count: count, net_base_cents: safeSignedMinorUnits(net) })),
     space_id: space.id,
     base_currency: space.base_currency,
     timezone: space.timezone,
@@ -1543,6 +1815,8 @@ export async function getSpendingSummary(
       channel_account_id: channelAccountId,
       payer_user_id: payerUserId,
       accounting_type: accountingType,
+      ...(m1 ? { settlement_role: filters.settlementRole, detail_status: filters.detailStatus,
+        beneficiary_id: filters.beneficiaryId } : {}),
       exclude_needs_review: excludeNeedsReview,
     },
     reimbursement_basis: reimbursementBasis,
@@ -1577,6 +1851,7 @@ async function computeCreditCardCycles(
   today: CalendarDate,
   cards: readonly CreditCardAccountRow[],
   excludeNeedsReview: boolean,
+  m1: boolean,
 ): Promise<CreditCardCycleSummary[]> {
   if (cards.length === 0) return [];
 
@@ -1593,7 +1868,7 @@ async function computeCreditCardCycles(
   }
 
   const cardIds = cards.map((card) => card.id);
-  const allRows: CreditCardCycleItemRow[] = [];
+  const rowsById = new Map<string, CreditCardCycleItemRow>();
 
   for (let start = 0; start < cardIds.length; start += SQL_IN_CHUNK_SIZE) {
     const chunk = cardIds.slice(start, start + SQL_IN_CHUNK_SIZE);
@@ -1601,6 +1876,8 @@ async function computeCreditCardCycles(
     const { results } = await db
       .prepare(
         `SELECT
+           oi.id AS item_id,
+           p.id AS payment_id,
            p.funding_account_id,
            p.paid_on,
            oi.accounting_type,
@@ -1619,22 +1896,25 @@ async function computeCreditCardCycles(
          LEFT JOIN (
            SELECT order_item_id, SUM(principal_base_cents) AS refunded_principal_base_cents
            FROM refunds
-           WHERE space_id = ?
+           WHERE space_id = ? ${m1 ? "AND reconcile_status != 'draft_import'" : ""}
            GROUP BY order_item_id
          ) rf ON rf.order_item_id = oi.id
          WHERE oi.space_id = ?
            AND oi.reconcile_status != 'draft_import'
            AND o.reconcile_status != 'draft_import'
            AND p.reconcile_status != 'draft_import'
-           AND p.funding_account_id IN (${placeholders})
+           AND ${m1 ? `EXISTS (SELECT 1 FROM payment_legs pl WHERE pl.space_id = p.space_id AND pl.payment_id = p.id
+             AND pl.leg_type = 'funding_account' AND pl.funding_account_id IN (${placeholders}))`
+             : `p.funding_account_id IN (${placeholders})`}
            AND p.paid_on >= ?
            AND p.paid_on <= ?`,
       )
       .bind(spaceId, spaceId, ...chunk, minStart, maxEnd)
       .all<CreditCardCycleItemRow>();
-    allRows.push(...results);
+    for (const row of results) rowsById.set(row.item_id, row);
   }
 
+  const cycleLegs = m1 ? await loadPaymentLegs(db, spaceId, [...new Set([...rowsById.values()].map((row) => row.payment_id))]) : null;
   return cardWindows.map(({ card, window }) => {
     let itemCount = 0;
     let gross = 0n;
@@ -1643,9 +1923,11 @@ async function computeCreditCardCycles(
     let assetNet = 0n;
     let needsReviewCount = 0;
 
-    for (const row of allRows) {
+    for (const row of rowsById.values()) {
+      const legs = cycleLegs?.get(row.payment_id) ?? [];
+      const matchesCard = m1 ? legs.some((leg) => leg.funding_account_id === card.id) : row.funding_account_id === card.id;
       if (
-        row.funding_account_id !== card.id ||
+        !matchesCard ||
         row.paid_on < window.cycle_start_on ||
         row.paid_on > window.cycle_end_on
       ) {
@@ -1656,9 +1938,11 @@ async function computeCreditCardCycles(
         needsReviewCount += 1;
         if (excludeNeedsReview) continue;
       }
-      const allocated = BigInt(row.allocated_base_cents);
-      const refunded = BigInt(row.refunded_principal_base_cents);
-      const net = allocated - refunded;
+      const originalAllocated = BigInt(row.allocated_base_cents);
+      const originalRefunded = BigInt(row.refunded_principal_base_cents);
+      const net = m1 ? fundingShare(originalAllocated - originalRefunded, legs, card.id) : originalAllocated - originalRefunded;
+      const refunded = m1 ? fundingShare(originalRefunded, legs, card.id) : originalRefunded;
+      const allocated = net + refunded;
       itemCount += 1;
       gross += allocated;
       refundedPrincipal += refunded;

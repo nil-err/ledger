@@ -66,6 +66,7 @@ it("keeps every registered MCP inputSchema below 1800 UTF-8 bytes", async () => 
       tools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
     };
   }>();
+  expect(tools).toHaveLength(12);
   expect(tools.map(({ name }) => name)).toEqual(expect.arrayContaining([
     "list_spaces",
     "set_default_space",
@@ -73,6 +74,7 @@ it("keeps every registered MCP inputSchema below 1800 UTF-8 bytes", async () => 
     "record_transfer",
     "record_purchase",
     "record_refund",
+    "record_income",
     "query_ledger",
     "get_spending_summary",
     "manage_reimbursement",

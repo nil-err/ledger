@@ -1096,7 +1096,7 @@ CREATE INDEX idx_transfers_from_acct ON transfers(space_id, from_account_id);
 CREATE INDEX idx_transfers_to_acct ON transfers(space_id, to_account_id);
 CREATE INDEX idx_transfers_batch ON transfers(space_id, import_batch_id) WHERE import_batch_id IS NOT NULL;
 
--- [Migration: M1 / 0010] 4. 重建 idempotency_records：扩展 record_income 与 import_batch_chunk（零入向外键）
+-- [Migration: M1 / 0010] 4. 重建 idempotency_records：扩展 record_income、link_unmatched_refund 与 import_batch_chunk（零入向外键）
 CREATE TABLE _tmp_idempotency_records (
   space_id TEXT NOT NULL,
   scope TEXT NOT NULL,
@@ -1122,6 +1122,7 @@ CREATE TABLE idempotency_records (
     'record_refund',
     'record_transfer',
     'record_income',
+    'link_unmatched_refund',
     'record_reimbursement_payout',
     'log_consumable_event',
     'import_batch_draft',
@@ -2089,7 +2090,7 @@ Cloudflare D1（远程 `wrangler d1 migrations apply` 与本地 `workerd` `db.ba
 | `0010` (M1) | `accounts` | `funding_subtype` CHECK 扩 `investment` | `transfers(from/to)`、`payments(channel/funding)`、`reimbursement_payouts(reimbursed_account)` | 保留全部列与 `UNIQUE(space_id, id, account_kind)` |
 | `0010` (M1) | `categories` | 新增 `direction`、同向自引用复合 FK 与 `UNIQUE(space_id, id, direction)` | `categories` 自引用、`order_items(category_id)` | 存量统一回填 `direction = 'expense'`，按 `ORDER BY level ASC, id ASC` 回灌；索引升级为 `uq_categories_space_dir_parent_name` |
 | `0010` (M1) | `transfers` | `transfer_type` CHECK 扩理财申购/赎回 | 无入向外键 | 原样回灌并重建 4 个索引 |
-| `0010` (M1) | `idempotency_records` | `scope` CHECK 扩 `record_income`、`import_batch_chunk` | 无入向外键 | 原样回灌并重建 2 个索引（沿用 `0008` 先例） |
+| `0010` (M1) | `idempotency_records` | `scope` CHECK 扩 `record_income`、`link_unmatched_refund`、`import_batch_chunk` | 无入向外键 | 原样回灌并重建 2 个索引（沿用 `0008` 先例） |
 | `0010` (M1) | `payments` | 放宽 `funding_account_id` 为可空、增 `settlement_role`/`beneficiary_id`/`detail_status`/`promo_unsplit` 及复合 FK | `orders(payment_id)`、`file_links(payment_id)`、`upload_tickets(payment_id)` | 先建 `beneficiaries`；存量 `amount_cents = 0` 的 `funding_account_id` 归一置 `NULL`；紧接建 `payment_legs` 并确定性回填主腿与 `channel_promo` 腿 |
 | `0010` (M1) | `order_items` | 增 `beneficiary_id` 复合 FK 与 `category_direction = 'expense'` 复合 FK | `allocation_adjustments`、`refunds`、`reimbursement_items`、`file_links`、`upload_tickets` | 存量回填 `category_direction = 'expense'`、`beneficiary_id = NULL` |
 | `0010` (M1) | `refunds` | 放宽 `order_item_id` 为可空、增 `match_status`/`candidate_order_item_id`/通道入账列与独立乐观锁 | 无入向外键 | 存量置 `match_status = 'matched'`；若归属 `import_batches.status = 'draft'` 则保留 `reconcile_status = 'draft_import'`，否则 `'reconciled'`；拆双部分唯一外部单号索引 |

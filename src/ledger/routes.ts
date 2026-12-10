@@ -1,3 +1,5 @@
+import { createBeneficiary, deleteBeneficiary, listBeneficiaries, updateBeneficiary } from "./beneficiaries";
+import { listIncomes, recordIncome } from "./incomes";
 import type { Context, Hono } from "hono";
 import { AuthError, LIVE_WEB_SESSION } from "../auth/identity";
 import type { WebEnv } from "../auth/routes";
@@ -100,6 +102,20 @@ function parseOptionalIntQuery(value: string | undefined, errorCode: string): nu
   return parsed;
 }
 
+function withDirection(c: WebContext, body: Record<string, unknown>) {
+  const direction = c.req.query("direction");
+  if (direction === undefined) return body;
+  if (body.direction !== undefined && body.direction !== direction) throw new AuthError(400, "invalid_direction");
+  return { ...body, direction };
+}
+
+function withIdempotencyHeader(c: WebContext, body: Record<string, unknown>) {
+  const key = c.req.header("Idempotency-Key")?.trim();
+  if (!key) return body;
+  if (body.idempotency_key !== undefined && body.idempotency_key !== key) throw new AuthError(400, "invalid_idempotency_key");
+  return { ...body, idempotency_key: key };
+}
+
 export function registerLedgerRoutes(app: Hono<WebEnv>, { clock }: AppDeps): void {
   const actorOf = (c: WebContext): ActorContext => {
     const session = c.get("session");
@@ -152,14 +168,14 @@ export function registerLedgerRoutes(app: Hono<WebEnv>, { clock }: AppDeps): voi
   app.get("/api/spaces/:spaceId/categories", async (c) => {
     const includeArchived = parseIncludeArchivedQuery(c.req.query("include_archived"));
     const { categories, tree } = await listCategories(actorOf(c), c.req.param("spaceId"), {
-      includeArchived,
+      includeArchived, direction: c.req.query("direction"),
     });
     return c.json({ categories, tree });
   });
 
   app.post("/api/spaces/:spaceId/categories", async (c) => {
     const body = await parseJsonObject(c);
-    const { category } = await createCategory(actorOf(c), c.req.param("spaceId"), body);
+    const { category } = await createCategory(actorOf(c), c.req.param("spaceId"), withDirection(c, body));
     return c.json({ category }, 201);
   });
 
@@ -178,14 +194,55 @@ export function registerLedgerRoutes(app: Hono<WebEnv>, { clock }: AppDeps): voi
       actorOf(c),
       c.req.param("spaceId"),
       c.req.param("categoryId"),
-      body,
+      withDirection(c, body),
     );
     return c.json({ category });
   });
 
   app.delete("/api/spaces/:spaceId/categories/:categoryId", async (c) => {
-    await deleteCategory(actorOf(c), c.req.param("spaceId"), c.req.param("categoryId"));
+    await deleteCategory(actorOf(c), c.req.param("spaceId"), c.req.param("categoryId"), c.req.query("direction"));
     return c.body(null, 204);
+  });
+
+  app.get("/api/spaces/:spaceId/beneficiaries", async (c) => {
+    const { beneficiaries } = await listBeneficiaries(actorOf(c), c.req.param("spaceId"),
+      parseIncludeArchivedQuery(c.req.query("include_archived")));
+    return c.json({ beneficiaries });
+  });
+
+  app.post("/api/spaces/:spaceId/beneficiaries", async (c) => {
+    const { beneficiary } = await createBeneficiary(actorOf(c), c.req.param("spaceId"), await parseJsonObject(c));
+    return c.json({ beneficiary }, 201);
+  });
+
+  app.patch("/api/spaces/:spaceId/beneficiaries/:beneficiaryId", async (c) => {
+    const { beneficiary } = await updateBeneficiary(actorOf(c), c.req.param("spaceId"),
+      c.req.param("beneficiaryId"), await parseJsonObject(c));
+    return c.json({ beneficiary });
+  });
+
+  app.delete("/api/spaces/:spaceId/beneficiaries/:beneficiaryId", async (c) => {
+    await deleteBeneficiary(actorOf(c), c.req.param("spaceId"), c.req.param("beneficiaryId"));
+    return c.body(null, 204);
+  });
+
+  app.get("/api/spaces/:spaceId/incomes", async (c) => {
+    const payload = Object.fromEntries(["from_on", "to_on", "income_type", "category_id", "channel_account_id",
+      "destination_account_id", "beneficiary_id", "recipient_user_id"].map((key) => [key, c.req.query(key)]));
+    const result = await listIncomes(actorOf(c), { ...payload, space_id: c.req.param("spaceId"),
+      exclude_needs_review: parseOptionalBooleanQuery(c.req.query("exclude_needs_review"), "invalid_exclude_needs_review"),
+      limit: parseOptionalIntQuery(c.req.query("limit"), "invalid_limit"),
+      offset: parseOptionalIntQuery(c.req.query("offset"), "invalid_offset"),
+    });
+    return c.json(result);
+  });
+
+  app.post("/api/spaces/:spaceId/incomes", async (c) => {
+    const body = withIdempotencyHeader(c, await parseJsonObject(c));
+    const spaceId = c.req.param("spaceId");
+    if (body.space_id !== undefined && body.space_id !== spaceId) throw new AuthError(400, "invalid_space_id");
+    const result = await recordIncome(actorOf(c), { ...body, space_id: spaceId });
+    return c.json(result, result.idempotent_replay ? 200 : 201);
   });
 
   app.get("/api/spaces/:spaceId/transfers", async (c) => {
@@ -285,6 +342,10 @@ export function registerLedgerRoutes(app: Hono<WebEnv>, { clock }: AppDeps): voi
     const offset = parseOptionalIntQuery(c.req.query("offset"), "invalid_offset");
     const payload: Record<string, unknown> = {
       space_id: spaceId,
+      settlement_role: c.req.query("settlement_role"),
+      beneficiary_id: c.req.query("beneficiary_id"),
+      detail_status: c.req.query("detail_status"),
+      record_type: c.req.query("record_type"),
       ...(c.req.query("date_from") !== undefined ? { date_from: c.req.query("date_from") } : {}),
       ...(c.req.query("date_to") !== undefined ? { date_to: c.req.query("date_to") } : {}),
       ...(c.req.query("category_id") !== undefined ? { category_id: c.req.query("category_id") } : {}),
@@ -321,6 +382,9 @@ export function registerLedgerRoutes(app: Hono<WebEnv>, { clock }: AppDeps): voi
     );
     const payload: Record<string, unknown> = {
       space_id: spaceId,
+      settlement_role: c.req.query("settlement_role"),
+      beneficiary_id: c.req.query("beneficiary_id"),
+      detail_status: c.req.query("detail_status"),
       ...(c.req.query("date_from") !== undefined ? { date_from: c.req.query("date_from") } : {}),
       ...(c.req.query("date_to") !== undefined ? { date_to: c.req.query("date_to") } : {}),
       ...(c.req.query("category_id") !== undefined ? { category_id: c.req.query("category_id") } : {}),
@@ -524,7 +588,7 @@ export function registerLedgerRoutes(app: Hono<WebEnv>, { clock }: AppDeps): voi
   });
 
   app.post("/api/spaces/:spaceId/review-queue/resolve", async (c) => {
-    const body = await parseJsonObject(c);
+    const body = withIdempotencyHeader(c, await parseJsonObject(c));
     const spaceId = c.req.param("spaceId");
     if (body.space_id !== undefined && body.space_id !== spaceId) {
       throw new AuthError(400, "invalid_space_id");

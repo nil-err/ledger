@@ -180,7 +180,7 @@ export class Identity {
         this.db.prepare(`INSERT INTO space_members (space_id, user_id, role, joined_at)
           VALUES (?, ?, 'owner', ?)`).bind(personalSpace, userId, nowIso),
         this.db.prepare("UPDATE users SET default_space_id = ? WHERE id = ?").bind(personalSpace, userId),
-        ...(seedCategories ? buildDefaultCategorySeedStatements(this.db, personalSpace, nowIso) : []),
+        ...(seedCategories ? await buildDefaultCategorySeedStatements(this.db, personalSpace, nowIso) : []),
       );
     } else if (bootstrap) {
       throw new AuthError(409, "bootstrap_closed");
