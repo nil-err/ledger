@@ -260,3 +260,7 @@ button.danger { color: var(--error); }
 @media (max-width: 26rem) {
   form label { flex-basis: 100%; }
 }
+
+.funding-rows { display: grid; gap: .65rem; flex-basis: 100%; }
+.funding-row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: end; }
+.funding-row label { min-width: min(100%, 12rem); }

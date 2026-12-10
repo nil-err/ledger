@@ -1,9 +1,14 @@
 import { centsToDecimalString, parseDecimalToCents } from "./account-payload";
-import type { CategoryTreeItem } from "./dictionaries";
+import { categoryOptions, type AccountItem, type BeneficiaryItem, type CategoryTreeItem } from "./dictionaries";
+import {
+  activeAccountOptions, beneficiaryOptions, idempotencyKeyForSubmission, INCOME_TYPE_LABELS, PAYMENT_LEG_LABELS,
+  refundStatusLabel, type IncomeItem, type LedgerApi, type OrphanRefund, type PaymentLeg,
+} from "./bill-model";
+import type { OrderItemCandidate } from "./reimbursements";
 import type { AccountingType, OverviewSpace } from "./overview";
 
-export type ReviewQueueType = "order_items" | "payments" | "reimbursements";
-type ReviewSectionFilter = "all" | "items" | "frozen" | "payments" | "reimbursements";
+export type ReviewQueueType = "order_items" | "payments" | "reimbursements" | "refunds" | "incomes";
+type ReviewSectionFilter = "all" | "items" | "frozen" | "payments" | "reimbursements" | "refunds" | "incomes";
 
 export interface ReviewQueueOrderItem {
   order_item_id: string;
@@ -68,8 +73,9 @@ export interface ReviewQueuePayment {
   version: number;
   paid_on: string;
   paid_at: string;
-  funding_account_id: string;
-  funding_account_name: string;
+  funding_account_id: string | null;
+  funding_account_name: string | null;
+  payment_legs?: PaymentLeg[];
   channel_account_id: string | null;
   channel_account_name: string | null;
   external_payment_no: string | null;
@@ -152,6 +158,8 @@ export interface ReviewQueueResponse {
   order_items: ReviewQueueOrderItem[];
   payments: ReviewQueuePayment[];
   reimbursements: ReviewQueueReimbursement[];
+  refunds?: OrphanRefund[];
+  incomes?: IncomeItem[];
 }
 
 interface FrozenAdjustTarget {
@@ -173,7 +181,7 @@ interface FrozenAdjustTarget {
 }
 
 export interface ReviewUiDeps {
-  api<T>(path: string, method?: string, body?: object): Promise<T>;
+  api: LedgerApi;
   inform(text: string, isError?: boolean): void;
   onSelectSpace(spaceId: string): Promise<void>;
   onOpenReimbursements(): Promise<void>;
@@ -182,7 +190,31 @@ export interface ReviewUiDeps {
 
 export const REVIEW_ERRORS: Readonly<Record<string, string>> = {
   invalid_review_type: "待核对类型筛选参数无效。",
-  invalid_title: "请输入 1–200 个字符的明细标题。",
+  invalid_title: "请输入 1–200 个字符的标题。",
+  invalid_refund_id: "退款记录编号无效。",
+  refund_not_found: "未找到该退款记录。",
+  refund_write_conflict: "退款或原单状态已变化，请刷新队列后重试。",
+  external_refund_already_recorded: "原单已有相同外部退款单号。",
+  order_item_not_refundable: "该消费明细当前无法回挂退款。",
+  refund_currency_mismatch: "退款币种与原消费明细币种不一致。",
+  refund_exceeds_allocated_order: "退款金额超过该消费明细的剩余可退金额。",
+  invalid_income_id: "收入记录编号无效。",
+  income_not_found: "未找到该收入记录。",
+  income_write_conflict: "收入或相关字典已变化，请刷新队列后重试。",
+  invalid_destination_account_id: "请选择入账资金账户。",
+  invalid_expected_version: "记录版本无效，请刷新队列。",
+  invalid_expected_payment_version: "支付版本无效，请刷新队列。",
+  invalid_reconcile_note: "核对说明最多 500 个字符。",
+  funding_account_required: "请选择有效的资金账户，支付渠道不能用作资金账户。",
+  payment_funding_incomplete: "请先补齐资金账户再确认支付核对。",
+  payment_funding_already_present: "该支付的资金账户已补齐，或当前状态无法补齐，请刷新队列。",
+  invalid_payment_legs: "资金腿与已有优惠腿合计最多 50 条。",
+  invalid_leg_type: "资金构成类型无效。",
+  invalid_label: "资金腿标签最多 200 个字符。",
+  invalid_payment_leg_account: "每条资金腿须选择一个不同的资金账户。",
+  payment_leg_discount_or_account_mismatch: "优惠腿或资金账户与原支付不一致，请刷新队列。",
+  payment_leg_amount_mismatch: "资金腿合计须等于支付实付金额。",
+  payment_leg_base_amount_mismatch: "资金腿的本位币金额与原支付实付本位币金额不一致。",
   invalid_payment_id: "支付记录编号无效。",
   payment_not_found: "未找到该支付记录。",
   payment_not_reconcilable: "草稿导入中的支付记录不能直接确认核对。",
@@ -356,9 +388,16 @@ export async function buildReviewPage(params: {
   selectedSpace: OverviewSpace;
   defaultSpaceId: string | null;
   categoryTree: CategoryTreeItem[];
+  incomeCategoryTree: CategoryTreeItem[];
+  accounts: AccountItem[];
+  beneficiaries: BeneficiaryItem[];
   deps: ReviewUiDeps;
 }): Promise<HTMLElement> {
-  const { spaces, selectedSpace, defaultSpaceId, categoryTree, deps } = params;
+  const { spaces, selectedSpace, defaultSpaceId, categoryTree, incomeCategoryTree, accounts, beneficiaries, deps } = params;
+  const fundingOptions = activeAccountOptions(accounts, "funding_account");
+  const accountNames = new Map(accounts.map((account) => [account.id, account.name]));
+  const incomeCategories = categoryOptions(incomeCategoryTree);
+  let recentItems: OrderItemCandidate[] = [];
   const container = node("div", undefined, "review-page");
   const base = `/api/spaces/${selectedSpace.id}`;
 
@@ -368,7 +407,7 @@ export async function buildReviewPage(params: {
     node("h2", "待核对队列", "page-title"),
     node(
       "p",
-      `${selectedSpace.kind === "personal" ? "个人空间" : "家庭空间"} · 本位币 ${selectedSpace.base_currency} · 集中处理估算明细、冻结分摊调整、合并支付差额与超额报销提醒`,
+      `${selectedSpace.kind === "personal" ? "个人空间" : "家庭空间"} · 本位币 ${selectedSpace.base_currency}`,
       "muted detail",
     ),
   );
@@ -438,7 +477,7 @@ export async function buildReviewPage(params: {
 
     const payCard = node("article", undefined, "panel metric-card");
     payCard.append(
-      node("p", "合并支付差额复核", "metric-label"),
+      node("p", "支付差额与资金账户", "metric-label"),
       node("p", `${data.counts.payments} 笔`, "metric-value"),
       node("p", "核对实付与子明细合计差额", "muted detail"),
     );
@@ -455,6 +494,14 @@ export async function buildReviewPage(params: {
     );
 
     grid.append(totalCard, itemCard, payCard, reimbCard);
+    for (const [label, count] of [
+      ["孤儿 / 候选退款", data.refunds?.length ?? 0],
+      ["待补入账账户", data.incomes?.length ?? 0],
+    ] as const) {
+      const card = node("article", undefined, "panel metric-card");
+      card.append(node("p", label, "metric-label"), node("p", `${count} 笔`, "metric-value"));
+      grid.append(card);
+    }
     return grid;
   }
 
@@ -464,7 +511,9 @@ export async function buildReviewPage(params: {
       { key: "all", label: `全部分区（${data.total_count}）` },
       { key: "items", label: `估算与待核对明细（${data.order_items.length}）` },
       { key: "frozen", label: `冻结明细审计调整（${frozenCount}）` },
-      { key: "payments", label: `合并支付差额（${data.payments.length}）` },
+      { key: "payments", label: `支付差额与资金账户（${data.payments.length}）` },
+      { key: "refunds", label: `孤儿 / 候选退款（${data.refunds?.length ?? 0}）` },
+      { key: "incomes", label: `待补入账账户（${data.incomes?.length ?? 0}）` },
       { key: "reimbursements", label: `超额报销提醒（${data.reimbursements.length}）` },
     ];
     for (const tab of tabs) {
@@ -748,17 +797,258 @@ export async function buildReviewPage(params: {
     return panel;
   }
 
+  const resolvePath = `${base}/review-queue/resolve`;
+
+  function reviewForm(label: string, fields: HTMLElement[], submitTask: () => Promise<string>) {
+    const form = node("form", undefined, "review-inline-form");
+    const submit = node("button", label, "primary");
+    submit.type = "submit";
+    form.append(...fields, submit);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (!submit.disabled) void runAction(submit, submitTask);
+    });
+    return form;
+  }
+
+  function reviewButton(label: string, task: () => Promise<string>) {
+    const button = node("button", label);
+    button.type = "button";
+    button.addEventListener("click", () => void runAction(button, task));
+    return button;
+  }
+
+  function reviewPanel(title: string, empty: string, cards: HTMLElement[]) {
+    const panel = node("section", undefined, "panel");
+    panel.append(node("h2", title));
+    const list = node("div", undefined, "ledger-list");
+    if (!cards.length) list.append(node("p", empty, "muted empty-hint"));
+    list.append(...cards);
+    panel.append(list);
+    return panel;
+  }
+
+  function renderRefundsSection(refunds: OrphanRefund[]) {
+    const cards = refunds.map((refund) => {
+      const card = node("article", undefined, "review-card");
+      const title = node("div", undefined, "ledger-title-line");
+      title.append(
+        node("span", refund.refunded_on, "date-pill"),
+        node("strong", refund.counterparty_name ?? "对方未提供"),
+        node("span", refundStatusLabel(refund), "badge badge-warn"),
+        node("strong", formatMoney(refund.amount_cents, refund.currency)),
+      );
+      const meta = node("div", undefined, "detail-box");
+      const accountName = (id: string | null) => id ? accountNames.get(id) ?? "未命名账户" : "未指定";
+      meta.append(
+        detailRow("外部退款单号", refund.external_refund_no ?? "未提供"),
+        detailRow("规范化原单号", refund.original_external_order_no ?? "未提供"),
+        detailRow("本位币退款额", formatMoney(refund.base_amount_cents, selectedSpace.base_currency)),
+        detailRow("入账账户 / 渠道", `${accountName(refund.destination_account_id)} / ${accountName(refund.channel_account_id)}`),
+      );
+      if (refund.candidate_order_item_id) {
+        const candidate = [refund.candidate_title ?? refund.candidate_order_item_id, refund.candidate_merchant_name];
+        if (refund.candidate_currency && refund.candidate_allocated_order_cents !== null) {
+          candidate.push(formatMoney(refund.candidate_allocated_order_cents, refund.candidate_currency));
+        }
+        meta.append(detailRow("候选消费明细", candidate.filter(Boolean).join(" · ")));
+      }
+
+      const target = makeSelect("order_item_id", [
+        { value: "", label: "选择近期消费明细" },
+        ...recentItems.map((entry) => ({
+          value: entry.id,
+          label: `${entry.paid_on} · ${entry.title}（${entry.merchant_name}）`,
+        })),
+      ], "");
+      const manual = node("input");
+      manual.name = "manual_order_item_id";
+      manual.maxLength = 128;
+      manual.placeholder = "可填写较早的明细 ID";
+      const common = { refund_id: refund.id, expected_version: refund.version };
+      const keyForLink = idempotencyKeyForSubmission();
+
+      async function link(orderItemId: string) {
+        if (!orderItemId) throw new Error("请选择消费明细或填写明细 ID。");
+        const body = { ...common, action: "link_orphan_refund", order_item_id: orderItemId };
+        await deps.api(resolvePath, "POST", body, keyForLink(body));
+        return "退款已回挂原单。";
+      }
+
+      const actions = node("div", undefined, "actions");
+      if (refund.match_status === "candidate") {
+        const candidateId = refund.candidate_order_item_id;
+        if (candidateId) actions.append(reviewButton("确认挂接候选", () => link(candidateId)));
+        actions.append(reviewButton("驳回候选", async () => {
+          await deps.api(resolvePath, "POST", { ...common, action: "reject_refund_candidate" });
+          return "已驳回候选，可继续选择原单。";
+        }));
+      } else {
+        const confirm = node("button", "确认为永久跨期孤儿");
+        confirm.type = "button";
+        confirm.addEventListener("click", () => {
+          if (!window.confirm("确认将这笔退款按退款日期计入未匹配退款冲减，并结束本次核对？")) return;
+          void runAction(confirm, async () => {
+            await deps.api(resolvePath, "POST", { ...common, action: "confirm_orphan_refund" });
+            return "已确认永久跨期孤儿退款。";
+          });
+        });
+        actions.append(confirm);
+      }
+      card.append(title, meta, actions, reviewForm("回挂原单", [
+        labeled("近期消费明细", target), labeled("手动指定消费明细 ID（优先）", manual),
+      ], () => link(manual.value.trim() || target.value)));
+      return card;
+    });
+    return reviewPanel("孤儿 / 候选退款", "暂无待核对退款。", cards);
+  }
+
+  function renderIncomeReviewSection(incomes: IncomeItem[]) {
+    const cards = incomes.map((income) => {
+      const card = node("article", undefined, "review-card");
+      const title = node("div", undefined, "ledger-title-line");
+      title.append(
+        node("span", income.received_on, "date-pill"),
+        node("strong", income.title),
+        node("span", INCOME_TYPE_LABELS[income.income_type], "badge"),
+        node("strong", formatMoney(income.amount_cents, income.currency)),
+      );
+      const categoryPath = [income.parent_category_name, income.category_name].filter(Boolean).join(" / ");
+      card.append(title, node("p", `对方：${income.counterparty_name} · ${categoryPath} · 本位币 ${formatMoney(income.base_amount_cents, selectedSpace.base_currency)}`, "muted detail"),
+        node("p", income.reconcile_note || "待补入账账户", "review-block-hint"));
+      if (income.note) card.append(node("p", `备注：${income.note}`, "muted detail"));
+
+      const funding = makeSelect("destination_account_id", [
+        { value: "", label: "选择资金账户" }, ...fundingOptions,
+      ], "");
+      funding.required = true;
+      const category = makeSelect("category_id", [
+        { value: "", label: "选择收入分类" }, ...incomeCategories,
+      ], incomeCategories.some((entry) => entry.value === income.category_id) ? income.category_id : "");
+      category.required = true;
+      const beneficiary = makeSelect("beneficiary_id", [
+        { value: "", label: "未指定" }, ...beneficiaryOptions(beneficiaries, true),
+      ], income.beneficiary_id ?? "");
+      const note = node("input");
+      note.name = "reconcile_note";
+      note.maxLength = 500;
+      note.value = income.reconcile_note ?? "";
+      card.append(reviewForm("补齐并确认收入", [
+        labeled("入账账户", funding), labeled("收入分类", category),
+        labeled("受益人", beneficiary), labeled("核对说明", note),
+      ], async () => {
+        await deps.api(resolvePath, "POST", {
+          action: "complete_income_account",
+          income_id: income.id,
+          expected_version: income.version,
+          destination_account_id: funding.value,
+          category_id: category.value,
+          beneficiary_id: beneficiary.value || null,
+          reconcile_note: note.value.trim() || null,
+        });
+        return "入账账户已补齐，收入已核对。";
+      }));
+      return card;
+    });
+    return reviewPanel("待补入账账户的收入", "暂无待核对收入。", cards);
+  }
+
+  function renderFundingForm(payment: ReviewQueuePayment) {
+    const details = node("details", undefined, "inline-edit review-inline-edit");
+    details.append(node("summary", "补齐资金账户"));
+    const discounts = payment.payment_legs ?? [];
+    for (const leg of discounts) {
+      details.append(node("p", `保留 ${PAYMENT_LEG_LABELS[leg.leg_type]}${leg.label ? ` · ${leg.label}` : ""} · ${formatMoney(leg.amount_cents, payment.currency)}`, "muted detail"));
+    }
+    if (!fundingOptions.length) {
+      details.append(node("p", "请先在设置中新增可用资金账户。", "muted detail"));
+      return details;
+    }
+
+    const rows = node("div", undefined, "funding-rows");
+    const add = node("button", "添加资金腿");
+    add.type = "button";
+    const entries = new Map<HTMLElement, { account: HTMLSelectElement; amount: HTMLInputElement }>();
+    const limit = Math.min(fundingOptions.length, 50 - discounts.length);
+    function syncRows() {
+      add.disabled = entries.size >= limit;
+      for (const [index, row] of Array.from(entries.keys()).entries()) {
+        const remove = row.querySelector("button")!;
+        remove.disabled = entries.size === 1;
+        remove.setAttribute("aria-label", `移除第 ${index + 1} 条资金腿`);
+        const single = entries.size === 1;
+        const amount = entries.get(row)!.amount;
+        amount.disabled = single;
+        if (single) amount.value = centsToDecimalString(payment.amount_cents);
+      }
+    }
+    function addRow() {
+      const row = node("div", undefined, "funding-row");
+      const account = makeSelect("funding_account_id", [
+        { value: "", label: "选择资金账户" }, ...fundingOptions,
+      ], "");
+      account.required = true;
+      const amount = node("input");
+      amount.name = "leg_amount";
+      amount.inputMode = "decimal";
+      amount.required = true;
+      const remove = node("button", "移除");
+      remove.type = "button";
+      remove.addEventListener("click", () => {
+        entries.delete(row);
+        row.remove();
+        syncRows();
+      });
+      entries.set(row, { account, amount });
+      row.append(labeled("资金账户", account), labeled(`实付金额（${payment.currency}）`, amount), remove);
+      rows.append(row);
+      syncRows();
+    }
+    add.addEventListener("click", () => {
+      if (entries.size < limit) addRow();
+    });
+    addRow();
+
+    details.append(reviewForm("保存资金账户", [rows, add], async () => {
+      const legs = [...entries.values()].map(({ account, amount }) => ({
+        leg_type: "funding_account",
+        funding_account_id: account.value,
+        amount_cents: parseDecimalToCents(amount.value, false),
+      }));
+      if (new Set(legs.map((leg) => leg.funding_account_id)).size !== legs.length) {
+        throw new Error(REVIEW_ERRORS.invalid_payment_leg_account);
+      }
+      let total = 0n;
+      for (const leg of legs) {
+        if (!leg.amount_cents) throw new Error("每条资金腿的金额必须大于零。");
+        total += BigInt(leg.amount_cents);
+      }
+      if (total !== BigInt(payment.amount_cents)) throw new Error(REVIEW_ERRORS.payment_leg_amount_mismatch);
+      const result = await deps.api<{ payment: { reconcile_status: "reconciled" | "needs_review" } }>(resolvePath, "POST", {
+        action: "complete_payment_funding",
+        payment_id: payment.payment_id,
+        expected_payment_version: payment.version,
+        ...(legs.length === 1
+          ? { funding_account_id: legs[0]!.funding_account_id }
+          : { payment_legs: [...legs, ...discounts] }),
+      });
+      return result.payment.reconcile_status === "reconciled"
+        ? "资金账户已补齐，支付已核对。" : "资金账户已补齐，请继续核对分摊差额。";
+    }));
+    return details;
+  }
+
   function renderPaymentsSection(payments: ReviewQueuePayment[]): HTMLElement {
     const panel = node("section", undefined, "panel");
     const head = node("div", undefined, "bar-header");
     head.append(
-      node("h2", "合并支付差额复核"),
-      node("span", `共 ${payments.length} 笔 · 核对实付额与子明细合计后填写备注确认`, "muted detail"),
+      node("h2", "支付差额与资金账户"),
+      node("span", `共 ${payments.length} 笔 · 核对分摊差额或补齐资金账户`, "muted detail"),
     );
     panel.append(head);
 
     if (payments.length === 0) {
-      panel.append(node("p", "暂无待复核差额的支付记录。", "muted empty-hint"));
+      panel.append(node("p", "暂无待核对的支付记录。", "muted empty-hint"));
       return panel;
     }
 
@@ -766,9 +1056,10 @@ export async function buildReviewPage(params: {
     for (const payment of payments) {
       const card = node("article", undefined, "review-card");
       const titleLine = node("div", undefined, "ledger-title-line");
-      const payPath = payment.channel_account_name
-        ? `${payment.channel_account_name} → ${payment.funding_account_name}`
-        : `直连 → ${payment.funding_account_name}`;
+      const missingFunding = payment.reasons.includes("missing_funding_account");
+      const funding = payment.funding_account_name ?? (missingFunding ? "待补账户"
+        : payment.amount_cents === 0 ? "零自费" : "多资金腿");
+      const payPath = `${payment.channel_account_name ?? "直连"} → ${funding}`;
       titleLine.append(
         node("span", payment.paid_on, "date-pill"),
         node("strong", `${payPath} · 实付 ${formatMoney(payment.amount_cents, payment.currency)}`),
@@ -816,7 +1107,8 @@ export async function buildReviewPage(params: {
 
       card.append(titleLine, badges, diffBox, childList);
 
-      if (!payment.can_confirm_reconciled) {
+      if (missingFunding) card.append(renderFundingForm(payment));
+      if (payment.estimated_item_count > 0) {
         card.append(
           node(
             "p",
@@ -824,7 +1116,7 @@ export async function buildReviewPage(params: {
             "review-block-hint",
           ),
         );
-      } else {
+      } else if (payment.can_confirm_reconciled) {
         const noteInput = node("input");
         noteInput.type = "text";
         noteInput.name = "reason";
@@ -1015,7 +1307,7 @@ export async function buildReviewPage(params: {
       const emptyPanel = node("section", undefined, "panel review-empty");
       emptyPanel.append(
         node("h2", "当前空间暂无待核对条目"),
-        node("p", "全部估算明细、分摊差额与超额报销提醒均已处理完毕。", "muted"),
+        node("p", "当前没有需要处理的核对条目。", "muted"),
       );
       nodes.push(emptyPanel);
     } else {
@@ -1027,6 +1319,12 @@ export async function buildReviewPage(params: {
       }
       if (activeSection === "all" || activeSection === "payments") {
         nodes.push(renderPaymentsSection(data.payments));
+      }
+      if (activeSection === "all" || activeSection === "refunds") {
+        nodes.push(renderRefundsSection(data.refunds ?? []));
+      }
+      if (activeSection === "all" || activeSection === "incomes") {
+        nodes.push(renderIncomeReviewSection(data.incomes ?? []));
       }
       if (activeSection === "all" || activeSection === "reimbursements") {
         nodes.push(renderReimbursementsSection(data.reimbursements));
@@ -1042,7 +1340,11 @@ export async function buildReviewPage(params: {
     bodyRegion.setAttribute("aria-busy", "true");
     try {
       const data = await deps.api<ReviewQueueResponse>(`${base}/review-queue`);
+      const candidates = data.refunds?.length
+        ? await deps.api<{ items: OrderItemCandidate[] }>(`${base}/ledger?record_type=expenses&limit=50`).catch(() => null)
+        : null;
       if (seq !== requestSeq) return;
+      recentItems = candidates?.items ?? [];
       deps.onReviewCountChange(data.total_count);
       renderData(data);
       if (message) deps.inform(message);

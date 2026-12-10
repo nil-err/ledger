@@ -8,7 +8,9 @@ import {
 } from "./account-payload";
 
 export type { AccountKind, FundingSubtype };
-export type TransferType = "bank_transfer" | "credit_repayment" | "top_up" | "withdrawal" | "other";
+export type TransferType = "bank_transfer" | "credit_repayment" | "top_up" | "withdrawal"
+  | "investment_purchase" | "investment_redeem" | "other";
+export type CategoryDirection = "expense" | "income";
 
 export interface SpaceSummary {
   id: string;
@@ -36,6 +38,7 @@ export interface AccountItem {
 export interface CategoryItem {
   id: string;
   space_id: string;
+  direction: CategoryDirection;
   level: 1 | 2;
   parent_id: string | null;
   name: string;
@@ -47,6 +50,14 @@ export interface CategoryItem {
 
 export interface CategoryTreeItem extends CategoryItem {
   children: CategoryItem[];
+}
+
+export interface BeneficiaryItem {
+  id: string;
+  name: string;
+  linked_user_id: string | null;
+  default_category_id: string | null;
+  is_archived: boolean;
 }
 
 export interface TransferItem {
@@ -91,6 +102,17 @@ export const DICTIONARY_ERRORS: Readonly<Record<string, string>> = {
   category_not_found: "未找到该分类。",
   category_name_exists: "同一父级下已存在同名分类。",
   category_in_use: "该分类下存在子分类或历史记录引用，无法硬删除，请使用归档。",
+  invalid_direction: "请选择支出或收入分类。",
+  invalid_archive_flag: "归档状态无效。",
+  invalid_beneficiary_id: "请选择当前空间的受益人。",
+  invalid_beneficiary_name: "请输入有效的受益人名称。",
+  invalid_linked_user_id: "请选择当前空间的成员。",
+  invalid_default_category_id: "请选择当前空间的支出分类。",
+  beneficiaries_unavailable: "当前空间暂不支持受益人字典。",
+  beneficiary_not_found: "未找到该受益人。",
+  beneficiary_already_exists: "当前空间已有同名受益人。",
+  beneficiary_in_use: "该受益人已被历史记录引用，请使用归档。",
+  missing_beneficiary_updates: "请至少填写一项受益人变更。",
   invalid_transfer_type: "请选择有效的内部流转类型。",
   invalid_amount: "金额必须为正数（最多两位小数）。",
   invalid_fx_conversion: "跨币种流转需提供本位币实结金额或整数汇率比率。",
@@ -110,6 +132,7 @@ const FUNDING_SUBTYPE_LABEL: Record<FundingSubtype, string> = {
   credit_card: "信用卡",
   cash: "现金",
   stored_value: "储值余额",
+  investment: "理财账户",
   other: "其他",
 };
 
@@ -118,6 +141,8 @@ const TRANSFER_TYPE_LABEL: Record<TransferType, string> = {
   credit_repayment: "信用卡还款",
   top_up: "充值",
   withdrawal: "提现",
+  investment_purchase: "理财申购",
+  investment_redeem: "理财赎回",
   other: "其他",
 };
 
@@ -232,13 +257,7 @@ export function accountsPanel(
     ["funding_account", "资金账户（Funding Account）"],
     ["payment_channel", "支付渠道（Payment Channel）"],
   ]);
-  const subtypeSelect = selectInput<FundingSubtype>("funding_subtype", [
-    ["debit_card", "借记卡"],
-    ["credit_card", "信用卡"],
-    ["cash", "现金"],
-    ["stored_value", "储值余额"],
-    ["other", "其他"],
-  ]);
+  const subtypeSelect = selectInput("funding_subtype", Object.entries(FUNDING_SUBTYPE_LABEL));
   const nameInput = textInput("name", "");
   nameInput.required = true;
   nameInput.maxLength = 120;
@@ -384,13 +403,7 @@ export function accountsPanel(
       if (acct.account_kind === "funding_account") {
         editSubtypeSelect = selectInput<FundingSubtype>(
           "funding_subtype",
-          [
-            ["debit_card", "借记卡"],
-            ["credit_card", "信用卡"],
-            ["cash", "现金"],
-            ["stored_value", "储值余额"],
-            ["other", "其他"],
-          ],
+          Object.entries(FUNDING_SUBTYPE_LABEL) as [FundingSubtype, string][],
           acct.funding_subtype ?? "other",
         );
         editBillingInput = textInput("billing_day", acct.billing_day ? String(acct.billing_day) : "", "number");
@@ -461,7 +474,9 @@ export function accountsPanel(
 
 export function categoriesPanel(
   space: SpaceSummary,
-  initialTree: CategoryTreeItem[],
+  trees: Record<CategoryDirection, CategoryTreeItem[]>,
+  direction: CategoryDirection,
+  onDirectionChange: (direction: CategoryDirection) => void,
   deps: DictionaryUiDeps,
 ): HTMLElement {
   const panel = node("section", undefined, "panel");
@@ -471,6 +486,38 @@ export function categoriesPanel(
   );
 
   const base = `/api/spaces/${space.id}/categories`;
+  const tabs = node("div", undefined, "toolbar");
+  const region = node("div");
+  for (const [value, label] of [["expense", "支出分类"], ["income", "收入分类"]] as const) {
+    const tab = node("button", label, value === direction ? "primary" : "");
+    tab.type = "button";
+    tab.setAttribute("aria-pressed", String(value === direction));
+    tab.addEventListener("click", () => {
+      onDirectionChange(value);
+      for (const button of tabs.querySelectorAll("button[data-direction]")) {
+        const selected = button === tab;
+        button.classList.toggle("primary", selected);
+        button.setAttribute("aria-pressed", String(selected));
+      }
+      region.replaceChildren(categoryTreeEditor(base, value, trees[value], deps));
+    });
+    tab.dataset.direction = value;
+    tabs.append(tab);
+  }
+  tabs.append(actionButton("初始化默认分类", deps, async () => {
+    const { seeded_count } = await deps.api<{ seeded_count: number }>(`${base}/seed-defaults`, "POST", {});
+    await deps.reload(seeded_count > 0 ? `已补齐 ${seeded_count} 条默认分类。` : "默认分类已完整，无需补齐。");
+  }));
+  region.append(categoryTreeEditor(base, direction, trees[direction], deps));
+  panel.append(tabs, region);
+  return panel;
+}
+
+function categoryTreeEditor(
+  base: string, direction: CategoryDirection, initialTree: CategoryTreeItem[], deps: DictionaryUiDeps,
+): HTMLElement {
+  const editor = node("div");
+  const query = `?direction=${direction}`;
   let showArchived = true;
   const level1Options = initialTree.map((root) => [root.id, root.name] as const);
 
@@ -511,7 +558,7 @@ export function categoriesPanel(
         if (!parentId) throw new Error("二级分类必须选择所属一级分类。");
         payload.parent_id = parentId;
       }
-      await deps.api(base, "POST", payload);
+      await deps.api(base + query, "POST", payload);
       await deps.reload("分类已创建。");
     },
   );
@@ -522,11 +569,7 @@ export function categoriesPanel(
     toggleBtn.textContent = showArchived ? "隐藏已归档" : "显示已归档";
     renderTree();
   });
-  const seedBtn = actionButton("补齐默认中文分类", deps, async () => {
-    const res = await deps.api<{ seeded_count: number }>(`${base}/seed-defaults`, "POST", {});
-    await deps.reload(res.seeded_count > 0 ? `已补齐 ${res.seeded_count} 条默认分类。` : "默认分类已完整，无需补齐。");
-  });
-  toolbar.append(toggleBtn, seedBtn);
+  toolbar.append(toggleBtn);
 
   const list = node("ul", undefined, "record-list category-tree");
 
@@ -540,7 +583,7 @@ export function categoriesPanel(
     const controls = node("div", undefined, "actions");
     controls.append(
       actionButton(cat.is_archived ? "恢复" : "归档", deps, async () => {
-        await deps.api(`${base}/${cat.id}`, "PATCH", { is_archived: !cat.is_archived });
+        await deps.api(`${base}/${cat.id}${query}`, "PATCH", { is_archived: !cat.is_archived });
         await deps.reload(cat.is_archived ? "分类已恢复。" : "分类已归档。");
       }),
       actionButton(
@@ -548,7 +591,7 @@ export function categoriesPanel(
         deps,
         async () => {
           if (!window.confirm(`删除分类「${cat.name}」？若存在子分类或历史引用，请改为归档。`)) return;
-          await deps.api(`${base}/${cat.id}`, "DELETE");
+          await deps.api(`${base}/${cat.id}${query}`, "DELETE");
           await deps.reload("分类已删除。");
         },
         "danger",
@@ -577,7 +620,7 @@ export function categoriesPanel(
         if (cat.level === 2 && values.get("parent_id")) {
           payload.parent_id = String(values.get("parent_id"));
         }
-        await deps.api(`${base}/${cat.id}`, "PATCH", payload);
+        await deps.api(`${base}/${cat.id}${query}`, "PATCH", payload);
         await deps.reload("分类已更新。");
       }),
     );
@@ -606,8 +649,94 @@ export function categoriesPanel(
     }
   }
 
-  panel.append(createForm, toolbar, list);
+  editor.append(createForm, toolbar, list);
   renderTree();
+  return editor;
+}
+
+export function categoryOptions(tree: CategoryTreeItem[], includeArchived = false) {
+  return tree.flatMap((root) => [
+    root,
+    ...root.children.map((child) => ({ ...child, name: `${root.name} / ${child.name}` })),
+  ]).filter((category) => includeArchived || !category.is_archived)
+    .map((category) => ({
+      value: category.id,
+      label: category.name + (category.is_archived ? "（已归档）" : ""),
+    }));
+}
+
+export function beneficiariesPanel(
+  space: SpaceSummary,
+  beneficiaries: BeneficiaryItem[],
+  members: Array<{ user_id: string; display_name: string }>,
+  expenseTree: CategoryTreeItem[],
+  deps: DictionaryUiDeps,
+): HTMLElement {
+  const panel = node("section", undefined, "panel");
+  panel.append(node("h2", "受益人 / 消费人"));
+  const base = `/api/spaces/${space.id}/beneficiaries`;
+  const memberOptions = members.map((member) => [member.user_id, member.display_name] as const);
+  const expenseOptions = categoryOptions(expenseTree, true).map(({ value, label }) => [value, label] as const);
+
+  function editForm(entry?: BeneficiaryItem) {
+    const name = textInput("name", entry?.name);
+    name.required = true;
+    name.maxLength = 128;
+    const member = selectInput("linked_user_id", [
+      ["", "不关联"],
+      ...memberOptions,
+      ...(entry?.linked_user_id && !memberOptions.some(([id]) => id === entry.linked_user_id)
+        ? [[entry.linked_user_id, "当前关联成员（已退出）"] as const] : []),
+    ], entry?.linked_user_id ?? "");
+    const category = selectInput("default_category_id", [["", "不指定"], ...expenseOptions],
+      entry?.default_category_id ?? "");
+    return formBlock(entry ? "保存" : "新增受益人", [
+      field("名称", name), field("关联空间成员", member), field("默认支出分类", category),
+    ], deps, async (values) => {
+      const linkedUserId = values.get("linked_user_id") || null;
+      const payload = {
+        name: String(values.get("name") ?? "").trim(),
+        ...(!entry || linkedUserId !== entry.linked_user_id ? { linked_user_id: linkedUserId } : {}),
+        default_category_id: values.get("default_category_id") || null,
+      };
+      await deps.api(entry ? `${base}/${entry.id}` : base, entry ? "PATCH" : "POST", payload);
+      await deps.reload(entry ? "受益人已更新。" : "受益人已创建。");
+    });
+  }
+
+  const list = node("ul", undefined, "record-list");
+  if (!beneficiaries.length) list.append(node("li", "暂无受益人。", "muted"));
+  for (const entry of beneficiaries) {
+    const row = node("li", undefined, entry.is_archived ? "archived-row" : "");
+    const heading = node("div", undefined, "row-main");
+    const info = node("div");
+    info.append(node("strong", entry.name));
+    const linkedMember = memberOptions.find(([id]) => id === entry.linked_user_id);
+    const defaultCategory = expenseOptions.find(([id]) => id === entry.default_category_id);
+    info.append(node("span", [
+      ...(entry.is_archived ? ["已归档"] : []),
+      ...(linkedMember ? [linkedMember[1]] : []),
+      ...(defaultCategory ? [defaultCategory[1]] : []),
+    ].join(" · "), "muted detail"));
+    const controls = node("div", undefined, "actions");
+    controls.append(
+      actionButton(entry.is_archived ? "取消归档" : "归档", deps, async () => {
+        await deps.api(`${base}/${entry.id}`, "PATCH", { is_archived: !entry.is_archived });
+        await deps.reload(entry.is_archived ? "受益人已恢复。" : "受益人已归档。");
+      }),
+      actionButton("删除", deps, async () => {
+        if (!window.confirm(`删除受益人「${entry.name}」？若已被历史记录引用，请改为归档。`)) return;
+        await deps.api(`${base}/${entry.id}`, "DELETE");
+        await deps.reload("受益人已删除。");
+      }, "danger"),
+    );
+    heading.append(info, controls);
+    const edit = node("details", undefined, "inline-edit");
+    edit.append(node("summary", "编辑"), editForm(entry));
+    row.append(heading, edit);
+    list.append(row);
+  }
+  panel.append(editForm(), list);
   return panel;
 }
 
@@ -630,13 +759,7 @@ export function transfersPanel(
     const accountOpts = activeFunding.map((a) => [a.id, `${a.name} (${a.currency})`] as const);
     const fromSelect = selectInput("from_account_id", accountOpts, accountOpts[0]?.[0]);
     const toSelect = selectInput("to_account_id", accountOpts, accountOpts[1]?.[0]);
-    const typeSelect = selectInput<TransferType>("transfer_type", [
-      ["bank_transfer", "银行转账"],
-      ["credit_repayment", "信用卡还款"],
-      ["top_up", "充值"],
-      ["withdrawal", "提现"],
-      ["other", "其他"],
-    ]);
+    const typeSelect = selectInput("transfer_type", Object.entries(TRANSFER_TYPE_LABEL));
     const amountInput = textInput("amount", "");
     amountInput.required = true;
     amountInput.placeholder = "例如 500.00";

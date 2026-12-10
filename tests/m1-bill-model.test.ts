@@ -420,6 +420,33 @@ it("conserves multiple own-funds legs, supports fully covered purchases and comp
   expect(await json(await app.req("POST", "/review-queue/resolve", { action: "complete_payment_funding",
     payment_id: pending.payment.id, funding_account_id: first, expected_payment_version: 1 }), 200))
     .toMatchObject({ payment: { id: pending.payment.id, funding_account_id: first, version: 2, reconcile_status: "reconciled" } });
+
+  const pendingWithDiscount = await app.call<Purchase>("record_purchase", {
+    ...base, idempotency_key: "pending-with-discount", amount_cents: 80, platform_discount_cents: 10,
+  });
+  const discount = {
+    leg_type: "channel_promo", amount_cents: 10, base_amount_cents: 10,
+    funding_account_id: null, label: null,
+  };
+  const queue = await json<{ payments: Array<{ payment_id: string; version: number; payment_legs: object[] }> }>(
+    await app.req("GET", "/review-queue?type=payments"), 200,
+  );
+  const queued = queue.payments.find((payment) => payment.payment_id === pendingWithDiscount.payment.id)!;
+  expect(queued.payment_legs).toEqual([discount]);
+  expect(await json(await app.req("POST", "/review-queue/resolve", {
+    action: "complete_payment_funding",
+    payment_id: queued.payment_id,
+    expected_payment_version: queued.version,
+    payment_legs: [
+      { leg_type: "funding_account", funding_account_id: first, amount_cents: 30 },
+      { leg_type: "funding_account", funding_account_id: second, amount_cents: 50 },
+      ...queued.payment_legs,
+    ],
+  }), 200)).toMatchObject({
+    payment: { funding_account_id: null, reconcile_status: "reconciled",
+      payment_legs: [expect.objectContaining({ amount_cents: 30 }),
+        expect.objectContaining({ amount_cents: 50 }), discount] },
+  });
 });
 
 it("reviews and links orphan Refunds in one cross-aggregate batch, preserving LIFO payout impact and idempotent replay", async () => {
