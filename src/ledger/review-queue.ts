@@ -67,109 +67,26 @@ export type ReviewReimbursementAlertKind =
   | "over_reimbursed";
 
 const SQL_IN_CHUNK_SIZE = 40;
-const MAX_REIMBURSEMENT_ITEMS = 50;
-
-const idField = { type: "string", minLength: 1, maxLength: 128 };
-const minorUnits = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
-const positiveMinorUnits = { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER };
-
 export const resolveReviewItemInputSchema = {
   type: "object",
   properties: {
-    action: {
-      type: "string",
-      enum: [...REVIEW_ACTIONS],
-      description:
-        "Review queue operation: 'list' (read-only aggregated queue), 'resolve_item' (confirm estimated/needs_review Order Item with optional metadata edits), 'adjust_frozen_allocation' (explicit audited adjustment on a frozen Order Item), 'confirm_payment_reconciled' (confirm combined Payment allocation discrepancy with required reason/note), or 'resolve_reimbursement_excess_hint' (update a draft claim_excess_flagged Reimbursement's items or retrieve exact next-step guidance).",
-    },
-    space_id: {
-      ...idField,
-      description: "Optional target Space identifier; defaults to the User's default Space.",
-    },
-    type: {
-      type: "string",
-      enum: [...REVIEW_QUEUE_TYPES],
-      description: "For action='list': optional category filter ('order_items', 'payments', or 'reimbursements').",
-    },
-    order_item_id: {
-      ...idField,
-      description: "Target Order Item identifier for 'resolve_item' or 'adjust_frozen_allocation'.",
-    },
-    payment_id: {
-      ...idField,
-      description: "Target Payment identifier for 'confirm_payment_reconciled'.",
-    },
-    reimbursement_id: {
-      ...idField,
-      description: "Target Reimbursement identifier for 'resolve_reimbursement_excess_hint'.",
-    },
-    title: {
-      type: "string",
-      minLength: 1,
-      maxLength: 200,
-      description: "Optional updated Order Item title for 'resolve_item'.",
-    },
-    category_id: {
-      ...idField,
-      description: "Optional updated active Category identifier for 'resolve_item'.",
-    },
-    accounting_type: {
-      type: "string",
-      enum: [...ACCOUNTING_TYPES],
-      description: "Optional updated Accounting Type for 'resolve_item'.",
-    },
-    note: {
-      type: ["string", "null"],
-      maxLength: 500,
-      description:
-        "Optional updated Order Item note for 'resolve_item' (null clears note), or review explanation for 'confirm_payment_reconciled'.",
-    },
-    reason: {
-      type: "string",
-      minLength: 1,
-      maxLength: 500,
-      description:
-        "Mandatory audit reason for 'adjust_frozen_allocation', or review explanation for 'confirm_payment_reconciled'.",
-    },
-    allocated_order_cents: {
-      ...minorUnits,
-      description:
-        "Updated allocated amount in Order currency minor units (allowed in 'adjust_frozen_allocation' or unfrozen 'resolve_item'; rejected with 409 on frozen items in 'resolve_item').",
-    },
-    allocated_payment_cents: {
-      ...minorUnits,
-      description:
-        "Updated allocated amount in Payment currency minor units (allowed in 'adjust_frozen_allocation' or unfrozen 'resolve_item'; rejected with 409 on frozen items in 'resolve_item').",
-    },
-    allocated_base_cents: {
-      ...minorUnits,
-      description:
-        "Updated allocated amount in Space Base Currency minor units (allowed in 'adjust_frozen_allocation' or unfrozen 'resolve_item'; rejected with 409 on frozen items in 'resolve_item').",
-    },
-    expected_payment_version: {
-      ...positiveMinorUnits,
-      description:
-        "Optional optimistic-lock version check for the parent Payment on 'resolve_item', 'adjust_frozen_allocation', or 'confirm_payment_reconciled'.",
-    },
-    items: {
-      type: "array",
-      maxItems: MAX_REIMBURSEMENT_ITEMS,
-      description:
-        "For 'resolve_reimbursement_excess_hint' on a draft Reimbursement: replacement claim items passed through updateReimbursement.",
-      items: {
-        type: "object",
-        properties: {
-          order_item_id: idField,
-          claimed_base_cents: positiveMinorUnits,
-        },
-        required: ["order_item_id", "claimed_base_cents"],
-        additionalProperties: false,
-      },
-    },
-    expected_version: {
-      ...positiveMinorUnits,
-      description: "Optional optimistic-lock version check for the Reimbursement on 'resolve_reimbursement_excess_hint'.",
-    },
+    action: { type: "string", enum: [...REVIEW_ACTIONS] },
+    space_id: { type: "string" },
+    type: { type: "string", enum: [...REVIEW_QUEUE_TYPES] },
+    order_item_id: { type: "string" },
+    payment_id: { type: "string" },
+    reimbursement_id: { type: "string" },
+    title: { type: "string" },
+    category_id: { type: "string" },
+    accounting_type: { type: "string", enum: [...ACCOUNTING_TYPES] },
+    note: { type: ["string", "null"] },
+    reason: { type: "string" },
+    allocated_order_cents: { type: "integer" },
+    allocated_payment_cents: { type: "integer" },
+    allocated_base_cents: { type: "integer" },
+    expected_payment_version: { type: "integer" },
+    items: { type: "array", items: { type: "object" } },
+    expected_version: { type: "integer" },
   },
   required: ["action"],
   additionalProperties: false,

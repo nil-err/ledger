@@ -62,174 +62,35 @@ const SQL_IN_CHUNK_SIZE = 40;
 const ISO_TIMESTAMP_WITH_TZ_RE =
   /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|([+-])(\d{2}):(\d{2}))$/;
 
-const idField = { type: "string", minLength: 1, maxLength: 128 };
-const noteField = { type: ["string", "null"], maxLength: 500 };
-const positiveMinorUnits = { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER };
-const minorUnits = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
-const calendarDateField = { type: "string", pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" };
-
-const offsetApplicationSchema = {
-  type: "object",
-  properties: {
-    adjustment_id: idField,
-    applied_base_cents: positiveMinorUnits,
-  },
-  required: ["adjustment_id", "applied_base_cents"],
-  additionalProperties: false,
-};
-
-const payoutLineSchema = {
-  type: "object",
-  properties: {
-    order_item_id: idField,
-    cash_payout_base_cents: minorUnits,
-    offset_applied_base_cents: minorUnits,
-    offset_applications: {
-      type: "array",
-      maxItems: MAX_ITEMS_PER_REIMBURSEMENT,
-      items: offsetApplicationSchema,
-    },
-  },
-  required: ["order_item_id"],
-  additionalProperties: false,
-};
-
 export const manageReimbursementInputSchema = {
   type: "object",
   properties: {
-    action: {
-      type: "string",
-      enum: [...REIMBURSEMENT_ACTIONS],
-      description: "Reimbursement operation to perform.",
-    },
-    space_id: {
-      ...idField,
-      description: "Optional target Space identifier; defaults to the User's default Space.",
-    },
-    reimbursement_id: {
-      ...idField,
-      description: "Target Reimbursement identifier (required for get, update, delete, cancel, submit, return_to_draft, record_payout, record_adjustment; optional for cancel_adjustment).",
-    },
-    title: {
-      type: "string",
-      minLength: 1,
-      maxLength: 200,
-      description: "Reimbursement claim title (required for create).",
-    },
-    claimant_user_id: {
-      ...idField,
-      description: "Space Member User claiming the reimbursement (defaults to caller on create).",
-    },
-    note: {
-      ...noteField,
-      description: "Optional memo note.",
-    },
-    items: {
-      type: "array",
-      maxItems: MAX_ITEMS_PER_REIMBURSEMENT,
-      description: "Order Items and partial/full claimed amounts in Space Base Currency minor units.",
-      items: {
-        type: "object",
-        properties: {
-          order_item_id: idField,
-          claimed_base_cents: positiveMinorUnits,
-        },
-        required: ["order_item_id", "claimed_base_cents"],
-        additionalProperties: false,
-      },
-    },
-    expected_version: {
-      ...positiveMinorUnits,
-      description: "Optional optimistic-lock version check for the target Reimbursement.",
-    },
-    idempotency_key: {
-      ...idField,
-      description: "Required for action='record_payout': caller-provided command idempotency key.",
-    },
-    order_item_id: {
-      ...idField,
-      description: "Target Order Item identifier for single-item record_payout or record_adjustment.",
-    },
-    cash_payout_base_cents: {
-      ...minorUnits,
-      description: "Cash received in Space Base Currency minor units for single-item record_payout.",
-    },
-    offset_applied_base_cents: {
-      ...minorUnits,
-      description: "Total next-claim offset applied for single-item record_payout; must equal SUM(offset_applications).",
-    },
-    offset_applications: {
-      type: "array",
-      maxItems: MAX_ITEMS_PER_REIMBURSEMENT,
-      items: offsetApplicationSchema,
-      description: "Reserved next_claim_offset adjustments consumed by single-item record_payout.",
-    },
-    payouts: {
-      type: "array",
-      minItems: 1,
-      maxItems: MAX_ITEMS_PER_REIMBURSEMENT,
-      items: payoutLineSchema,
-      description: "Multi-item payout lines for record_payout (mutually exclusive with top-level order_item_id).",
-    },
-    reimbursed_account_id: {
-      type: ["string", "null"],
-      minLength: 1,
-      maxLength: 128,
-      description: "Optional active Funding Account receiving the reimbursement payout.",
-    },
-    paid_at: {
-      type: "string",
-      maxLength: 64,
-      description: "Optional ISO-8601 timestamp with timezone (normalized to 24-char UTC ms Z); defaults to current UTC time.",
-    },
-    paid_on: {
-      ...calendarDateField,
-      description: "Optional local Gregorian payout date (YYYY-MM-DD); defaults to paid_at in Space timezone.",
-    },
-    adjustment_id: {
-      ...idField,
-      description: "Target Adjustment identifier for action='cancel_adjustment'.",
-    },
-    adjustment_type: {
-      type: "string",
-      enum: [...REIMBURSEMENT_ADJUSTMENT_TYPES],
-      description: "Adjustment kind for record_adjustment: 'cash_return' or 'next_claim_offset'.",
-    },
-    amount_base_cents: {
-      ...positiveMinorUnits,
-      description: "Positive adjustment amount in Space Base Currency minor units.",
-    },
-    offset_target_reimbursement_id: {
-      type: ["string", "null"],
-      minLength: 1,
-      maxLength: 128,
-      description: "Target draft/submitted Reimbursement ID (required for next_claim_offset, null/omitted for cash_return).",
-    },
-    settled_on: {
-      ...calendarDateField,
-      description: "Optional local Gregorian adjustment date (YYYY-MM-DD); defaults to today in Space timezone.",
-    },
-    status: {
-      type: "string",
-      enum: [...REIMBURSEMENT_STATUSES],
-      description: "For action='list': filter by Reimbursement status.",
-    },
-    claim_excess_flagged: {
-      type: "boolean",
-      description: "For action='list': filter by claim_excess_flagged state.",
-    },
-    limit: {
-      type: "integer",
-      minimum: 1,
-      maximum: 200,
-      description: "For action='list': maximum items to return (default 50).",
-    },
-    offset: {
-      type: "integer",
-      minimum: 0,
-      maximum: 100_000,
-      description: "For action='list': zero-based pagination offset (default 0).",
-    },
+    action: { type: "string", enum: [...REIMBURSEMENT_ACTIONS] },
+    space_id: { type: "string" },
+    reimbursement_id: { type: "string" },
+    title: { type: "string" },
+    claimant_user_id: { type: "string" },
+    note: { type: ["string", "null"] },
+    items: { type: "array", items: { type: "object" } },
+    expected_version: { type: "integer" },
+    idempotency_key: { type: "string" },
+    order_item_id: { type: "string" },
+    cash_payout_base_cents: { type: "integer" },
+    offset_applied_base_cents: { type: "integer" },
+    offset_applications: { type: "array", items: { type: "object" } },
+    payouts: { type: "array", items: { type: "object" } },
+    reimbursed_account_id: { type: ["string", "null"] },
+    paid_at: { type: "string" },
+    paid_on: { type: "string" },
+    adjustment_id: { type: "string" },
+    adjustment_type: { type: "string", enum: [...REIMBURSEMENT_ADJUSTMENT_TYPES] },
+    amount_base_cents: { type: "integer" },
+    offset_target_reimbursement_id: { type: ["string", "null"] },
+    settled_on: { type: "string" },
+    status: { type: "string", enum: [...REIMBURSEMENT_STATUSES] },
+    claim_excess_flagged: { type: "boolean" },
+    limit: { type: "integer" },
+    offset: { type: "integer" },
   },
   required: ["action"],
   additionalProperties: false,

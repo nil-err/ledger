@@ -233,27 +233,10 @@ interface FileGcJobRow {
 export const requestAttachmentUploadInputSchema = {
   type: "object",
   properties: {
-    action: {
-      type: "string",
-      enum: ["create_ticket", "list"],
-      description:
-        "Operation to perform. Defaults to 'create_ticket' (issues a single-use 15-minute Web upload link without storing binary payloads or caching the link in idempotency records); set to 'list' to view active Attachments linked to the target.",
-    },
-    space_id: {
-      type: "string",
-      minLength: 1,
-      description: "Optional target Space identifier; defaults to the User's default Space.",
-    },
-    target_type: {
-      type: "string",
-      enum: [...ATTACHMENT_TARGET_TYPES],
-      description: "Target entity type: payment, order, order_item, or reimbursement.",
-    },
-    target_id: {
-      type: "string",
-      minLength: 1,
-      description: "Identifier of the target Payment, Order, Order Item, or Reimbursement in the Space.",
-    },
+    action: { type: "string", enum: ["create_ticket", "list"] },
+    space_id: { type: "string" },
+    target_type: { type: "string", enum: [...ATTACHMENT_TARGET_TYPES] },
+    target_id: { type: "string" },
   },
   required: ["target_type", "target_id"],
   additionalProperties: false,

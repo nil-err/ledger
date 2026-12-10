@@ -140,97 +140,34 @@ export const manageLedgerDictionariesTool: McpToolDefinition = {
   name: "manage_ledger_dictionaries",
   title: "Manage Ledger Dictionaries",
   description:
-    "List, create, update, archive, unarchive, or delete Payment Channel and Funding Account dictionaries (including credit card billing/due days and optional balance snapshots) and two-level Category dictionaries within an active Space. Defaults to the User's default Space when space_id is omitted.",
+    "Manage Accounts and two-level Categories in the selected Space (default: the User's default Space). " +
+    "list includes archived entries by default and can filter Accounts by account_kind. " +
+    "create_account requires name and account_kind, plus funding_subtype for a Funding Account. Currency defaults to the Space Base Currency. " +
+    "Only credit_card Funding Accounts accept billing_day and due_day. Funding Account balance snapshots use signed minor units and a UTC timestamp. " +
+    "create_category requires name and a level-1 parent_id for level 2. Set upsert to update the sort order and unarchive a matching Category. " +
+    "Updates, archive/unarchive and deletes require account_id or category_id for the selected action. seed_default_categories restores missing defaults.",
   requiredScope: (args) => (args.action === "list" ? "ledger:read" : "ledger:write"),
   inputSchema: {
     type: "object",
     properties: {
-      action: {
-        type: "string",
-        enum: [...DICTIONARY_ACTIONS],
-        description: "Dictionary operation to perform.",
-      },
-      space_id: {
-        type: "string",
-        minLength: 1,
-        description: "Optional target Space identifier; defaults to the User's default Space.",
-      },
-      include_archived: {
-        type: "boolean",
-        description: "For action='list', whether to include archived Accounts and Categories (default true).",
-      },
-      account_id: {
-        type: "string",
-        minLength: 1,
-        description: "Target Account identifier for update_account, archive_account, unarchive_account, or delete_account.",
-      },
-      account_kind: {
-        type: "string",
-        enum: [...ACCOUNT_KINDS],
-        description: "Account layer: 'payment_channel' (checkout rail) or 'funding_account' (source/destination of money).",
-      },
-      funding_subtype: {
-        type: "string",
-        enum: [...FUNDING_SUBTYPES],
-        description: "Required for Funding Account: debit_card, credit_card, cash, stored_value, or other.",
-      },
-      name: {
-        type: "string",
-        minLength: 1,
-        maxLength: 120,
-        description: "Display name for an Account or Category.",
-      },
-      currency: {
-        type: "string",
-        pattern: "^[A-Z]{3}$",
-        description: "3-letter uppercase ISO currency code (defaults to the Space Base Currency).",
-      },
-      billing_day: {
-        type: ["integer", "null"],
-        minimum: 1,
-        maximum: 31,
-        description: "Optional monthly statement day (1-31) for credit_card Funding Accounts.",
-      },
-      due_day: {
-        type: ["integer", "null"],
-        minimum: 1,
-        maximum: 31,
-        description: "Optional monthly repayment due day (1-31) for credit_card Funding Accounts.",
-      },
-      balance_snapshot_cents: {
-        type: ["integer", "null"],
-        description: "Optional calibrated balance snapshot in integer minor units (cents) for a Funding Account; null clears the snapshot.",
-      },
-      balance_snapshot_at: {
-        type: ["string", "null"],
-        description: "Optional UTC ISO-8601 millisecond timestamp for the balance snapshot; defaults to current UTC time when balance_snapshot_cents is set.",
-      },
-      is_archived: {
-        type: "boolean",
-        description: "Archive state flag when updating an Account or Category.",
-      },
-      category_id: {
-        type: "string",
-        minLength: 1,
-        description: "Target Category identifier for update_category, archive_category, unarchive_category, or delete_category.",
-      },
-      level: {
-        type: "integer",
-        enum: [1, 2],
-        description: "Category depth: 1 for top-level Category, 2 for child Category under a level-1 parent.",
-      },
-      parent_id: {
-        type: ["string", "null"],
-        description: "Level-1 parent Category identifier in the same Space (required for level 2, null for level 1).",
-      },
-      sort_order: {
-        type: "integer",
-        description: "Display ordering integer for a Category.",
-      },
-      upsert: {
-        type: "boolean",
-        description: "When true on create_category, matches the (space_id, parent, name) unique constraint and updates sort_order/unarchives instead of failing on conflict.",
-      },
+      action: { type: "string", enum: [...DICTIONARY_ACTIONS] },
+      space_id: { type: "string" },
+      include_archived: { type: "boolean" },
+      account_id: { type: "string" },
+      account_kind: { type: "string", enum: [...ACCOUNT_KINDS] },
+      funding_subtype: { type: "string", enum: [...FUNDING_SUBTYPES] },
+      name: { type: "string" },
+      currency: { type: "string" },
+      billing_day: { type: ["integer", "null"] },
+      due_day: { type: ["integer", "null"] },
+      balance_snapshot_cents: { type: ["integer", "null"] },
+      balance_snapshot_at: { type: ["string", "null"] },
+      is_archived: { type: "boolean" },
+      category_id: { type: "string" },
+      level: { type: "integer", enum: [1, 2] },
+      parent_id: { type: ["string", "null"] },
+      sort_order: { type: "integer" },
+      upsert: { type: "boolean" },
     },
     required: ["action"],
     additionalProperties: false,
@@ -346,98 +283,31 @@ export const recordTransferTool: McpToolDefinition = {
   name: "record_transfer",
   title: "Record Transfer",
   description:
-    "Record an internal Transfer between two distinct Funding Accounts in the same Space (excluded from income/expense totals) with command-level idempotency and Space timezone date fallback, or list recorded Transfers with action='list'.",
+    "Record an internal Transfer (default action, excluded from income/expense totals). Requires idempotency_key, distinct " +
+    "from_account_id and to_account_id for Funding Accounts, transfer_type and a positive amount_cents. Currency defaults to the Space Base Currency. " +
+    "For cross-currency Transfers supply base_amount_cents or the fx_rate_num/den pair. transferred_on defaults to today in the Space timezone. " +
+    "list accepts inclusive from_on/to_on dates (YYYY-MM-DD), account_id and limit (default 50).",
   requiredScope: (args) => (args.action === "list" ? "ledger:read" : "ledger:write"),
   inputSchema: {
     type: "object",
     properties: {
-      action: {
-        type: "string",
-        enum: ["record", "list"],
-        description: "Defaults to 'record'. Set to 'list' to query recorded Transfers in the Space.",
-      },
-      space_id: {
-        type: "string",
-        minLength: 1,
-        description: "Optional target Space identifier; defaults to the User's default Space.",
-      },
-      idempotency_key: {
-        type: "string",
-        minLength: 1,
-        maxLength: 128,
-        description: "Required for recording a Transfer: caller-provided command idempotency key.",
-      },
-      from_account_id: {
-        type: "string",
-        minLength: 1,
-        description: "Source Funding Account identifier in the same Space.",
-      },
-      to_account_id: {
-        type: "string",
-        minLength: 1,
-        description: "Destination Funding Account identifier in the same Space (must differ from from_account_id).",
-      },
-      transfer_type: {
-        type: "string",
-        enum: [...TRANSFER_TYPES],
-        description: "Transfer kind: bank_transfer, credit_repayment, top_up, withdrawal, or other.",
-      },
-      currency: {
-        type: "string",
-        pattern: "^[A-Z]{3}$",
-        description: "3-letter uppercase ISO currency code (defaults to the Space Base Currency).",
-      },
-      amount_cents: {
-        type: "integer",
-        minimum: 1,
-        description: "Positive transfer amount in integer minor units (cents).",
-      },
-      base_amount_cents: {
-        type: "integer",
-        minimum: 1,
-        description: "Optional converted amount in Space Base Currency minor units (required for cross-currency actual_settlement when fx_rate_num/den are omitted).",
-      },
-      fx_rate_num: {
-        type: "integer",
-        minimum: 1,
-        description: "Optional exact integer numerator for manual_ratio FX conversion.",
-      },
-      fx_rate_den: {
-        type: "integer",
-        minimum: 1,
-        description: "Optional exact integer denominator for manual_ratio FX conversion.",
-      },
-      transferred_on: {
-        type: "string",
-        pattern: "^\\d{4}-\\d{2}-\\d{2}$",
-        description: "Optional local Gregorian date (YYYY-MM-DD); defaults to today in the Space timezone.",
-      },
-      note: {
-        type: ["string", "null"],
-        maxLength: 500,
-        description: "Optional memo note for the Transfer.",
-      },
-      from_on: {
-        type: "string",
-        pattern: "^\\d{4}-\\d{2}-\\d{2}$",
-        description: "For action='list': inclusive lower bound YYYY-MM-DD.",
-      },
-      to_on: {
-        type: "string",
-        pattern: "^\\d{4}-\\d{2}-\\d{2}$",
-        description: "For action='list': inclusive upper bound YYYY-MM-DD.",
-      },
-      account_id: {
-        type: "string",
-        minLength: 1,
-        description: "For action='list': filter Transfers involving this Funding Account.",
-      },
-      limit: {
-        type: "integer",
-        minimum: 1,
-        maximum: 200,
-        description: "For action='list': maximum number of Transfers to return (default 50).",
-      },
+      action: { type: "string", enum: ["record", "list"] },
+      space_id: { type: "string" },
+      idempotency_key: { type: "string" },
+      from_account_id: { type: "string" },
+      to_account_id: { type: "string" },
+      transfer_type: { type: "string", enum: [...TRANSFER_TYPES] },
+      currency: { type: "string" },
+      amount_cents: { type: "integer" },
+      base_amount_cents: { type: "integer" },
+      fx_rate_num: { type: "integer" },
+      fx_rate_den: { type: "integer" },
+      transferred_on: { type: "string" },
+      note: { type: ["string", "null"] },
+      from_on: { type: "string" },
+      to_on: { type: "string" },
+      account_id: { type: "string" },
+      limit: { type: "integer" },
     },
     additionalProperties: false,
   },
@@ -456,6 +326,10 @@ export const recordTransferTool: McpToolDefinition = {
 
     const actor = toActorContext(ctx);
     if (action === "list") {
+      // The Web query passes strings to listTransfers. MCP exposes limit as a JSON integer.
+      if (args.limit !== undefined && typeof args.limit !== "number") {
+        throw new AuthError(400, "invalid_limit");
+      }
       const listed = await listTransfers(actor, args.space_id, {
         fromOn: args.from_on,
         toOn: args.to_on,
@@ -484,7 +358,12 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
     name: "record_purchase",
     title: "Record Purchase",
     description:
-      "Record a single or combined-checkout Payment, Order, and Order Items atomically. Reuses an existing Payment in-place when external_payment_no matches within the Space and Payment Channel, deterministically reallocating unfrozen Order Items. All amounts and ratios use currency minor units.",
+      "Record a Payment, Order and Order Items. Matching external_payment_no in the same Space and Payment Channel reuses the Payment and reallocates unfrozen Order Items. " +
+      "Without items, supply category_id and either subtotal_cents or amount_cents to generate one Order Item. " +
+      "Each items object requires gross_order_cents (whole line total) and may include title, category_id, accounting_type, quantity, is_estimated and note. " +
+      "Each Order Item needs a Category. When supplied, subtotal_cents must equal the sum of item gross amounts. " +
+      "Currencies default from Order to Payment to Space Base Currency. A cross-currency Order needs order_to_payment_rate_num/den. " +
+      "A new Payment in foreign currency needs base_amount_cents or fx_rate_num/den. Dates use YYYY-MM-DD and default to the Space's local date for new records.",
     requiredScope: "ledger:write",
     inputSchema: purchaseInputSchema,
     annotations: {
@@ -499,7 +378,9 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
     name: "record_refund",
     title: "Record Refund",
     description:
-      "Record a full or partial Order Item Refund atomically with command-level idempotency. Enforces the Order currency refund cap, computes Space Base Currency principal via anchor residual-pool cumulative difference, records explicit FX gain/loss, and freezes the Order Item's allocation.",
+      "Record a full or partial Order Item Refund with idempotency, recording FX gain/loss separately and freezing the allocation. " +
+      "Use a positive amount_cents in the parent Order currency, up to the remaining refundable amount. For foreign currency supply " +
+      "base_amount_cents or fx_rate_num/den. refunded_on uses YYYY-MM-DD and defaults to today in the Space timezone.",
     requiredScope: "ledger:write",
     inputSchema: refundInputSchema,
     annotations: {
@@ -514,7 +395,9 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
     name: "query_ledger",
     title: "Query Ledger",
     description:
-      "Query Order Items within an active Space with multi-dimensional filters (date range on paid_on, Category with level-1 auto-expanding level-2 children, Funding Account, Payment Channel, payer User, Accounting Type, Reconciliation Status, keyword search, and pagination). Returns full Payment/Order/Order Item context, integer minor-unit amounts, and associated Refunds.",
+      "Query Order Items with Payment, Order and Refund context. date_from/date_to are inclusive Payment dates (YYYY-MM-DD). " +
+      "A level-1 Category includes its children. search matches title, merchant or notes case-insensitively. " +
+      "Pagination defaults to limit 50 and offset 0. Reimbursement deductions default to submitted_and_reimbursed.",
     requiredScope: "ledger:read",
     inputSchema: queryLedgerInputSchema,
     annotations: {
@@ -529,7 +412,9 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
     name: "get_spending_summary",
     title: "Get Spending Summary",
     description:
-      "Aggregate Space Base Currency Net Expense strictly from Order Items (excluding internal Transfers and separating Fixed Asset purchases from daily spending). Includes needs_review items by default with explicit count/amount warnings (or excludes them when exclude_needs_review=true), reports Refund FX gain/loss separately, breaks down by Accounting Type, two-level Category, Funding Account, Payment Channel, and payer, and computes active credit card billing cycle spending.",
+      "Summarize Space Base Currency Net Expense from Order Items, with Fixed Asset purchases, Refund FX gain/loss and credit card billing cycles reported separately. " +
+      "date_from/date_to are inclusive local dates (YYYY-MM-DD). A level-1 Category includes its children. " +
+      "Use exclude_needs_review to omit flagged items from totals. Reimbursement deductions default to submitted_and_reimbursed.",
     requiredScope: "ledger:read",
     inputSchema: spendingSummaryInputSchema,
     annotations: {
@@ -544,7 +429,12 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
     name: "manage_reimbursement",
     title: "Manage Reimbursement",
     description:
-      "Create, edit, delete, submit, return to draft, query, record partial/split payouts (with cash + reserved next_claim_offset atomic application), and record/cancel over-reimbursement adjustments (cash_return or next_claim_offset) within an active Space.",
+      "Manage Reimbursements in an active Space. create requires title. create and update accept items objects with required order_item_id and claimed_base_cents. " +
+      "Actions other than list, create and cancel_adjustment require reimbursement_id. cancel_adjustment requires adjustment_id. " +
+      "record_payout requires idempotency_key and either payouts or the single-item fields at the top level. " +
+      "Each payout uses order_item_id and cash_payout_base_cents and/or offset_applications. An offset_applications object requires adjustment_id and applied_base_cents. " +
+      "If supplied, offset_applied_base_cents must match the sum of applications. paid_at requires a timezone and paid_on uses a local YYYY-MM-DD date. " +
+      "record_adjustment requires order_item_id, adjustment_type and amount_base_cents. Only next_claim_offset requires offset_target_reimbursement_id.",
     requiredScope: (args) =>
       args.action === "list" || args.action === "get" ? "ledger:read" : "ledger:write",
     inputSchema: manageReimbursementInputSchema,
@@ -587,7 +477,10 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
     name: "resolve_review_item",
     title: "Resolve Review Queue Item",
     description:
-      "List the aggregated review queue (action='list', requires ledger:read; excludes draft_import) or resolve pending review items (requires ledger:write): confirm/edit estimated or needs_review Order Items ('resolve_item'), perform explicit audited allocation adjustments on frozen Order Items ('adjust_frozen_allocation'), confirm combined-Payment discrepancies with a note ('confirm_payment_reconciled'), or update/guide excess Reimbursements ('resolve_reimbursement_excess_hint').",
+      "list reads the review queue with an optional type filter. resolve_item requires order_item_id and can edit Order Item metadata and unfrozen allocations. " +
+      "adjust_frozen_allocation requires order_item_id, reason and at least one allocation amount. " +
+      "confirm_payment_reconciled requires payment_id and a reason or note. " +
+      "resolve_reimbursement_excess_hint requires reimbursement_id and optionally replaces draft claim items. Each items object requires order_item_id and claimed_base_cents.",
     requiredScope: (args) => (args.action === "list" ? "ledger:read" : "ledger:write"),
     inputSchema: resolveReviewItemInputSchema,
     annotations: {

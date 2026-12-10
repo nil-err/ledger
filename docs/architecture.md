@@ -2217,8 +2217,9 @@ stateDiagram-v2
 1. **硬体积上限**：单个工具的 JSON 序列化 `inputSchema` 严格满足 `Buffer.byteLength(JSON.stringify(tool.inputSchema), "utf8") < 1800`（实测 T1–T11 既有工具如 `manage_reimbursement`、`resolve_review_item`、`manage_ledger_dictionaries`、`record_transfer`、`record_purchase`、`query_ledger` 均已超限，由 **M0** 统一先压降至安全水位）。
 2. **精简规则（不降低运行时校验强度）**：
    - 将简明操作语义与条件必填规则收敛在工具顶层 `description`（一句话说明各 `action` 意图）；
-   - `inputSchema` 内保留 `type`、`enum`、`required`、`additionalProperties: false` 与嵌套对象/数组结构，剔除冗长的逐字段英文 `description` 及重复的 `minLength` / `maxLength` / `minimum` / `maximum` / `pattern` 样板元数据（全部严格边界、公历日期、安全整数与跨字段规则继续由 TypeScript 领域处理器强制校验并返回明确 400 错误码）。
-3. **自动化回归门禁**：M0 在测试套件中固化 `tools/list` Schema 字节数断言测试，任何后续 PR（M1/M2/T12/T13）新增参数若使任意工具超 1,800 字节即 CI 失败。
+   - `inputSchema` 内保留顶层 `type`、`properties`、`required`、`additionalProperties: false` 以及顶层参数的类型和枚举，省略逐字段 `description` 和由 TypeScript 处理器强制校验的长度、范围、格式和项数约束。
+   - 复杂对象数组用 `{ type: "array", items: { type: "object" } }` 描述，元素字段和条件必填规则写在工具顶层 `description`。运行时继续校验嵌套字段类型、未知键、公历日期、安全整数和跨字段约束。
+3. **自动化回归门禁**：M0 在测试套件中固化 `tools/list` Schema 字节数断言测试，任何后续 PR（M1/M2/T12/T13）使任意工具达到 1,800 字节即 CI 失败。
 
 ### 6.2 15 个高内聚 MCP 深工具清单
 
