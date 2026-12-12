@@ -133,6 +133,13 @@ test("CLI default preview hides raw fields, draft is exclusive and private", () 
   assert.equal(view.status,0);
   assert.ok(!view.stdout.includes("label"));
   assert.equal(run("preview","--details").status,1);
+  const origin = "https://example.com";
+  const confirmation = JSON.parse(run("upload-preview", origin).stdout).upload_confirmation;
+  assert.ok(confirmation);
+  const missing = run("upload", origin, confirmation);
+  assert.equal(missing.status, 1);
+  assert.equal(missing.stdout, "");
+  assert.equal(missing.stderr.trim(), "请提供该批专用的 LEDGER_DRAFT_PAT");
   const code = JSON.parse(view.stdout).confirmation;
   assert.equal(run("draft","invalid",output).status,1);
   assert.equal(run("draft",code,output).status,0);

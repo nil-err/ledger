@@ -58,7 +58,9 @@ function exercise({ reviewCenter, reviewFilters }) {
   );
   let result;
   const filters = reviewFilters(
-    { payments, order_items: [], refunds: [{ refunded_on: "2026-02-02", currency: "USD" }] },
+    { payments, order_items: [], counts: { source_conflicts: 101 },
+      source_conflicts: Array.from({ length: 100 }, () => ({ occurred_on: "2026-01-01", currency: "CNY" })),
+      refunds: [{ refunded_on: "2026-02-02", currency: "USD" }] },
     (r) => (result = r),
   );
   document.body.append(filters);
@@ -69,6 +71,10 @@ function exercise({ reviewCenter, reviewFilters }) {
   filters.querySelector("select").value = "wallet-01";
   filters.requestSubmit();
   verify(!result.payments.length, "source account filter");
+  verify(!result.source_conflicts.length && filters.textContent.includes("共 101 条，仅加载最近 100 条"), "truncated even after filtering");
+  const complete = reviewFilters({ payments, order_items: [], counts: { source_conflicts: 100 },
+    source_conflicts: Array.from({ length: 100 }, () => ({})) }, () => {});
+  verify(!complete.textContent.includes("仅加载"), "complete at limit");
   document.body.replaceChildren("review passed");
 }
 

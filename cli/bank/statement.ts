@@ -1,5 +1,6 @@
 import { TextDecoder } from "node:util";
 import { createHash } from "node:crypto";
+import { ImportError } from "../formats.ts";
 import { parse } from "csv-parse/sync";
 import { chunks, digest, requestHash, client, target, uploadFailure } from "../batches.ts";
 
@@ -271,5 +272,6 @@ export function uploadPreview(bytes: Buffer, map: Mapping, origin: string) {
 export async function uploadBank(bytes: Buffer, map: Mapping, origin: string, confirmation: string, pat: string, send = fetch) {
   const { upload } = uploadPlan(bytes, map, origin);
   if (!upload || upload.confirmation !== confirmation) throw new Error("请重新核对本站点与空间的本批上传预览");
+  if (!pat.trim()) throw new ImportError("请提供该批专用的 LEDGER_DRAFT_PAT");
   return client(origin, map.space_id, pat, send).uploadDraft(upload, undefined, () => {}).catch(uploadFailure);
 }

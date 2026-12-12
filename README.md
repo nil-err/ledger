@@ -4,7 +4,7 @@ A personal and household ledger on Cloudflare Workers and D1 with a Web console,
 
 ## Try a synthetic ledger offline
 
-Use a clean Git checkout, Node.js 24.2+ and pnpm 12.26.0 with a populated package store.
+Use a clean Git checkout or freshly extracted source archive, Node.js 24.2+ and pnpm 12.26.0 with a populated package store.
 
 ```sh
 export COREPACK_ENABLE_NETWORK=0 CLOUDFLARE_CF_FETCH_ENABLED=false WRANGLER_SEND_METRICS=false

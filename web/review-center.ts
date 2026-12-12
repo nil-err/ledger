@@ -101,6 +101,11 @@ export function reviewFilters(data: ReviewQueueResponse, apply: (filtered: Revie
       apply(data);
     }),
   );
+  const total = data.counts.source_conflicts ?? 0;
+  const loaded = data.source_conflicts?.length ?? 0;
+  if (total > loaded) {
+    bar.append(el("p", `多源导入冲突共 ${total} 条，仅加载最近 ${loaded} 条。筛选仅覆盖已加载的冲突，处理后请刷新查看更早记录。`, "review-block-hint"));
+  }
   bar.onsubmit = (event) => {
     event.preventDefault();
     const matches = (date: string, code: string, ...words: unknown[]) =>
