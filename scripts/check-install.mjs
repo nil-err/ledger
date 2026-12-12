@@ -1,6 +1,6 @@
 // Offline preflight for the root-level Workers configuration. Never print config values.
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import ts from "typescript";
 
 const deployment = process.argv[2] === "--deployment";
@@ -12,14 +12,26 @@ function check(condition, message) {
   }
 }
 
-const files = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-  { encoding: "utf8" }).split("\0");
+// Archives lack an index. Scan even ignored names, except installed dependencies.
+function archiveFiles(prefix = "") {
+  return readdirSync(prefix || ".", { withFileTypes: true }).flatMap(entry => {
+    const path = prefix + entry.name;
+    if (path === "node_modules" && entry.isDirectory()) return [];
+    return entry.isDirectory() ? archiveFiles(path + "/") : [path];
+  });
+}
+const checkout = readdirSync(".").includes(".git");
+if (deployment && !checkout) throw Error("部署检查需要在 Git 工作区根目录运行。");
+const files = checkout
+  ? execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+    { encoding: "utf8" }).split("\0")
+  : archiveFiles();
 const privateFile = /^(?:\.env(?:\..*)?|\.dev\.vars(?:\..*)?|wrangler\.(?:local\..+|jsonc?|toml)|.*\.(?:(?:sqlite3?|db)(?:-wal|-shm)?|csv|xlsx?|zip|pem|key|sql\.gz))$/i;
 check(!files.some(path => {
   const name = path.split("/").at(-1);
   return (/\.sql$/i.test(name) && !path.startsWith("migrations/")) ||
     privateFile.test(name) && ![".dev.vars.example", ".env.example"].includes(name);
-}), "发现可能公开的私有配置、数据库、凭据或账单文件，请检查 git status 和索引。");
+}), "发现可能公开的私有配置、数据库、凭据或账单文件，请检查工作目录与 Git 索引（如有）。");
 
 const file = deployment ? "wrangler.jsonc" : "wrangler.example.jsonc";
 const parsed = ts.parseConfigFileTextToJson(file, readFileSync(file, "utf8"));
@@ -48,4 +60,5 @@ if (deployment) {
   check(db?.database_id === placeholder && vars.PUBLIC_ORIGIN === "https://ledger.example.com",
     "公开模板应仅保留示例 D1 ID 与站点。");
 }
-if (!process.exitCode) console.log(deployment ? "部署配置静态检查通过，仍需核对远端资源与密钥。" : "公开模板与 Git 文件名检查通过。");
+if (!process.exitCode) console.log(deployment ? "部署配置静态检查通过，仍需核对远端资源与密钥。" :
+  checkout ? "公开模板与 Git 文件名检查通过。" : "公开模板与源码包文件名检查通过。");

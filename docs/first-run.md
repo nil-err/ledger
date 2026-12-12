@@ -2,7 +2,7 @@
 
 ## 先体验合成账本
 
-准备干净的 Git 工作区、Node.js 24.2+、pnpm 12.26.0 和对应平台的依赖缓存。离线机器需预先备好 pnpm 本体、锁文件中的包、供 minimumReleaseAge 校验的 pnpm 元数据缓存及 esbuild、workerd 原生依赖。首次联网安装可在允许联网的环境使用 `pnpm install --frozen-lockfile`。下列命令在仓库根目录运行。
+准备干净的 Git 工作区或新解压的源码包、Node.js 24.2+、pnpm 12.26.0 和对应平台的依赖缓存。离线机器需预先备好 pnpm 本体、锁文件中的包、供 minimumReleaseAge 校验的 pnpm 元数据缓存及 esbuild、workerd 原生依赖。首次联网安装可在允许联网的环境使用 `pnpm install --frozen-lockfile`。下列命令在仓库根目录运行。
 
 ```sh
 export COREPACK_ENABLE_NETWORK=0 CLOUDFLARE_CF_FETCH_ENABLED=false WRANGLER_SEND_METRICS=false
@@ -10,7 +10,7 @@ pnpm install --offline --frozen-lockfile
 pnpm demo
 ```
 
-演练检查公开模板和 Git 文件名，构建 Web 到 `dist/client`，再通过应用接口操作本地 Miniflare D1。它用模拟登录提供方和进程内请求，关闭 Miniflare 的 cf 元数据与遥测，只需本机回环。无需配置 Wrangler、密码或账单。每次使用新的临时目录，正常结束后清理。不会启动可登录的浏览器站点。
+演练先检查公开模板和文件名。Git 工作区检查索引及未忽略文件。无 `.git` 的源码包递归检查除根目录 `node_modules/` 外的文件名，包括通常被忽略的文件。请在放入私有配置前运行。随后构建 Web 到 `dist/client`，再通过应用接口操作本地 Miniflare D1。它用模拟登录提供方和进程内请求，关闭 Miniflare 的 cf 元数据与遥测，只需本机回环。无需配置 Wrangler、密码或账单。每次使用新的临时目录，正常结束后清理。不会启动可登录的浏览器站点。
 
 | 步骤 | 应看到的结果 |
 | --- | --- |
@@ -29,10 +29,10 @@ Web「设置」选目标空间，在「账户字典」点「复制账户 ID」�
 
 ## 安装 Workers、D1 和 Web
 
-1. 在目标账号准备独立 D1。复制 `wrangler.example.jsonc` 为忽略的 `wrangler.jsonc`，替换 Worker 名称、D1 名称和 ID。保留 DB、ASSETS、迁移目录和 Worker 优先路由。设置精确的 HTTPS `PUBLIC_ORIGIN`，不加尾斜杠。
+1. 部署检查需要 Git 工作区，请从 Git 检出相同版本。在目标账号准备独立 D1。复制 `wrangler.example.jsonc` 为忽略的 `wrangler.jsonc`，替换 Worker 名称、D1 名称和 ID。保留 DB、ASSETS、迁移目录和 Worker 优先路由。设置精确的 HTTPS `PUBLIC_ORIGIN`，不加尾斜杠。
 2. 开启至少一个登录提供方，例如将 `OAUTH_GITHUB_ENABLED` 设为字符串 `"true"`。注册 `https://ledger.example.com/oauth/external/github/callback`，替换域名，Google 改用 `/oauth/external/google/callback`。按 `.dev.vars.example` 的字段名在 Worker secrets 配置对应客户端 ID、Secret、一次性随机 `BOOTSTRAP_SECRET` 和独立的 `JWT_SIGNING_SECRET`。本地变量文件不会自动配置远端。公开动态客户端注册前配置限流与容量，暂不用可关闭 `OAUTH_DCR_ENABLED`。
 3. 使用附件时填私有 R2 桶名与 S3 端点，以 secrets 设置限定桶权限的访问密钥，检查浏览器来源、上传 CORS、配额和定时回收。暂不用时移除示例端点和桶名，勿验收附件功能。
-4. 运行 `node scripts/check-install.mjs --deployment`，再执行 `pnpm typecheck` 和 `pnpm build:web`。静态检查仅支持根级 JSONC 模板布局，不读取远端密钥，不验证资源归属或连通性。默认不带参数检查公开模板。两种模式均检查 Git 索引和未忽略文件名，不能检测所有内容泄漏。另行审阅暂存差异、截图和日志。账单、映射、备份、凭据留在仓外私有目录，目录权限 700、文件 600，禁用命令跟踪和终端录制。
+4. 运行 `node scripts/check-install.mjs --deployment`，再执行 `pnpm typecheck` 和 `pnpm build:web`。静态检查仅支持根级 JSONC 模板布局，不读取远端密钥，不验证资源归属或连通性。默认不带参数检查公开模板。在 Git 工作区中，两种模式均检查 Git 索引和未忽略文件名，不能检测所有内容泄漏。另行审阅暂存差异、截图和日志。账单、映射、备份、凭据留在仓外私有目录，目录权限 700、文件 600，禁用命令跟踪和终端录制。
 5. 以下仅供获授权的部署者在复核账号和目标库后逐条执行。已有库先完成下节备份。首启前限制访问，确保首个登录者是部署者。
 
 ```sh
