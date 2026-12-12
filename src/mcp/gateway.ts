@@ -5,6 +5,7 @@ import { AuthError } from "../auth/identity";
 import { authenticateOAuthAccess } from "../auth/oauth-access";
 import {
   authenticatePat,
+  DRAFT_SCOPE,
   patWriteGuard,
   touchPatLastUsed,
   type LedgerScope,
@@ -310,6 +311,10 @@ export function registerMcpRoutes(
     }
 
     const pat = bearer.token ? await authenticatePat(c.env.DB, clock, bearer.token) : null;
+    if (pat?.principal.scopes.includes(DRAFT_SCOPE)) {
+      c.header("WWW-Authenticate", buildWwwAuthenticate(publicOrigin, { error: "insufficient_scope", scope: "ledger:read" }));
+      return c.json({ error: "insufficient_scope" }, 403);
+    }
     const auth = pat ? {
       principal: pat.principal,
       credentialGuard: () =>

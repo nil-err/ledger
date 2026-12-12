@@ -1,6 +1,6 @@
 import { AuthError, Identity } from "./identity";
 import { authenticateOAuthAccess, oauthServer } from "./oauth-access";
-import { authenticatePat, touchPatLastUsed, type LedgerScope } from "./pat";
+import { authenticatePat, DRAFT_SCOPE, touchPatLastUsed, type LedgerScope } from "./pat";
 import { readWebSession, type WebContext } from "./routes";
 import type { ClockPort } from "../platform/clock";
 
@@ -24,7 +24,7 @@ async function recordPatLastUsed(
   }
 }
 
-export function patOnlyMiddleware(clock: ClockPort) {
+export function patOnlyMiddleware(clock: ClockPort, allowDraft = false) {
   return async (c: WebContext, next: () => Promise<void>) => {
     c.header("Cache-Control", "no-store");
     c.header("Referrer-Policy", "no-referrer");
@@ -56,7 +56,7 @@ export function patOnlyMiddleware(clock: ClockPort) {
 
     const requiredScope: LedgerScope =
       c.req.method === "GET" || c.req.method === "HEAD" ? "ledger:read" : "ledger:write";
-    if (!pat.principal.scopes.includes(requiredScope)) {
+    if (!pat.principal.scopes.includes(requiredScope) && !(allowDraft && pat.principal.scopes.includes(DRAFT_SCOPE))) {
       throw new AuthError(403, "insufficient_scope");
     }
 

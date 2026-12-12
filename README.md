@@ -1,6 +1,20 @@
 # Ledger
 
-Personal and household multi-tenant ledger, reimbursement, fixed asset, and consumable management system built for AI Agents (stateless Streamable HTTP MCP) with a minimal Web console.
+A personal and household ledger on Cloudflare Workers and D1 with a Web console, local statement CLI and MCP access. Attachments use private R2 storage. Standalone Node.js hosting is experimental.
+
+## Try a synthetic ledger offline
+
+Use a clean Git checkout, Node.js 24.2+ and pnpm 12.26.0 with a populated package store.
+
+```sh
+export COREPACK_ENABLE_NETWORK=0 CLOUDFLARE_CF_FETCH_ENABLED=false WRANGLER_SEND_METRICS=false
+pnpm install --offline --frozen-lockfile
+pnpm demo
+```
+
+The demo builds the Web console and uses in-process API requests to walk through a 120-cent expense, draft approval, monthly reconciliation and recovery from a stopped local database.
+
+[安装、升级、恢复与排错](docs/first-run.md) · [首发说明](docs/first-release.md) · [CLI](cli/README.md) · [月度对账](docs/monthly.md) · [待核与单日授权](docs/review-center.md)
 
 ## Status
 
@@ -19,8 +33,7 @@ The Web console supports administrator setup, invite-only sign-up, GitHub or Goo
 - **Multi-Tenant Space Isolation**: Automatic **Personal Space** per user with on-demand shared **Household Space** workspaces, invite-only onboarding, third-party OAuth login (GitHub / Google), OAuth 2.1 (PKCE S256 + RFC 8707 resource binding + DCR persisted in D1), and revocable Personal Access Tokens (PAT).
 - **Daily Ledger & Reconciliation**: Two-layer account model (**Payment Channel** vs. **Funding Account**), multi-order combined checkout reconciliation with idempotent commands, **Order Item**-level single source of truth, multi-currency integer-ratio conversion with explicit FX gain/loss, per-space timezone dates, item-level refunds, and non-expense internal transfers.
 - **Reimbursements & Decoupled Attachments**: Partial reimbursement splits & partial payouts across **Order Item** lines, deterministic cross-claim post-refund over-reimbursement adjustment (`over_reimbursed → settled`), and direct-to-R2 short-lived Presigned URL receipt/invoice upload & download.
-- **Fixed Assets & Consumables**: Durable goods warranty tracking, amortized daily holding cost, and resale/retirement/return tracking excluded from daily expenses; replenishable consumables unopened stock, open/finish lifecycle logs, and projected depletion dates.
-- **Agent-First + Minimal Web Console**: 14 high-cohesion Streamable HTTP MCP tools paired with a lightweight 5-page Workers Static Assets Web console, local historical CSV import with conflict-aware draft rollback, full JSON+CSV export, and D1/R2 backup & restore drill templates.
+- **Statement import and monthly review**: Preview statements locally, upload approved drafts, resolve pending transactions and compare monthly totals with wallet and bank evidence.
 
 ## Architecture Overview
 

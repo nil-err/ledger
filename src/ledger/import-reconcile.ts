@@ -1,18 +1,18 @@
-import { paymentFundingGuard } from "./payment-legs";
+import { legTotals, parsePaymentLegs, paymentFundingGuard } from "./payment-legs";
 import { AuthError } from "../auth/identity";
 import { batchGuardStatement } from "../platform/d1";
 import { type ActiveSpace, type ActorContext } from "./dictionaries";
 import {
   externalOrderNo, insert, LAYERS, link, merchantKey, optionalText, readSkus, shares, skuInserts, total,
-  integer, type DraftRow, type Plan, type SourceRow, type Target,
+  integer, refundOriginal, type DraftRow, type Plan, type SourceRow, type Target,
 } from "./import-rows";
 import { safeMinorUnits } from "./purchase-amounts";
 import { planImportAllocationAdjustment, planImportMatchedRefund } from "./refunds";
 
 type Payment = {
   id: string; version: number; currency: string; amount_cents: number; base_amount_cents: number;
-  platform_discount_cents: number; platform_fee_cents: number; detail_status: string; paid_at: string; promo_unsplit: number;
-  locked: string | null; authority: number | null; funding: number; settled: number;
+  platform_discount_cents: number; platform_fee_cents: number; detail_status: string;
+  funding_account_id: string | null; locked: string | null; authority: number | null; funding: number; settled: number;
 };
 type Order = {
   id: string; version: number; currency: string; external_order_no: string | null;
@@ -45,11 +45,36 @@ const PAYMENT_COLUMNS = `p.*, ${LOCK_REASON} AS locked,
   EXISTS (SELECT 1 FROM source_record_links l WHERE l.space_id = p.space_id AND l.payment_id = p.id
     AND l.link_role = 'settlement_calibration') AS settled`;
 
-export function matchPaymentQuery(db: D1Database, space: string, row: DraftRow) {
-  const { source, data } = row;
-  if (source.direction !== "expense") return null;
-  const funding = source.source_layer === "bank_statement" ? optionalText(data.funding_account_id) : null;
-  return db.prepare(`SELECT ${PAYMENT_COLUMNS}, (
+function bankFunding(row: SourceRow, data: Record<string, unknown>) {
+  const account = optionalText(data.funding_account_id);
+  const legs = parsePaymentLegs(data.payment_legs);
+  if (!legs) return { account, incompatible: false };
+  // Only a single funding leg covering the debit can settle an existing payment.
+  // An explicit split must never fall back to the original payment's account.
+  const { fundingAccountId, amount, funding } = legTotals(legs);
+  if (funding.length > 1) {
+    // A split is evidence for duplicate review, never for automatic calibration.
+    return { account: null, incompatible: true, splitAccounts: funding.map(leg => leg.funding_account_id) };
+  }
+  if (!fundingAccountId || amount !== BigInt(row.amount_cents) || (account && account !== fundingAccountId)) {
+    return { account: null, incompatible: true };
+  }
+  return { account: fundingAccountId, incompatible: false };
+}
+
+const PAYMENT_CANDIDATE_LIMIT = 33;
+
+export function matchPaymentQuery(db: D1Database, space: string, row: DraftRow, eventKey: string) {
+  if (row.source.direction !== "expense") return null;
+  const { sql, bindings } = paymentCandidates(space, row.source, row.data, eventKey);
+  return db.prepare(sql).bind(...bindings);
+}
+
+function paymentCandidates(space: string, source: SourceRow, data: Record<string, unknown>, eventKey: string | null) {
+  const funding = source.source_layer === "bank_statement" ? bankFunding(source, data) : null;
+  const sql = `SELECT ${PAYMENT_COLUMNS},
+    CASE WHEN ?10 IS NOT NULL THEN (SELECT json_group_array(o.merchant_name) FROM orders o
+      WHERE o.space_id = p.space_id AND o.payment_id = p.id) END AS split_merchants, (
     p.external_payment_no IN (?1, ?2, ?3) OR EXISTS (
       SELECT 1 FROM orders o WHERE o.space_id = p.space_id AND o.payment_id = p.id AND o.external_order_no IN (?1, ?2)
     ) OR EXISTS (
@@ -58,50 +83,82 @@ export function matchPaymentQuery(db: D1Database, space: string, row: DraftRow) 
       AND (s.bank_ref_no = ?3 OR s.external_trade_no IN (?1, ?2) OR s.merchant_order_no IN (?1, ?2))
     )
   ) AS exact_match FROM payments p WHERE p.space_id = ?4 AND p.reconcile_status != 'draft_import'
+    -- Within one payer feed, a merchant number cannot override distinct event identities.
+    AND (?11 != 'payer_channel' OR NOT EXISTS (
+      SELECT 1 FROM source_record_links l JOIN source_records s ON s.space_id = l.space_id AND s.id = l.source_record_id
+      WHERE l.space_id = p.space_id AND l.payment_id = p.id AND l.link_role IN ('primary','enrichment')
+        AND s.source_layer = ?11 AND s.source_platform = ?12 AND s.source_event_key IS NOT ?13
+    ))
+    ${data.bank_csv ? `AND (exact_match OR NOT EXISTS (
+      SELECT 1 FROM source_record_links l JOIN source_records s ON s.space_id=l.space_id AND s.id=l.source_record_id
+      WHERE l.space_id=p.space_id AND l.payment_id=p.id AND l.link_role='primary'
+        AND s.source_platform=?12 AND s.source_layer='bank_statement'
+        AND json_extract(s.source_event_key,'$[1]')=?14 AND s.bank_ref_no!=?15))` : ""}
     AND (exact_match OR (?5 IS NOT NULL AND p.paid_on = ?6 AND p.currency = ?7 AND NOT settled
       AND ((?8 IS NOT NULL AND substr(p.paid_at, 1, 19) = ?8)
-        OR (?8 IS NULL AND (funding = ?9 OR (p.promo_unsplit = 1 AND funding >= ?9))))
+        OR (?8 IS NULL AND (funding = ?9 OR (p.promo_unsplit = 1 AND funding >= ?9)
+          OR (p.funding_account_id IS NULL AND EXISTS (SELECT 1 FROM payment_legs leg
+            WHERE leg.space_id = p.space_id AND leg.payment_id = p.id AND leg.funding_account_id = ?5
+              AND leg.amount_cents = ?9)))))
       AND EXISTS (
       SELECT 1 FROM payment_legs l WHERE l.space_id = p.space_id AND l.payment_id = p.id
         AND l.funding_account_id = ?5
-    ))) ORDER BY COALESCE(exact_match, 0) DESC, (?8 IS NULL AND funding = ?9) DESC, p.id LIMIT 33`)
-    .bind(source.external_trade_no, source.merchant_order_no, source.bank_ref_no, space, funding, source.occurred_on,
-      source.currency, source.occurred_at?.slice(0, 19) ?? null, source.amount_cents);
+    )) OR (?10 IS NOT NULL AND p.paid_on = ?6 AND p.currency = ?7 AND funding = ?9
+      AND (?8 IS NULL OR substr(p.paid_at, 1, 19) = ?8)
+      AND EXISTS (SELECT 1 FROM payment_legs l WHERE l.space_id = p.space_id AND l.payment_id = p.id
+        AND l.funding_account_id IN (SELECT value FROM json_each(?10)))))
+    ORDER BY COALESCE(exact_match, 0) DESC, (?8 IS NULL AND funding = ?9) DESC, p.id
+    LIMIT ${funding ? PAYMENT_CANDIDATE_LIMIT + 1 : PAYMENT_CANDIDATE_LIMIT}`;
+  const bindings = [source.external_trade_no, source.merchant_order_no, data.bank_csv ? null : source.bank_ref_no, space, funding?.account ?? null,
+      source.occurred_on, source.currency, source.occurred_at?.slice(0, 19) ?? null, source.amount_cents,
+      funding?.splitAccounts ? JSON.stringify(funding.splitAccounts) : null,
+      source.source_layer, source.source_platform, eventKey, ...(data.bank_csv ? [data.source_account_id, source.bank_ref_no] : [])];
+  return { sql, bindings };
 }
 
-function bankWindow(rows: Payment[], row: SourceRow): { rows: Payment[]; ambiguous: boolean } {
-  rows = rows.filter((p) => !p.settled && p.currency === row.currency);
-  if (!row.occurred_at) {
-    const equal = rows.filter((p) => p.funding === row.amount_cents);
-    const matches = equal.length ? equal : rows.filter((p) => p.promo_unsplit === 1 && row.amount_cents <= p.funding);
-    return { rows: matches.length === 1 ? matches : [], ambiguous: false };
-  }
-  const second = row.occurred_at.slice(0, 19);
-  rows = rows.filter((p) => p.paid_at.slice(0, 19) === second);
-  if (rows.length <= 1) return { rows, ambiguous: false };
-  const amounts = rows.map((p) => BigInt(p.funding));
-  const debit = BigInt(row.amount_cents);
-  // The bounded exact-subset search stops as soon as it detects ambiguity.
-  if (rows.length > 12) return { rows, ambiguous: true };
-  const matches: Payment[][] = [];
-  function visit(index: number, remaining: bigint, subset: Payment[]) {
-    if (matches.length >= 2 || remaining < 0n) return;
-    if (remaining === 0n && subset.length) { matches.push(subset); return; }
-    if (index === rows.length) return;
-    visit(index + 1, remaining, subset);
-    if (amounts[index]! > 0n) visit(index + 1, remaining - amounts[index]!, [...subset, rows[index]!]);
-  }
-  visit(0, debit, []);
-  if (matches.length === 1) return { rows: matches[0]!, ambiguous: false };
-  return { rows, ambiguous: matches.length > 1 };
+type PaymentCandidate = Payment & { exact_match: number | null; split_merchants: string | null };
+
+// Without a common identifier, even a unique time/amount match can only
+// suggest a duplicate. Keep the existing split-merchant eligibility filter.
+function bankReviewCandidates(rows: PaymentCandidate[], row: SourceRow) {
+  if (!rows[0]?.split_merchants) return rows;
+  const merchant = merchantKey(row.counterparty_name);
+  return rows.filter(p => merchant
+    ? (JSON.parse(p.split_merchants!) as string[]).some(name => merchantKey(name) === merchant)
+    : Boolean(row.occurred_at));
 }
 
-export function planExisting(row: SourceRow, candidates: (Payment & { exact_match: number | null })[]): Plan | null {
+function incompatibleFunding(payments: Payment[], row: SourceRow, data: Record<string, unknown>) {
+  const funding = bankFunding(row, data);
+  if (funding.incompatible) return true;
+  const account = funding.account ?? payments[0]?.funding_account_id;
+  return !account || payments.some(p => p.currency !== row.currency || p.funding !== p.amount_cents ||
+    p.funding_account_id !== account);
+}
+
+export function planExisting(row: SourceRow, candidates: PaymentCandidate[], data: Record<string, unknown>): Plan | null {
+  if (row.source_layer === "bank_statement" && data.bank_csv) {
+    // The CSV adapter never authorizes calibration, even for an exact match.
+    const exact = candidates.filter(p => p.exact_match);
+    const hit = exact[0];
+    if (!candidates.length && data.bank_csv !== "linked") return null;
+    if (candidates.length <= PAYMENT_CANDIDATE_LIMIT && exact.length === 1 && hit && !hit.locked &&
+        hit.funding === row.amount_cents && !incompatibleFunding(exact, row, data) &&
+        (data.bank_csv !== "linked" || data.evidence_target === hit.id)) {
+      return { kind: "linked", targets: [{ type: "payment", id: hit.id }], versions: { [hit.id]: hit.version } };
+    }
+    return { kind: "revision", targets: [], lock: hit?.locked ?? "bank_evidence_conflict" };
+  }
   if (!candidates.length) return null;
+  // Check overflow before selecting exact matches or filtering merchants.
+  // A partial set must never be used as the basis for allocating a promotion.
+  if (candidates.length > PAYMENT_CANDIDATE_LIMIT) {
+    return { kind: "bank", targets: [], lock: "payment_candidates_truncated" };
+  }
   const exact = candidates.filter((p) => p.exact_match);
   const bank = row.source_layer === "bank_statement";
-  const selected = exact.length ? { rows: exact, ambiguous: !bank && exact.length > 1 } : bankWindow(candidates, row);
-  const { rows, ambiguous } = selected;
+  const rows = exact.length ? exact : bankReviewCandidates(candidates, row);
+  const ambiguous = !exact.length || (!bank && exact.length > 1);
   if (!rows.length) return null;
   const targets = rows.map((p): Target => ({ type: "payment", id: p.id }));
   const versions = Object.fromEntries(rows.map((p) => [p.id, p.version]));
@@ -113,10 +170,20 @@ export function planExisting(row: SourceRow, candidates: (Payment & { exact_matc
   if (bank && !lock) {
     const accountTotal = total(rows.map((p) => p.funding));
     if (rows.some((p) => p.settled)) lock = "payment_already_calibrated";
-    else if (rows.some((p) => p.currency !== row.currency || p.funding !== p.amount_cents)) lock = "incompatible_funding_legs";
+    else if (incompatibleFunding(rows, row, data)) lock = "incompatible_funding_legs";
     else if (BigInt(row.amount_cents) > accountTotal) lock = "bank_debit_exceeds_funding";
   }
   return { kind: bank ? "bank" : "detail", targets, versions, ...(lock ? { lock } : {}) };
+}
+
+export function newBankPaymentGuard(db: D1Database, space: string, row: SourceRow, data: Record<string, unknown>) {
+  const { sql, bindings } = paymentCandidates(space, row, data, null);
+  return batchGuardStatement(db, `NOT EXISTS (${sql})`, bindings);
+}
+
+export async function currentBankPayment(db: D1Database, space: string, row: SourceRow, data: Record<string, unknown>) {
+  const { sql, bindings } = paymentCandidates(space, row, data, null);
+  return planExisting(row, (await db.prepare(sql).bind(...bindings).all<PaymentCandidate>()).results, data);
 }
 
 function paymentGuard(db: D1Database, space: string, payment: Payment, force: boolean, auditFrozen: boolean) {
@@ -147,9 +214,29 @@ export async function prepareEnrichment(
   const overridesLock = (reason: string) => Boolean(approval) &&
     (reason === "manually_edited" || (reason === "allocation_frozen" && allowFrozen));
   if (plan.lock && !overridesLock(plan.lock)) return conflict(plan.lock);
-  const payments = (await db.batch(targets.map((p) => db.prepare(`SELECT ${PAYMENT_COLUMNS} FROM payments p
-    WHERE p.space_id = ? AND p.id = ? AND p.reconcile_status != 'draft_import'`).bind(space.id, p.id))))
-    .map((result) => result.results[0] as Payment | undefined);
+  const guards: D1PreparedStatement[] = [];
+  let payments: (Payment | undefined)[];
+  if (plan.kind === "bank") {
+    // A new payment can join a group without changing any planned version.
+    // Recheck old drafts too, then guard the same set inside the write batch.
+    const { sql, bindings } = paymentCandidates(space.id, row, data, null);
+    const candidates = (await db.prepare(sql).bind(...bindings).all<PaymentCandidate>()).results;
+    if (candidates.length > PAYMENT_CANDIDATE_LIMIT) {
+      return { statements: [], targets: [], conflict: "payment_candidates_truncated" };
+    }
+    const exact = candidates.filter(p => p.exact_match);
+    if (!exact.length || exact.length !== targets.length || exact.some(p => !targets.some(t => t.id === p.id))) {
+      return { statements: [], targets: [], conflict: "ambiguous_payment_match" };
+    }
+    payments = exact;
+    guards.push(batchGuardStatement(db, `(SELECT COUNT(*) <= ${PAYMENT_CANDIDATE_LIMIT}
+      AND json_group_array(id ORDER BY id) FILTER (WHERE exact_match) = ?14 FROM (${sql}))`,
+      [...bindings, JSON.stringify(exact.map(p => p.id).sort())]));
+  } else {
+    payments = (await db.batch(targets.map((p) => db.prepare(`SELECT ${PAYMENT_COLUMNS} FROM payments p
+      WHERE p.space_id = ? AND p.id = ? AND p.reconcile_status != 'draft_import'`).bind(space.id, p.id))))
+      .map((result) => result.results[0] as Payment | undefined);
+  }
   for (const payment of payments) {
     if (!payment) return conflict("payment_missing");
     if (payment.locked && !overridesLock(payment.locked)) return conflict(payment.locked);
@@ -158,7 +245,7 @@ export async function prepareEnrichment(
     }
   }
   const current = payments as Payment[];
-  const guards = current.map((p) => paymentGuard(db, space.id, p, !!approval, allowFrozen && p.locked === "allocation_frozen"));
+  guards.push(...current.map((p) => paymentGuard(db, space.id, p, !!approval, allowFrozen && p.locked === "allocation_frozen")));
   const details = await Promise.all(current.map((p) => paymentDetails(db, space.id, p.id)));
   for (const [index, { orders, items }] of details.entries()) {
     const id = current[index]!.id;
@@ -208,7 +295,8 @@ export async function prepareEnrichment(
     ] };
   }
 
-  if (current.some((p) => p.settled || p.currency !== row.currency || p.funding !== p.amount_cents)) {
+  if (incompatibleFunding(current, row, data) || current.some((p, i) => p.settled ||
+    details[i]!.legs.length !== 1 || details[i]!.legs[0]!.funding_account_id !== p.funding_account_id)) {
     return conflict("incompatible_funding_legs");
   }
   const original = total(current.map((p) => p.funding));
@@ -287,44 +375,149 @@ export async function prepareEnrichment(
   return { targets, statements };
 }
 
-type RefundMatch = { id: string; payment_id: string; order_id: string; external_order_no: string | null;
+// The source of the original purchase is authoritative. Later linked or
+// conflicting observations with the same number cannot confer ownership.
+function sourceScope(row: SourceRow, data: Record<string, unknown>) {
+  const account = optionalText(data.source_account_id);
+  return account ? JSON.stringify([row.source_platform, row.source_layer, account]) : null;
+}
+
+const SOURCE_SCOPE = `CASE WHEN json_extract(origin.planned_action_json, '$.data.source_account_id') IS NOT NULL
+  THEN json_array(origin.source_platform, origin.source_layer,
+    trim(json_extract(origin.planned_action_json, '$.data.source_account_id'), char(9,10,11,12,13,32))) END`;
+
+type RefundMatch = {
+  source_scope: string | null; bank_reference?: string | null; bank_account?: string | null;
+  id: string; channel_account_id: string | null; available: number; payment_id: string; order_id: string;
+  external_order_no: string | null;
   external_payment_no: string | null; merchant_name: string; currency: string; remaining: number;
-  detail_count: number; refund_hint: number; duplicate_refund_id: string | null };
+  detail_count: number; refund_hint: number; duplicate_refund_id: string | null;
+};
+
+// Draft purchases in this chunk do not yet exist in D1. Use the same allocation
+// and order identifiers as skuInserts, including all siblings for uniqueness.
+export function projectRefundItems({ source, data, items }: DraftRow, plan: Plan, index: number) {
+  if (plan.kind !== "purchase") return [];
+  const amounts = shares(source.amount_cents, items.map(item => item.gross_order_cents),
+    items.map((_, i) => String(i).padStart(2, "0")));
+  return items.map((item, i) => ({
+    id: item.id, payment_id: plan.targets[0]!.id, order_id: plan.targets[1]!.id,
+    external_order_no: source.merchant_order_no, external_payment_no: source.external_trade_no,
+    bank_reference: source.bank_ref_no, bank_account: optionalText(data.funding_account_id),
+    source_scope: sourceScope(source, data), channel_account_id: optionalText(data.channel_account_id),
+    merchant_name: source.counterparty_name ?? "账单导入",
+    currency: source.currency, remaining: amounts[i]!, detail_count: items.length, duplicate_refund_id: null,
+    paid_on: source.occurred_on, hint: /退款|refund/i.test(source.raw_status ?? ""), index,
+  }));
+}
+
+// A later chunk may introduce a second original for a previously planned
+// refund. Release the reservation before projecting more refunds in this chunk.
+export async function priorRefundPlans(db: D1Database, space: string, batch: string, purchases: SourceRow[], now: string) {
+  const dates = new Map<string, string>();
+  for (const row of purchases) for (const key of purchaseKeys(row)) {
+    if (!dates.has(key) || row.occurred_on < dates.get(key)!) dates.set(key, row.occurred_on);
+  }
+  const collision = `EXISTS (SELECT 1 FROM refunds r JOIN json_each(?3) k ON k.key = r.original_external_order_no
+    WHERE r.space_id = ?1 AND r.import_batch_id = ?2 AND r.id = json_extract(s.planned_action_json,'$.plan.targets[0].id')
+      AND r.refunded_on >= k.value)`;
+  const planned = `s.space_id = ?1 AND s.import_batch_id = ?2 AND s.direction = 'refund'
+    AND json_extract(s.planned_action_json,'$.plan.refund_match.status') = 'matched'`;
+  const params = [space, batch, JSON.stringify(Object.fromEntries(dates))];
+  const groups = await db.prepare(`WITH plans AS MATERIALIZED (
+    SELECT CASE WHEN ${collision} THEN NULL ELSE json_extract(s.planned_action_json,'$.plan.refund_match.item_id') END AS item_id,
+      amount_cents FROM source_records s WHERE ${planned}
+  ) SELECT item_id, COUNT(*) AS n, SUM(CASE WHEN item_id IS NOT NULL THEN amount_cents ELSE 0 END) AS cents
+    FROM plans GROUP BY item_id`)
+    .bind(...params).all<{ item_id: string | null; n: number; cents: number }>();
+  const reserved = new Map<string, number>();
+  let withdrawn = 0;
+  for (const group of groups.results) {
+    if (group.item_id === null) withdrawn = group.n;
+    else reserved.set(group.item_id, group.cents);
+  }
+  const statements = withdrawn ? [db.prepare(`UPDATE source_records AS s SET
+    planned_action_json = json_set(json_remove(planned_action_json, '$.plan.refund_match'), '$.plan.needs_review', json('true')),
+    version = version + 1, updated_at = ?4 WHERE ${planned} AND ${collision}`).bind(...params, now)] : [];
+  return { reserved, withdrawn, statements };
+}
+
+export function previewRefund(row: DraftRow, index: number, rows: RefundMatch[],
+  purchases: ReturnType<typeof projectRefundItems>, reserved: Map<string, number>) {
+  const day = row.source.occurred_on;
+  const channel = optionalText(row.data.channel_account_id);
+  const since = new Date(Date.parse(day) - 180 * 86400000).toISOString().slice(0, 10);
+  const projected = purchases.filter(p => p.paid_on <= day).map(p => ({
+    ...p, available: Number(p.index < index),
+    refund_hint: Number(p.hint && p.paid_on >= since && (!channel || channel === p.channel_account_id)),
+  }));
+  const match = selectRefundMatch(row.source, row.data, [...rows, ...projected].map(item => ({
+    ...item, remaining: item.remaining - (reserved.get(item.id) ?? 0),
+  })));
+  if (match.matched) {
+    const id = match.matched.id;
+    reserved.set(id, (reserved.get(id) ?? 0) + row.source.amount_cents);
+  }
+  return match;
+}
+
+// SQLite cannot perform NFKC. Both directions retain a superset for JS to verify.
+function originalKeyPredicate(key: "?3" | "k.ref") {
+  return `o.external_order_no = ${key} OR p.external_payment_no = ${key}
+        -- UTF-8 byte count differs from trimmed character count for non-ASCII or padded keys.
+        -- Keep these for externalOrderNo's NFKC + trim before deciding uniqueness.
+        OR length(CAST(o.external_order_no AS BLOB)) != length(trim(o.external_order_no, char(9,10,11,12,13,32)))
+        OR length(CAST(p.external_payment_no AS BLOB)) != length(trim(p.external_payment_no, char(9,10,11,12,13,32)))
+        OR (rtrim(o.external_order_no, '0123456789') = ${key} || '_' AND substr(o.external_order_no, -1) != '_')
+        OR (rtrim(p.external_payment_no, '0123456789') = ${key} || '_' AND substr(p.external_payment_no, -1) != '_')`;
+}
+
 export function refundMatchQuery(
-  db: D1Database, space: string, row: SourceRow, data: Record<string, unknown>, projectedItems: string[] = [],
+  db: D1Database, space: string, row: SourceRow, data: Record<string, unknown>, projectedItems?: string[],
 ) {
-  const original = externalOrderNo(optionalText(data.original_external_order_no) ?? row.merchant_order_no);
+  const original = refundOriginal(row, data);
   const channel = optionalText(data.channel_account_id);
-  return db.prepare(`SELECT i.id, o.id AS order_id, p.id AS payment_id, o.external_order_no,
+  return db.prepare(`SELECT i.id, o.id AS order_id, p.id AS payment_id, o.external_order_no, p.channel_account_id,
+    ${SOURCE_SCOPE} AS source_scope, origin.bank_ref_no AS bank_reference, p.funding_account_id AS bank_account,
+    (i.reconcile_status != 'draft_import' OR ?7 IS NULL OR i.id IN (SELECT value FROM json_each(?7))) AS available,
     p.external_payment_no, o.merchant_name, o.currency, (SELECT COUNT(*) FROM order_items j
       WHERE j.space_id = i.space_id AND j.order_id = o.id) AS detail_count,
     i.allocated_order_cents - COALESCE((SELECT SUM(r.amount_cents) FROM refunds r
       WHERE r.space_id = i.space_id AND r.order_item_id = i.id AND r.reconcile_status != 'draft_import'),0) AS remaining,
     (SELECT r.id FROM refunds r WHERE r.space_id = i.space_id AND r.order_item_id = i.id
       AND r.external_refund_no = ?8 AND r.reconcile_status != 'draft_import') AS duplicate_refund_id,
-    EXISTS (SELECT 1 FROM source_record_links l JOIN source_records s ON s.space_id = l.space_id AND s.id = l.source_record_id
+    (p.paid_on >= date(?2, '-180 days') AND (?4 IS NULL OR p.channel_account_id = ?4)
+      AND (EXISTS (SELECT 1 FROM source_record_links l JOIN source_records s ON s.space_id = l.space_id AND s.id = l.source_record_id
       WHERE s.space_id = i.space_id AND (l.payment_id = p.id OR l.order_id = o.id OR l.order_item_id = i.id)
-      AND (s.raw_status LIKE '%退款%' OR s.raw_status LIKE '%refund%')) AS refund_hint
+      AND (s.raw_status LIKE '%退款%' OR s.raw_status LIKE '%refund%'))
+      OR (p.reconcile_status = 'draft_import' AND
+        (origin.raw_status LIKE '%退款%' OR origin.raw_status LIKE '%refund%')))) AS refund_hint
     FROM order_items i JOIN orders o ON o.space_id = i.space_id AND o.id = i.order_id
     JOIN payments p ON p.space_id = o.space_id AND p.id = o.payment_id
+    LEFT JOIN source_records origin ON origin.space_id = p.space_id AND origin.import_batch_id = p.import_batch_id
+      AND origin.id = substr(p.idempotency_key, 8) AND p.idempotency_key = 'import:' || origin.id
     WHERE i.space_id = ?1 AND p.paid_on <= ?2
       AND ((i.reconcile_status != 'draft_import' AND o.reconcile_status != 'draft_import' AND p.reconcile_status != 'draft_import')
-        OR i.id IN (SELECT value FROM json_each(?7)))
-      AND ((?3 IS NOT NULL AND (o.external_order_no = ?3 OR p.external_payment_no = ?3
-        OR o.external_order_no GLOB ?3 || '_[0-9]*' OR p.external_payment_no GLOB ?3 || '_[0-9]*'))
-        OR (p.paid_on >= date(?2, '-180 days') AND (?4 IS NULL OR p.channel_account_id = ?4)
-          AND refund_hint AND o.currency = ?5 AND remaining >= ?6))`)
-    .bind(space, row.occurred_on, original, channel, row.currency, row.amount_cents, JSON.stringify(projectedItems),
-      optionalText(data.external_refund_no) ?? row.external_trade_no);
+        OR i.import_batch_id = ?9)
+      AND ((?3 IS NOT NULL AND (${originalKeyPredicate('?3')} ${data.bank_csv ? "OR origin.bank_ref_no = ?3" : ""}))
+        OR (o.currency = ?5 AND remaining >= ?6 AND refund_hint))`)
+    .bind(space, row.occurred_on, original, channel, row.currency, row.amount_cents, projectedItems ? JSON.stringify(projectedItems) : null,
+      optionalText(data.external_refund_no) ?? row.external_trade_no, row.import_batch_id);
 }
 
-export function selectRefundMatch(row: SourceRow, data: Record<string, unknown>, rows: RefundMatch[]) {
-  const original = externalOrderNo(optionalText(data.original_external_order_no) ?? row.merchant_order_no);
-  const exact = original ? rows.filter((item) =>
-    [item.external_payment_no, item.external_order_no].some((no) => externalOrderNo(no) === original)) : [];
-  const eligible = (item: RefundMatch) => item.currency === row.currency && item.remaining >= row.amount_cents;
+function selectRefundMatch(row: SourceRow, data: Record<string, unknown>, rows: RefundMatch[]) {
+  const original = refundOriginal(row, data);
+  const exact = original ? rows.filter((item) => data.bank_csv
+    ? item.bank_reference === original || item.external_payment_no === original
+    : [item.external_payment_no, item.external_order_no].some((no) => externalOrderNo(no) === original)) : [];
+  const channel = optionalText(data.channel_account_id);
+  const scope = sourceScope(row, data);
+  const compatible = (item: RefundMatch) => item.source_scope === scope &&
+    (!data.bank_csv || item.bank_account === data.destination_account_id) &&
+    (!channel || !item.channel_account_id || item.channel_account_id === channel);
+  const eligible = (item: RefundMatch) => item.available && compatible(item) && item.currency === row.currency && item.remaining >= row.amount_cents;
   if (exact.length) {
-    const duplicate = exact.find((item) => item.currency === row.currency && item.duplicate_refund_id)?.duplicate_refund_id;
+    const duplicate = exact.find((item) => compatible(item) && item.currency === row.currency && item.duplicate_refund_id)?.duplicate_refund_id;
     if (duplicate) return { duplicate };
     if (exact.length === 1 && exact[0]!.detail_count === 1 && eligible(exact[0]!)) return { matched: exact[0] };
     const candidates = exact.filter((item) => eligible(item) && item.remaining === row.amount_cents);
@@ -340,10 +533,15 @@ export function selectRefundMatch(row: SourceRow, data: Record<string, unknown>,
 }
 
 export async function matchRefund(ctx: ActorContext, space: ActiveSpace, row: SourceRow, data: Record<string, unknown>,
-  projectedItems: string[],
+  projectedItems: string[], preview: Plan["refund_match"],
 ) {
   const rows = await refundMatchQuery(ctx.db, space.id, row, data, projectedItems).all<RefundMatch>();
-  return selectRefundMatch(row, data, rows.results);
+  const match = selectRefundMatch(row, data, rows.results);
+  // Recheck at commit. A new exact match was not approved in the preview.
+  if (match.matched && (preview?.status !== "matched" || preview.item_id !== match.matched.id)) {
+    return { candidate: match.matched };
+  }
+  return match;
 }
 
 export async function postRefund(ctx: ActorContext, space: ActiveSpace, id: string, now: string,
@@ -365,19 +563,68 @@ export async function postRefund(ctx: ActorContext, space: ActiveSpace, id: stri
     .bind(match.candidate ? "candidate" : "unmatched", match.candidate?.id ?? null, now, space.id, id)], needsReview: true };
 }
 
-export function proposeHistoricalRefunds(db: D1Database, space: string, row: SourceRow, plan: Plan, now: string) {
+function purchaseKeys(row: SourceRow) {
+  return [...new Set([externalOrderNo(row.merchant_order_no), externalOrderNo(row.external_trade_no)])]
+    .filter((key): key is string => key !== null);
+}
+
+// Check at most two keys per purchase in this commit step. Later purchases in
+// this batch can disqualify a candidate, but cannot be posted ahead of rowid.
+export async function historicalAmbiguity(db: D1Database, space: string, batch: string, purchases: SourceRow[]) {
+  const keys = [...new Set(purchases.flatMap(purchaseKeys))];
+  const ambiguousFrom = new Map<string, string>();
+  if (!keys.length) return ambiguousFrom;
+  const orders = await db.prepare(`WITH wanted AS MATERIALIZED (
+    SELECT value AS ref FROM json_each(?1) WHERE EXISTS (
+      SELECT 1 FROM refunds r WHERE r.space_id = ?2 AND r.original_external_order_no = value
+        AND r.match_status != 'matched' AND (r.reconcile_status = 'needs_review' OR r.import_batch_id = ?3)
+        AND r.manually_edited_at IS NULL)
+    )
+    SELECT o.external_order_no, p.external_payment_no, p.paid_on
+    FROM orders o JOIN payments p ON p.space_id = o.space_id AND p.id = o.payment_id
+    WHERE EXISTS (SELECT 1 FROM wanted) AND o.space_id = ?2
+      AND (o.reconcile_status != 'draft_import' OR o.import_batch_id = ?3)
+      AND EXISTS (SELECT 1 FROM wanted k WHERE ${originalKeyPredicate("k.ref")}) ORDER BY p.paid_on`)
+    .bind(JSON.stringify(keys), space, batch)
+    .all<{ external_order_no: string | null; external_payment_no: string | null; paid_on: string }>();
+  const seen = new Set<string>();
+  const requested = new Set(keys);
+  for (const order of orders.results) {
+    for (const key of new Set([externalOrderNo(order.external_order_no), externalOrderNo(order.external_payment_no)])) {
+      if (!key || !requested.has(key)) continue;
+      if (seen.has(key) && !ambiguousFrom.has(key)) ambiguousFrom.set(key, order.paid_on);
+      seen.add(key);
+    }
+  }
+  return ambiguousFrom;
+}
+
+export function proposeHistoricalRefunds(db: D1Database, space: string, row: SourceRow, plan: Plan, now: string,
+  ambiguousFrom: Map<string, string>, data: Record<string, unknown>) {
   const items = plan.targets.filter((target) => target.type === "order_item");
-  const refs = [externalOrderNo(row.merchant_order_no), externalOrderNo(row.external_trade_no)];
-  if (items.length !== 1 || !refs.some(Boolean)) return [];
-  return [db.prepare(`UPDATE refunds AS r SET match_status = 'candidate', candidate_order_item_id = ?1,
-    reconcile_status = 'needs_review', version = version + 1, updated_at = ?2
-    WHERE r.space_id = ?3 AND r.match_status = 'unmatched' AND r.reconcile_status != 'draft_import'
-      AND r.manually_edited_at IS NULL AND r.original_external_order_no IN (?4, ?5)
-      AND r.currency = ?6 AND r.refunded_on >= ?7
-      AND r.amount_cents <= (SELECT allocated_order_cents FROM order_items WHERE space_id = ?3 AND id = ?1)
-        - COALESCE((SELECT SUM(amount_cents) FROM refunds WHERE space_id = ?3 AND order_item_id = ?1
-          AND reconcile_status != 'draft_import'), 0)`)
-    .bind(items[0]!.id, now, space, ...refs, row.currency, row.occurred_on)];
+  const statements: D1PreparedStatement[] = [];
+  for (const key of purchaseKeys(row)) {
+    const cutoff = ambiguousFrom.get(key) ?? null;
+    if (cutoff) statements.push(db.prepare(`UPDATE refunds SET match_status = 'unmatched', candidate_order_item_id = NULL,
+      version = version + 1, updated_at = ? WHERE space_id = ? AND original_external_order_no = ?
+      AND match_status = 'candidate' AND reconcile_status = 'needs_review' AND manually_edited_at IS NULL
+      AND refunded_on >= ? AND refunded_on >= ?`).bind(now, space, key, cutoff, row.occurred_on));
+    if (items.length !== 1 || (cutoff && cutoff <= row.occurred_on)) continue;
+    statements.push(db.prepare(`UPDATE refunds AS r SET match_status = 'candidate', candidate_order_item_id = ?1,
+      version = version + 1, updated_at = ?2
+      WHERE r.space_id = ?3 AND r.match_status = 'unmatched' AND r.reconcile_status = 'needs_review'
+        AND r.manually_edited_at IS NULL AND r.original_external_order_no = ?4
+        AND (?5 IS NULL OR r.refunded_on < ?5) AND r.currency = ?6 AND r.refunded_on >= ?7
+        AND (r.channel_account_id IS NULL OR ?8 IS NULL OR r.channel_account_id = ?8)
+        AND (SELECT ${SOURCE_SCOPE} FROM source_records origin
+          WHERE origin.space_id = r.space_id AND origin.import_batch_id = r.import_batch_id
+            AND origin.id = substr(r.idempotency_key, 8) AND r.idempotency_key = 'import:' || origin.id) IS ?9
+        AND r.amount_cents <= (SELECT allocated_order_cents FROM order_items WHERE space_id = ?3 AND id = ?1)
+          - COALESCE((SELECT SUM(amount_cents) FROM refunds WHERE space_id = ?3 AND order_item_id = ?1
+            AND reconcile_status != 'draft_import'), 0)`)
+      .bind(items[0]!.id, now, space, key, cutoff, row.currency, row.occurred_on, optionalText(data.channel_account_id), sourceScope(row, data)));
+  }
+  return statements;
 }
 
 export function reconciliationLinks(db: D1Database, space: string, row: SourceRow, targets: Target[], role: string, now: string) {

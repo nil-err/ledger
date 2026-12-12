@@ -1,0 +1,103 @@
+// Run with node --test tests/review-center.browser.mjs on Linux with Chromium.
+// Use a private TMPDIR for the disposable profile. No HTTP server or network.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { build } from "vite";
+
+function exercise({ reviewCenter, reviewFilters }) {
+  const verify = (ok, message) => {
+    if (!ok) throw new Error(message);
+  };
+  const payments = ["01", "02"].map((month, index) => ({
+    payment_id: "demo-" + month,
+    source_account_ids: ["wallet-" + month],
+    version: index + 1,
+    paid_on: "2026-" + month + "-01",
+    currency: "CNY",
+    amount_cents: 100,
+    items: [{ reconcile_status: "reconciled", title: "<img>", merchant_name: "Demo Cafe" }],
+    channel_account_id: "channel",
+    reasons: ["missing_funding_account"],
+  }));
+  const accounts = ["cash", "card"].map((id) => ({ id, name: id, currency: "CNY", account_kind: "funding_account" }));
+  const calls = [];
+  const panel = reviewCenter({
+    accounts,
+    payments,
+    history: { space_id: "demo", events: [], rules: [{ channel_id: "channel", currency: "CNY", account_id: "card" }] },
+    api: (...args) => calls.push(args),
+    run: (_button, action) => action(),
+  });
+  document.body.append(panel);
+  const find = (text) => [...panel.querySelectorAll("button")].find((b) => b.textContent === text);
+  const account = panel.querySelector("select");
+  verify(!panel.querySelector("img") && panel.textContent.includes("建议 card") && !account.value, "suggestion only");
+  panel.querySelectorAll("input")[0].click();
+  panel.querySelectorAll("input")[1].click();
+  account.value = "cash";
+  find("预览差异").click();
+  verify(!calls.length && panel.textContent.includes("未指认 → cash") && find("确认 2 笔"), "preview only");
+  account.value = "card";
+  account.dispatchEvent(new Event("change", { bubbles: true }));
+  verify(!find("确认 2 笔") && !calls.length, "invalidate preview");
+  find("预览差异").click();
+  find("确认 2 笔").click();
+  const [url, method, body] = calls[0];
+  verify(
+    calls.length === 1 &&
+      method === "POST" &&
+      url === "/api/spaces/demo/review-queue/confirm" &&
+      body.account_id === "card" &&
+      body.rows[1].version === 2 &&
+      !body.remember,
+    "commit preview",
+  );
+  let result;
+  const filters = reviewFilters(
+    { payments, order_items: [], refunds: [{ refunded_on: "2026-02-02", currency: "USD" }] },
+    (r) => (result = r),
+  );
+  document.body.append(filters);
+  filters.querySelector("input[type=month]").value = "2026-02";
+  filters.querySelector("input[type=search]").value = "cafe";
+  filters.requestSubmit();
+  verify(result.payments.length === 1 && result.payments[0].version === 2 && !result.refunds.length, "filter");
+  filters.querySelector("select").value = "wallet-01";
+  filters.requestSubmit();
+  verify(!result.payments.length, "source account filter");
+  document.body.replaceChildren("review passed");
+}
+
+test("review preview has no writes and changes invalidate confirmation", async () => {
+  const bundle = await build({
+    configFile: false,
+    logLevel: "silent",
+    build: {
+      lib: { entry: "web/review-center.ts", name: "center", formats: ["iife"] },
+      write: false,
+    },
+  });
+  const html = `<!doctype html><meta charset="utf-8"><body><script>${bundle[0].output[0].code}
+    (${exercise.toString()})(center);</script>`;
+  const output = execFileSync(
+    "unshare",
+    [
+      "-Ucn",
+      "chromium",
+      "--headless",
+      "--disable-gpu",
+      "--disable-background-networking",
+      "--no-first-run",
+      "--disable-dev-shm-usage",
+      "--user-data-dir=" + mkdtempSync(join(tmpdir(), "review-")),
+      "--dump-dom",
+      "data:text/html;base64," + Buffer.from(html).toString("base64"),
+    ],
+    { encoding: "utf8", timeout: 15000 },
+  );
+  assert.ok(output.includes("<body>review passed</body>"));
+});

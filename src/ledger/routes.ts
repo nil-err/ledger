@@ -1,3 +1,5 @@
+import { monthlyHistory, monthlyReport } from "./monthly";
+import { applyReview, refundTarget, reviewHistory, reviewSources } from "./review-center";
 import { createBeneficiary, deleteBeneficiary, listBeneficiaries, updateBeneficiary } from "./beneficiaries";
 import { listIncomes, recordIncome } from "./incomes";
 import type { Context, Hono } from "hono";
@@ -132,6 +134,17 @@ export function registerLedgerRoutes(app: Hono<WebEnv>, { clock }: AppDeps): voi
         ),
     };
   };
+
+  const monthly = "/api/spaces/:spaceId/monthly/:month";
+  app.get(monthly, async c => c.json(await monthlyHistory(actorOf(c),
+    c.req.param("spaceId"), c.req.param("month"), c.req.query("version"))));
+  for (const action of ["preview", "confirm"] as const) {
+    app.post(monthly + "/" + action, async c => {
+      const body = await parseJsonObject(c);
+      assertOnlyOptionalKeys(body, action === "preview" ? ["sources", "statements"] : ["sources", "statements", "preview_hash"]);
+      return c.json(await monthlyReport(actorOf(c), c.req.param("spaceId")!, c.req.param("month")!, body, action === "confirm"));
+    });
+  }
 
   app.get("/api/spaces/:spaceId/accounts", async (c) => {
     const includeArchived = parseIncludeArchivedQuery(c.req.query("include_archived"));
@@ -584,7 +597,18 @@ export function registerLedgerRoutes(app: Hono<WebEnv>, { clock }: AppDeps): voi
       space_id: spaceId,
       ...(typeQuery !== undefined ? { type: typeQuery } : {}),
     });
-    return c.json(result);
+    return c.json(c.req.query("sources") === "1" ? await reviewSources(c.env.DB, result) : result);
+  });
+
+  app.get("/api/spaces/:spaceId/review-queue/history", async (c) =>
+    c.json(await reviewHistory(actorOf(c), c.req.param("spaceId"), c.req.query("before"))));
+
+  app.get("/api/spaces/:spaceId/review-queue/target", async (c) =>
+    c.json(await refundTarget(actorOf(c), c.req.param("spaceId"), c.req.query("order_item_id"))));
+
+  app.post("/api/spaces/:spaceId/review-queue/confirm", async (c) => {
+    const body = withIdempotencyHeader(c, await parseJsonObject(c));
+    return c.json(await applyReview(actorOf(c), c.req.param("spaceId"), body));
   });
 
   app.post("/api/spaces/:spaceId/review-queue/resolve", async (c) => {

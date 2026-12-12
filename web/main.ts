@@ -1,3 +1,5 @@
+import { node, field, textInput } from "./ui";
+import { buildMonthlyPage, MONTHLY_ERRORS } from "./monthly";
 import { buildImportsPage, IMPORT_ERRORS } from "./imports";
 import { ATTACHMENT_ERRORS } from "./attachments";
 import {
@@ -37,7 +39,7 @@ interface Space {
 
 type Role = "owner" | "member";
 type Provider = "github" | "google";
-type Scope = "ledger:read" | "ledger:write";
+type Scope = "imports:draft" | "ledger:read" | "ledger:write";
 interface Member { user_id: string; display_name: string; role: Role }
 interface Invite {
   id: string;
@@ -110,6 +112,7 @@ const errors = new Map(Object.entries({
   ...ATTACHMENT_ERRORS,
   ...REVIEW_ERRORS,
   ...IMPORT_ERRORS,
+  ...MONTHLY_ERRORS,
 }));
 const dateTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
 
@@ -119,11 +122,12 @@ class ApiError extends Error {
   }
 }
 
-type ActiveTab = "overview" | "imports" | "review" | "reimbursements" | "settings";
+type ActiveTab = "overview" | "imports" | "monthly" | "review" | "reimbursements" | "settings";
 
 let me: Me | null = null;
 let selectedId: string | null = null;
 let activeTab: ActiveTab = "overview";
+let reviewPeriod: { space: string; month: string } | null = null;
 let reviewBadgeCount: number | null = null;
 let reviewBadgeSeq = 0;
 const categoryDirectionBySpace = new Map<string, CategoryDirection>();
@@ -140,13 +144,6 @@ async function api<T>(path: string, method = "GET", body?: object, idempotencyKe
     throw new ApiError(response.status, result.error ?? "", result.conflicts);
   }
   return response.status === 204 ? undefined as T : response.json();
-}
-
-function node<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) {
-  const element = document.createElement(tag);
-  if (text !== undefined) element.textContent = text;
-  if (className) element.className = className;
-  return element;
 }
 
 function inform(text: string, isError = false) {
@@ -171,20 +168,6 @@ function action(label: string, task: () => Promise<void>, className?: string) {
   button.type = "button";
   button.addEventListener("click", () => void act(button, task));
   return button;
-}
-
-function field(label: string, input: HTMLInputElement | HTMLSelectElement) {
-  const element = node("label", label);
-  element.append(input);
-  return element;
-}
-
-function textInput(name: string, value = "", type = "text") {
-  const input = node("input");
-  input.type = type;
-  input.name = name;
-  input.value = value;
-  return input;
 }
 
 function form(buttonLabel: string, fields: HTMLElement[], run: (values: FormData) => Promise<void>) {
@@ -394,7 +377,7 @@ function invitePanel(title: string, path: string, invites: Invite[], household: 
   return panel;
 }
 
-function patPanel(initialTokens: PatToken[]) {
+function patPanel(initialTokens: PatToken[], spaceId?: string) {
   const panel = section("个人访问令牌（PAT）", "panel");
   panel.append(node("p", "用于本地 CLI、脚本或快捷指令通过 Bearer Token 访问无状态 MCP 网关（POST /mcp）。令牌仅绑定当前用户身份，每次调用实时校验空间成员资格。", "muted"));
 
@@ -419,6 +402,17 @@ function patPanel(initialTokens: PatToken[]) {
     option.value = value;
     scopeSelect.append(option);
   }
+
+  const hash = textInput("request_hash", "");
+  const approval = field("逐批批准 · " + location.origin + " · 空间 " + spaceId + " · 填入本次预览的 request_hash", hash);
+  approval.hidden = true;
+  hash.disabled = true;
+  if (spaceId) scopeSelect.add(new Option("仅上传本批草稿（imports:draft）", "draft"));
+  scopeSelect.onchange = () => {
+    hash.required = scopeSelect.value === "draft";
+    approval.hidden = hash.disabled = !hash.required;
+    hash.value = "";
+  };
 
   const expirySelect = node("select");
   expirySelect.name = "expires_in_days";
@@ -477,19 +471,21 @@ function patPanel(initialTokens: PatToken[]) {
 
   panel.append(form("创建令牌", [
     field("令牌名称", nameInput),
-    field("权限范围", scopeSelect),
+    field("权限范围", scopeSelect), approval,
     field("有效期", expirySelect),
   ], async (data) => {
     const scopeMode = String(data.get("scope_mode"));
-    const scopes: Scope[] = scopeMode === "read_only" ? ["ledger:read"] : ["ledger:read", "ledger:write"];
+    const scopes: Scope[] = scopeMode === "draft" ? ["imports:draft"] : scopeMode === "read_only" ? ["ledger:read"] : ["ledger:read", "ledger:write"];
     const daysRaw = String(data.get("expires_in_days") ?? "").trim();
     const payload: Record<string, unknown> = {
       name: String(data.get("name") ?? "").trim(),
       scopes,
+      ...(scopeMode === "draft" ? { space_id: spaceId, request_hash: hash.value.trim() } : {}),
       ...(daysRaw ? { expires_in_days: Number(daysRaw) } : {}),
     };
     const created = await api<CreatedPatToken>("/api/tokens", "POST", payload);
     nameInput.value = "";
+    hash.value = "";
     revealedTokenId = created.id;
     const value = textInput("new_pat", created.token);
     value.readOnly = true;
@@ -523,11 +519,13 @@ function renderHeaderChrome(view: Me) {
       ["overview", "收支总览"],
       ["review", "待核对队列"],
       ["imports", "导入审核"],
+      ["monthly", "月度对账"],
       ["reimbursements", "报销管理"],
       ["settings", "设置"],
     ] as const).map(([tab, label]) => {
       const btn = action(label, async () => {
         if (activeTab === tab) return;
+        reviewPeriod = null;
         activeTab = tab;
         await reload();
       }, tab === activeTab ? "nav-tab active" : "nav-tab");
@@ -546,6 +544,7 @@ function renderHeaderChrome(view: Me) {
     me = null;
     selectedId = null;
     activeTab = "overview";
+    reviewPeriod = null;
     reviewBadgeCount = null;
     overviewFiltersBySpace.clear();
     categoryDirectionBySpace.clear();
@@ -627,7 +626,7 @@ async function renderOverview(view: Me) {
       },
     },
   });
-  content.replaceChildren(page);
+  if (me === view && activeTab === "overview") content.replaceChildren(page);
 }
 
 async function renderImports(view: Me) {
@@ -639,10 +638,11 @@ async function renderImports(view: Me) {
     content.replaceChildren(node("p", "当前账号暂无可用空间。", "muted"));
     return;
   }
-  content.replaceChildren(await buildImportsPage(api, view.spaces, selected.id, async (id) => {
+  const page = await buildImportsPage(api, view.spaces, selected.id, async (id) => {
     selectedId = id;
     await reload();
-  }, () => { syncReviewBadge(view, selected.id); }));
+  }, () => { syncReviewBadge(view, selected.id); });
+  if (me === view && activeTab === "imports") content.replaceChildren(page);
 }
 
 async function renderReview(view: Me) {
@@ -668,6 +668,8 @@ async function renderReview(view: Me) {
     api<{ beneficiaries: BeneficiaryItem[] }>(base + "/beneficiaries?include_archived=true"),
   ]);
 
+  const current = () => me === view && activeTab === "review" && selectedId === selected.id;
+  if (!current()) return;
   const page = await buildReviewPage({
     spaces: view.spaces,
     selectedSpace: selected,
@@ -677,10 +679,24 @@ async function renderReview(view: Me) {
     accounts: accountData.accounts,
     beneficiaries: beneficiaryData.beneficiaries,
     deps: {
-      api,
-      inform,
+      api: <T>(path: string, method?: string, body?: object, key?: string) => {
+        if (!current()) throw new Error("空间已切换，请刷新。");
+        return api<T>(path, method, body, key).catch((error: unknown) => {
+          if (current() && error instanceof ApiError && [401, 403].includes(error.status)) content.replaceChildren();
+          throw error;
+        });
+      },
+      inform: (text, error) => { if (current()) inform(text, error); },
       onSelectSpace: async (spaceId: string) => {
+        content.replaceChildren();
         selectedId = spaceId;
+        await reload();
+      },
+      month: reviewPeriod?.space === selected.id ? reviewPeriod.month : "",
+      onOpenMonthly: async month => {
+        if (!current()) return;
+        reviewPeriod = { space: selected.id, month };
+        activeTab = "monthly";
         await reload();
       },
       onOpenReimbursements: async () => {
@@ -688,13 +704,14 @@ async function renderReview(view: Me) {
         await reload();
       },
       onReviewCountChange: (totalCount: number) => {
+        if (!current()) return;
         reviewBadgeSeq += 1;
         reviewBadgeCount = totalCount;
         if (me) renderHeaderChrome(me);
       },
     },
   });
-  content.replaceChildren(page);
+  if (current()) content.replaceChildren(page);
 }
 
 async function renderReimbursements(view: Me) {
@@ -738,7 +755,7 @@ async function renderReimbursements(view: Me) {
       },
     },
   });
-  content.replaceChildren(page);
+  if (me === view && activeTab === "reimbursements") content.replaceChildren(page);
 }
 
 async function renderSettings(view: Me, join: AuthOptions) {
@@ -820,12 +837,14 @@ async function renderSettings(view: Me, join: AuthOptions) {
     }
   }
   if (signupInvites) column.append(invitePanel("注册邀请码", "/api/admin/invites", signupInvites.invites, false));
-  column.append(patPanel(pats.tokens));
+  column.append(patPanel(pats.tokens, selected?.id));
   layout.append(sidebar, column);
-  content.replaceChildren(node("h2", "空间与成员设置", "page-title"), layout);
+  if (me === view && activeTab === "settings") content.replaceChildren(node("h2", "空间与成员设置", "page-title"), layout);
 }
 
+let reloadSeq = 0;
 async function reload(message?: string) {
+  const seq = ++reloadSeq;
   content.setAttribute("aria-busy", "true");
   try {
     const [options, session] = await Promise.all([
@@ -835,10 +854,24 @@ async function reload(message?: string) {
         throw error;
       }),
     ]);
+    if (seq !== reloadSeq) return;
     me = session;
     if (me) {
       if (activeTab === "overview") {
         await renderOverview(me);
+      } else if (activeTab === "monthly") {
+        const selected = me.spaces.find(space => space.id === (selectedId ?? me?.default_space_id)) ?? me.spaces[0];
+        selectedId = selected?.id ?? null;
+        renderHeaderChrome(me);
+        syncReviewBadge(me, selectedId);
+        content.replaceChildren(selected ? buildMonthlyPage(api, me.spaces, selected, async id => {
+          selectedId = id;
+          await reload();
+        }, reviewPeriod?.space === selected.id ? reviewPeriod.month : "", async month => {
+          reviewPeriod = { space: selected.id, month };
+          activeTab = "review";
+          await reload();
+        }) : node("p", "当前账号暂无可用空间。", "muted"));
       } else if (activeTab === "imports") {
         await renderImports(me);
       } else if (activeTab === "review") {
@@ -853,9 +886,11 @@ async function reload(message?: string) {
       account.replaceChildren();
       content.replaceChildren(signIn(options));
     }
-    if (message) inform(message);
+    if (seq === reloadSeq && message) inform(message);
+  } catch (error) {
+    if (seq === reloadSeq) throw error;
   } finally {
-    content.setAttribute("aria-busy", "false");
+    if (seq === reloadSeq) content.setAttribute("aria-busy", "false");
   }
 }
 

@@ -1,10 +1,14 @@
 import { isValidCalendarDate, type ClockPort, type UtcTimestamp } from "../platform/clock";
 import { batchGuardStatement } from "../platform/d1";
-import { hashToken, randomToken } from "./crypto";
+import { spaceWriteGuard } from "./spaces";
+import { hashToken, randomToken, TOKEN_PATTERN } from "./crypto";
 import { AuthError, guardedBatch, LIVE_WEB_SESSION, type WebSession } from "./identity";
 
 export const ALL_SCOPES = ["ledger:read", "ledger:write"] as const;
 export type LedgerScope = (typeof ALL_SCOPES)[number];
+
+export const DRAFT_SCOPE = "imports:draft";
+type PatScope = LedgerScope | typeof DRAFT_SCOPE;
 
 export type CredentialNamespace = "pat" | "mcp_oauth";
 
@@ -14,7 +18,7 @@ export interface Principal {
   readonly defaultSpaceId: string | null;
   readonly credentialNamespace: CredentialNamespace;
   readonly credentialId: string;
-  readonly scopes: readonly LedgerScope[];
+  readonly scopes: readonly PatScope[];
 }
 
 export const PAT_PREFIX = "ldg_pat_";
@@ -27,7 +31,7 @@ export interface PatSummary {
   readonly id: string;
   readonly name: string;
   readonly token_prefix: string;
-  readonly scopes: readonly LedgerScope[];
+  readonly scopes: readonly PatScope[];
   readonly expires_at: UtcTimestamp | null;
   readonly last_used_at: UtcTimestamp | null;
   readonly revoked_at: UtcTimestamp | null;
@@ -58,7 +62,7 @@ interface AuthPatRow {
   default_space_id: string | null;
 }
 
-function parseScopesJson(raw: string): LedgerScope[] {
+function parseScopesJson(raw: string): PatScope[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -66,6 +70,7 @@ function parseScopesJson(raw: string): LedgerScope[] {
     return [];
   }
   if (!Array.isArray(parsed)) return [];
+  if (parsed.includes(DRAFT_SCOPE)) return parsed.length === 1 ? [DRAFT_SCOPE] : [];
   const validSet = new Set<LedgerScope>();
   for (const item of parsed) {
     if (item === "ledger:read" || item === "ledger:write") {
@@ -75,11 +80,12 @@ function parseScopesJson(raw: string): LedgerScope[] {
   return ALL_SCOPES.filter((scope) => validSet.has(scope));
 }
 
-function parseRequestedScopes(input: unknown): LedgerScope[] {
+function parseRequestedScopes(input: unknown): PatScope[] {
   if (input === undefined) return [...ALL_SCOPES];
   if (!Array.isArray(input) || input.length === 0) {
     throw new AuthError(400, "invalid_pat_scopes");
   }
+  if (input.length === 1 && input[0] === DRAFT_SCOPE) return [DRAFT_SCOPE];
   const seen = new Set<LedgerScope>();
   for (const item of input) {
     if (item !== "ledger:read" && item !== "ledger:write") {
@@ -259,6 +265,19 @@ export class PersonalAccessTokens {
     const scopes = parseRequestedScopes(input.scopes);
     const expiresAt = parsePatExpiration(input, this.clock);
     const id = crypto.randomUUID();
+    const grant: D1PreparedStatement[] = [];
+    if (scopes.includes(DRAFT_SCOPE)) {
+      const { space_id, request_hash } = input;
+      if (typeof space_id !== "string" || !space_id.trim() || space_id.length > 128 ||
+          typeof request_hash !== "string" || !TOKEN_PATTERN.test(request_hash)) {
+        throw new AuthError(400, "invalid_draft_grant");
+      }
+      grant.push(spaceWriteGuard(this.db, space_id, this.userId),
+        this.db.prepare("INSERT INTO import_draft_grants (pat_id, space_id, request_hash) VALUES (?, ?, ?)")
+          .bind(id, space_id, request_hash));
+    } else if (input.space_id !== undefined || input.request_hash !== undefined) {
+      throw new AuthError(400, "invalid_draft_grant");
+    }
     const token = PAT_PREFIX + randomToken();
     const tokenPrefix = token.slice(0, PAT_DISPLAY_PREFIX_LENGTH);
     const tokenHash = await hashToken(token);
@@ -275,8 +294,9 @@ export class PersonalAccessTokens {
              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .bind(id, this.userId, name, tokenPrefix, tokenHash, JSON.stringify(scopes), expiresAt, nowIso),
+        ...grant,
       ],
-      new AuthError(401, "session_required"),
+      grant.length ? new AuthError(403, "draft_grant_forbidden") : new AuthError(401, "session_required"),
     );
 
     return {

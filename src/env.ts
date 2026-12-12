@@ -6,6 +6,7 @@ export interface LedgerEnv {
   DB: D1Database;
   ASSETS?: Fetcher;
   PUBLIC_ORIGIN?: string;
+  RECONCILIATION_DAY_ENABLED?: string;
   MCP_ALLOWED_ORIGINS?: string;
   JWT_SIGNING_SECRET?: string;
   OAUTH_DCR_ENABLED?: string;

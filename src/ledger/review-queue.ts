@@ -631,7 +631,7 @@ function itemAdjKey(reimbursementId: string, orderItemId: string): string {
   return `${reimbursementId}\u0000${orderItemId}`;
 }
 
-async function loadPaymentOrdersAndItems(
+export async function loadPaymentOrdersAndItems(
   db: D1Database,
   spaceId: string,
   paymentIds: readonly string[],
@@ -724,7 +724,7 @@ async function loadPaymentOrdersAndItems(
   return { ordersByPayment, itemsByPayment };
 }
 
-function buildPaymentBalanceMetrics(
+export function buildPaymentBalanceMetrics(
   payment: {
     currency: string;
     amount_cents: number;

@@ -14,7 +14,7 @@ export type Disposition = (typeof DISPOSITIONS)[number];
 export type TargetType = "payment" | "order" | "order_item" | "income" | "refund" | "transfer";
 export type Target = { type: TargetType; id: string };
 export type Plan = {
-  kind: "purchase" | "income" | "refund" | "transfer" | "detail" | "bank" | "linked" | "ignored";
+  kind: "purchase" | "income" | "refund" | "transfer" | "detail" | "bank" | "linked" | "ignored" | "revision";
   targets: Target[];
   lock?: string;
   versions?: Record<string, number>;
@@ -82,6 +82,18 @@ export function date(value: unknown): string {
 export function externalOrderNo(no: string | null): string | null {
   return no?.normalize("NFKC").trim().replace(/_\d+$/, "") || null;
 }
+export function refundOriginal(row: SourceRow, data: Record<string, unknown>) {
+  const original = optionalText(data.original_external_order_no) ?? row.merchant_order_no;
+  if (data.bank_csv) return original;
+  const refund = optionalText(data.external_refund_no) ?? row.external_trade_no;
+  // An adapter may already have removed the final suffix from a refund number.
+  // Never turn A_1_2 -> A_1 -> A into evidence for freezing A. Retain both
+  // source values in planned_action_json for review, without an automatic key.
+  const key = original?.normalize("NFKC").trim();
+  if (key && /_\d+$/.test(key) && externalOrderNo(refund) === key) return null;
+  return externalOrderNo(original);
+}
+
 export function merchantKey(name: string | null): string {
   return (name ?? "").normalize("NFKC").toLowerCase().replace(/\s+/gu, "");
 }
@@ -101,6 +113,8 @@ export function normalizeRow(
   const direction = noise ? "neutral" : data.direction;
   if (direction !== "expense" && direction !== "income" && direction !== "refund" &&
     direction !== "transfer" && direction !== "neutral") throw new AuthError(400, "invalid_direction");
+  // Purchase and refund ownership must be readable again at commit.
+  if (direction === "expense" || direction === "refund") optionalText(data.source_account_id);
   const id = crypto.randomUUID();
   const amount = integer(data.amount_cents ?? (batch.source_layer === "bank_statement" ? data.bank_debit_cents : undefined) ?? (noise ? 0 : undefined),
     direction === "expense" || direction === "neutral" ? 0 : 1);
@@ -211,7 +225,7 @@ export function draftEntity(
     return { plan: { kind, targets: [refund], needs_review: true }, statements: [insert(db, "refunds", {
       ...draft, id: refund.id, match_status: "unmatched", principal_base_cents: amount.base_amount_cents,
       refunded_on: source.occurred_on, channel_account_id: channel, counterparty_name: source.counterparty_name,
-      original_external_order_no: externalOrderNo(optionalText(data.original_external_order_no) ?? source.merchant_order_no),
+      original_external_order_no: refundOriginal(source, data),
       external_refund_no: optionalText(data.external_refund_no) ?? source.external_trade_no,
       destination_account_id: optionalText(data.destination_account_id),
     })] };

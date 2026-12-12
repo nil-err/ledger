@@ -1,16 +1,19 @@
+import { bankEvidence, evidenceLink, planBankRows, newBankEntryGuard, walletCredit } from "./bank-evidence";
+import { TOKEN_PATTERN } from "../auth/crypto";
+import { classifySourceRows } from "./import-versions";
 import { spaceWriteGuard } from "../auth/spaces";
 import { AuthError, guardedBatch } from "../auth/identity";
 import { batchGuardStatement, isBatchGuardConflictError } from "../platform/d1";
 import { GC_MAX_ATTEMPTS, PENDING_GC_GRACE_SECONDS } from "./attachments";
 import { resolveActiveSpace, type ActiveSpace, type ActorContext } from "./dictionaries";
-import { computeRequestHash, serializeSanitizedIdempotencyResponse } from "./idempotency";
+import { computeRequestHash, executeIdempotentCommand, parseIdempotencyKey, serializeSanitizedIdempotencyResponse } from "./idempotency";
 import {
   date, DISPOSITIONS, insert, integer, LAYERS, normalizeRow, object, optionalText, postTransfer, requiredText,
-  draftEntity, type Disposition, type DraftRow, type Layer, type Plan, type SourceRow,
+  draftEntity, type Disposition, type Layer, type Plan, type SourceRow,
 } from "./import-rows";
 import {
-  matchPaymentQuery, matchRefund, planExisting, postRefund, prepareEnrichment, proposeHistoricalRefunds, reconciliationLinks,
-  refundMatchQuery, selectRefundMatch,
+  currentBankPayment, newBankPaymentGuard, historicalAmbiguity, matchPaymentQuery, matchRefund, planExisting, postRefund, prepareEnrichment, previewRefund,
+  priorRefundPlans, projectRefundItems, proposeHistoricalRefunds, reconciliationLinks, refundMatchQuery,
 } from "./import-reconcile";
 
 const MAX_ROWS = 50_000;
@@ -19,7 +22,7 @@ const MISSING = new AuthError(404, "import_batch_not_found");
 type BatchStatus = "draft" | "committing" | "committed" | "rolling_back" | "rolled_back";
 type Batch = {
   id: string; source_platform: string; source_layer: Layer; status: BatchStatus; version: number; row_count: number;
-  processed_count: number; summary_json: string;
+  processed_count: number; chunk_count: number; summary_json: string;
 };
 type ActionData = { plan: Plan; data: Record<string, unknown> };
 type RollbackConflict = { type: string; id: string };
@@ -66,20 +69,57 @@ function assertKeys(input: Record<string, unknown>, allowed: string[]) {
   if (Object.keys(input).some((key) => !allowed.includes(key))) throw new AuthError(400, "invalid_arguments");
 }
 
-export async function createImportBatch(ctx: ActorContext, args: Record<string, unknown>) {
-  assertKeys(args, ["space_id", "source_platform", "source_layer", "filename", "source_file_sha256"]);
+export async function createImportBatch(ctx: ActorContext, args: Record<string, unknown>,
+  draftPatId: string | null, keyHeader: string | undefined) {
+  assertKeys(args, ["space_id", "source_platform", "source_layer", "filename", "source_file_sha256",
+    ...(draftPatId ? ["chunk_hashes"] : []), ...(draftPatId && args.source_layer === "bank_statement" ? ["origin"] : [])]);
   const space = await importSpace(ctx, args.space_id);
   const layer = requiredText(args.source_layer) as Layer;
   if (!LAYERS.includes(layer)) throw new AuthError(400, "invalid_source_layer");
   const hash = optionalText(args.source_file_sha256);
   if (hash !== null && !/^[0-9a-f]{64}$/.test(hash)) throw new AuthError(400, "invalid_source_file_sha256");
+  const { db } = ctx;
   const id = crypto.randomUUID();
-  await guardedBatch(ctx.db, [...writeGuards(ctx, space), insert(ctx.db, "import_batches", {
+  const create = insert(db, "import_batches", {
     id, space_id: space.id, created_by_user_id: ctx.userId, source_layer: layer,
     source_platform: requiredText(args.source_platform, 64), filename: requiredText(args.filename), source_file_sha256: hash,
     status: "draft", created_at: ctx.clock.nowIso(),
-  })], STATE_CONFLICT);
-  return requireBatch(ctx.db, space.id, id);
+  });
+  if (!draftPatId && keyHeader === undefined) {
+    await guardedBatch(db, [...writeGuards(ctx, space), create], STATE_CONFLICT);
+    return requireBatch(db, space.id, id);
+  }
+  const key = parseIdempotencyKey(keyHeader);
+  if (key.includes(",")) throw new AuthError(400, "invalid_idempotency_key");
+  const requestHash = await computeRequestHash({ ...args, space_id: space.id });
+  const bindGrant: D1PreparedStatement[] = [];
+  if (draftPatId) {
+    const hashes = args.chunk_hashes;
+    if (!hash || !Array.isArray(hashes) || !hashes.length ||
+        hashes.some((value) => typeof value !== "string" || !TOKEN_PATTERN.test(value))) {
+      throw new AuthError(400, "invalid_draft_manifest");
+    }
+    const grant = await db.prepare("SELECT request_hash FROM import_draft_grants WHERE pat_id = ? AND space_id = ?")
+      .bind(draftPatId, space.id).first<{ request_hash: string }>();
+    if (!grant) throw new AuthError(403, "draft_grant_forbidden");
+    if (grant.request_hash !== requestHash) throw new AuthError(409, "idempotency_conflict");
+    bindGrant.push(batchGuardStatement(db, `EXISTS (SELECT 1 FROM import_draft_grants
+      WHERE pat_id = ? AND space_id = ? AND request_hash = ? AND batch_id IS NULL)`,
+      [draftPatId, space.id, requestHash]),
+      db.prepare("UPDATE import_draft_grants SET batch_id = ?, chunk_hashes_json = ? WHERE pat_id = ?")
+        .bind(id, JSON.stringify(hashes), draftPatId));
+  }
+  const result = await executeIdempotentCommand({
+    db, clock: ctx.clock, spaceId: space.id, actorUserId: ctx.userId, credentialNamespace: ctx.credentialNamespace,
+    scope: "import_batch_draft", idempotencyKey: key, canonicalPayload: { draftPatId, requestHash },
+    verifyAccess: async () => { await guardedBatch(db, writeGuards(ctx, space), STATE_CONFLICT); },
+    prepareCommit: async ({ insertIdempotencyStatement }) => ({
+      resourceId: id, result: { id }, guardFailure: STATE_CONFLICT,
+      // Insert the key before claiming the grant so concurrent retries hit the replay path.
+      statements: [...writeGuards(ctx, space), create, insertIdempotencyStatement(id, { id }), ...bindGrant],
+    }),
+  });
+  return requireBatch(db, space.id, result.resourceId);
 }
 
 function isRetryableWrite(error: unknown) {
@@ -87,15 +127,22 @@ function isRetryableWrite(error: unknown) {
     /UNIQUE constraint failed: source_records\.space_id/.test(String(error));
 }
 
-export async function ingestImportChunk(ctx: ActorContext, batchId: string, args: Record<string, unknown>) {
+export async function ingestImportChunk(ctx: ActorContext, batchId: string, args: Record<string, unknown>,
+  draftPatId: string | null) {
+  if (batchId !== batchId.trim()) throw MISSING;
   assertKeys(args, ["space_id", "chunk_index", "rows"]);
   const space = await importSpace(ctx, args.space_id);
-  const index = integer(args.chunk_index, 0);
+  const index = integer(args.chunk_index, 0, draftPatId ? MAX_ROWS - 1 : Number.MAX_SAFE_INTEGER);
   const values = args.rows;
   if (!Array.isArray(values) || values.length < 1 || values.length > 100) throw new AuthError(400, "invalid_chunk_size");
   const { db } = ctx;
   const key = batchId + ":" + index;
   const hash = await computeRequestHash(values);
+  const grant = await db.prepare(`SELECT pat_id, json_extract(chunk_hashes_json, '$[' || ? || ']') AS expected
+    FROM import_draft_grants WHERE space_id = ? AND batch_id = ?`)
+    .bind(String(index), space.id, batchId).first<{ pat_id: string; expected: string | null }>();
+  if ((grant?.pat_id ?? null) !== draftPatId) throw new AuthError(403, "draft_grant_forbidden");
+  if (grant && grant.expected !== hash) throw new AuthError(409, "idempotency_conflict");
 
   for (let attempt = 0; attempt < 3; attempt++) {
     const batch = await requireBatch(db, space.id, batchId);
@@ -109,24 +156,16 @@ export async function ingestImportChunk(ctx: ActorContext, batchId: string, args
     }
     if (batch.status !== "draft") throw new AuthError(409, "import_batch_not_draft");
     const now = ctx.clock.nowIso();
-    const seen = new Set<string>();
-    const rows: DraftRow[] = [];
-    for (const value of values) {
-      const normalized = normalizeRow(value, batch, space, now);
-      if (!seen.has(normalized.source.source_row_key)) rows.push(normalized);
-      seen.add(normalized.source.source_row_key);
-    }
-    const existing = await db.prepare(`SELECT source_row_key FROM source_records WHERE space_id = ? AND source_platform = ?
-      AND source_row_key IN (SELECT value FROM json_each(?))`)
-      .bind(space.id, batch.source_platform, JSON.stringify([...seen])).all<{ source_row_key: string }>();
-    const duplicate = new Set(existing.results.map((entry) => entry.source_row_key));
-    const incoming = rows.filter(({ source }) => !duplicate.has(source.source_row_key));
+    const incoming = await classifySourceRows(db, space.id, batch.source_platform,
+      values.map((value) => normalizeRow(value, batch, space, now)));
     if (batch.row_count + incoming.length > MAX_ROWS) throw new AuthError(409, "import_row_limit");
     const categories = new Map((await db.prepare(`SELECT direction, MIN(id) AS id FROM categories
       WHERE space_id = ? AND level = 2 AND is_archived = 0 GROUP BY direction`).bind(space.id)
       .all<{ direction: string; id: string }>()).results.map((category) => [category.direction, category.id]));
-    const matches = incoming.map((row) => matchPaymentQuery(db, space.id, row));
-    const refundQueries = incoming.filter((row) => row.source.direction === "refund")
+    await planBankRows(db, space.id, incoming, !!grant);
+    const matches = incoming.map((row) => row.review ? null
+      : matchPaymentQuery(db, space.id, row, row.metadata.source_event_key));
+    const refundQueries = incoming.filter((row) => !row.review && row.source.direction === "refund")
       .map((row) => refundMatchQuery(db, space.id, row.source, row.data));
     const queries = [...matches.flatMap((query) => query ? [query] : []), ...refundQueries];
     const matchesOut = queries.length ? await db.batch(queries) : [];
@@ -138,13 +177,28 @@ export async function ingestImportChunk(ctx: ActorContext, batchId: string, args
     let conflicts = 0;
     let review = 0;
     let planned = 0;
-    for (const [i, row] of incoming.entries()) {
+    const drafts = incoming.map((row, i) => {
       const { source, data } = row;
       const candidates = matches[i] ? matchesOut[matchedIndex++]!.results as Parameters<typeof planExisting>[1] : [];
-      const reconcile = planExisting(source, candidates);
-      const { plan, statements: entities } = reconcile ? { plan: reconcile, statements: [] } : draftEntity(ctx, space, row, categories, now);
+      const reconcile = row.review ?? planExisting(source, candidates, data);
+      return reconcile ? { plan: reconcile, statements: [] } : draftEntity(ctx, space, row, categories, now);
+    });
+    const purchases = refundQueries.length ? incoming.flatMap((row, i) => projectRefundItems(row, drafts[i]!.plan, i)) : [];
+    const summary = JSON.parse(batch.summary_json);
+    const previous = summary.planned_refund_match_count ? await priorRefundPlans(db, space.id, batch.id,
+      incoming.flatMap(({ source }, i) => drafts[i]!.plan.kind === "purchase" ? [source] : []), now) : null;
+    const reserved = previous?.reserved ?? new Map<string, number>();
+    if (previous) {
+      statements.push(...previous.statements);
+      plannedRefundMatches -= previous.withdrawn;
+      review += previous.withdrawn;
+    }
+    for (const [i, row] of incoming.entries()) {
+      const { source, data } = row;
+      const { plan, statements: entities } = drafts[i]!;
       if (plan.kind === "refund") {
-        const match = selectRefundMatch(source, data, matchesOut[refundIndex++]!.results as Parameters<typeof selectRefundMatch>[2]);
+        const match = previewRefund(row, i, matchesOut[refundIndex++]!.results as Parameters<typeof previewRefund>[2],
+          purchases, reserved);
         if (match.matched) {
           plannedRefundMatches++;
           plan.needs_review = false;
@@ -159,12 +213,11 @@ export async function ingestImportChunk(ctx: ActorContext, batchId: string, args
       review += Number(Boolean(plan.needs_review));
       planned += Number(!plan.lock && (plan.kind === "bank" || plan.kind === "detail"));
       statements.push(insert(db, "source_records", {
-        ...source, space_id: space.id, disposition, disposition_reason: plan.lock ?? source.disposition_reason,
+        ...source, ...row.metadata, space_id: space.id, disposition, disposition_reason: plan.lock ?? source.disposition_reason,
         planned_action_json: JSON.stringify({ plan, data }), created_at: now, updated_at: now,
       }), ...entities);
       if (plan.lock) statements.push(...reconciliationLinks(db, space.id, source, plan.targets, "conflict_target", now));
     }
-    const summary = JSON.parse(batch.summary_json);
     const result = { batch_id: batch.id, chunk_index: index, accepted_count: incoming.length,
       deduped_count: values.length - incoming.length, row_count: batch.row_count + incoming.length };
     statements.push(
@@ -198,7 +251,7 @@ function actionData(row: SourceRow): ActionData {
   return JSON.parse(row.planned_action_json!) as ActionData;
 }
 async function planPost(ctx: ActorContext, space: ActiveSpace, row: SourceRow, now: string,
-  match: Awaited<ReturnType<typeof matchRefund>>, projectedItems: string[],
+  match: Awaited<ReturnType<typeof matchRefund>>, projectedItems: string[], ambiguousFrom: Map<string, string>,
 ) {
   const { db } = ctx;
   const { plan, data } = actionData(row);
@@ -208,6 +261,37 @@ async function planPost(ctx: ActorContext, space: ActiveSpace, row: SourceRow, n
   const statements: D1PreparedStatement[] = [];
   const target = plan.targets[0];
   let reimbursements: string[] | undefined;
+  const reverse = walletCredit(row);
+  if (reverse && (plan.kind === "income" || plan.kind === "refund")) {
+    // A newly posted bank credit was absent from the reviewed plan. Preserve
+    // the observation for review and discard only this batch's unposted entity.
+    if (await bankEvidence(db, space.id, row, data)) {
+      statements.push(db.prepare(`DELETE FROM ${plan.kind}s WHERE space_id=? AND id=? AND import_batch_id=?
+        AND reconcile_status='draft_import' AND idempotency_key=?`)
+        .bind(space.id, target!.id, row.import_batch_id, "import:" + row.id));
+      return { statements, disposition: "conflict" as const, needsReview: false, reason: "bank_evidence_changed" };
+    }
+    statements.push(newBankEntryGuard(db, space.id, row, data));
+  }
+  if (data.bank_csv && plan.kind === "purchase") {
+    // A wallet batch may have posted between draft and approval.
+    statements.push(newBankPaymentGuard(db, space.id, row, data));
+  } else if (data.bank_csv && ["transfer", "refund", "income"].includes(plan.kind)) {
+    statements.push(newBankEntryGuard(db, space.id, row, data));
+  }
+  if ((data.bank_csv || reverse) && plan.kind === "linked") {
+    const current = row.direction === "expense" ? await currentBankPayment(db, space.id, row, data)
+      : await bankEvidence(db, space.id, row, data);
+    const hit = current?.targets[0];
+    const version = hit && current?.versions?.[hit.id];
+    if (!hit || version === undefined || (data.bank_csv !== "counterpart" &&
+        (target?.id !== hit.id || version !== plan.versions?.[hit.id]))) {
+      return { statements, disposition: "conflict" as const, needsReview: false, reason: "bank_evidence_changed" };
+    }
+    statements.push(...evidenceLink(db, space.id, row, hit, version, now, data));
+    return { statements, disposition, reason, needsReview };
+  }
+  if (plan.kind === "revision") return { statements, disposition: "conflict" as const, needsReview: false, reason: row.disposition_reason };
   if (plan.kind === "ignored") return { statements, disposition: "ignored" as const, needsReview: false, reason: row.disposition_reason };
   if (plan.kind === "bank" || plan.kind === "detail") {
     const proposed = await prepareEnrichment(db, space, row, plan, data, now);
@@ -244,7 +328,8 @@ async function planPost(ctx: ActorContext, space: ActiveSpace, row: SourceRow, n
       }
     }
     statements.push(...reconciliationLinks(db, space.id, row, plan.targets, "primary", now));
-    if (plan.kind === "purchase") statements.push(...proposeHistoricalRefunds(db, space.id, row, plan, now));
+    if (plan.kind === "purchase") statements.push(...proposeHistoricalRefunds(db, space.id, row, plan, now,
+      ambiguousFrom, data));
   }
   return { statements, disposition, reason, needsReview, reimbursements };
 }
@@ -255,6 +340,12 @@ async function commit(ctx: ActorContext, space: ActiveSpace, original: Batch, si
     const batch = attempt ? await requireBatch(db, space.id, original.id) : original;
     if (batch.status === "committed") return batch;
     if (batch.status !== "draft" && batch.status !== "committing") throw new AuthError(409, "import_batch_not_committable");
+    if (batch.status === "draft") {
+      // Each accepted index is in range and unique, even for fully deduplicated chunks.
+      const expected = await db.prepare(`SELECT json_array_length(chunk_hashes_json) AS n
+        FROM import_draft_grants WHERE space_id = ? AND batch_id = ?`).bind(space.id, batch.id).first<number>("n");
+      if (expected !== null && batch.chunk_count !== expected) throw new AuthError(409, "import_chunks_missing");
+    }
     const summary = JSON.parse(batch.summary_json);
     const selection = await db.prepare(`SELECT rowid AS seq, * FROM source_records NOT INDEXED
       WHERE space_id = ? AND import_batch_id = ? AND rowid > ? ORDER BY rowid LIMIT ?`)
@@ -269,21 +360,28 @@ async function commit(ctx: ActorContext, space: ActiveSpace, original: Batch, si
     const statements = [...writeGuards(ctx, space), batchGuard(db, space.id, batch)];
     const plannedPayments = new Set<string>();
     const projected = new Set<string>();
+    let postingTransfer = false;
     const reimbursed = new Set<string>();
+    const ambiguousFrom = await historicalAmbiguity(db, space.id, batch.id,
+      selection.results.filter(row => row.direction === "expense" && actionData(row).plan.kind === "purchase"));
     for (const row of selection.results) {
       const { plan, data } = actionData(row);
+      // Read the debit link only after the preceding atomic write is visible.
+      if (postingTransfer && data.bank_csv === "counterpart") break;
+      postingTransfer ||= plan.kind === "transfer";
       const existingAction = plan.kind === "detail" || plan.kind === "bank";
       const projectedItems = [...projected];
-      const match = plan.kind === "refund" ? await matchRefund(ctx, space, row, data, projectedItems) : {};
+      const match = plan.kind === "refund" ? await matchRefund(ctx, space, row, data, projectedItems, plan.refund_match) : {};
       // Replan a second mutation of the same Payment against its next committed version.
       if (existingAction && plan.targets.some((p) => plannedPayments.has(p.id))) break;
-      if (match.matched && plannedPayments.has(match.matched.payment_id)) break;
+      const refundTarget = match.matched ?? match.candidate;
+      if (refundTarget && plannedPayments.has(refundTarget.payment_id)) break;
       if (existingAction) plan.targets.forEach((p) => plannedPayments.add(p.id));
       if (match.matched) plannedPayments.add(match.matched.payment_id);
       if (plan.kind === "purchase") for (const item of plan.targets.filter((target) => target.type === "order_item")) {
         projected.add(item.id);
       }
-      const post = await planPost(ctx, space, row, now, match, projectedItems);
+      const post = await planPost(ctx, space, row, now, match, projectedItems, ambiguousFrom);
       if (post.reimbursements?.some((id) => reimbursed.has(id))) break;
       post.reimbursements?.forEach((id) => reimbursed.add(id));
       conflicts += Number(post.disposition === "conflict") - Number(row.disposition === "conflict");
@@ -434,10 +532,14 @@ export async function listSourceRecords(ctx: ActorContext, space: ActiveSpace, a
     AND (?3 IS NULL OR s.disposition = ?3) AND (?4 IS NULL OR s.occurred_on >= ?4)
     ${args.reviewable_only === true ? "AND (s.import_batch_id IS NULL OR EXISTS (SELECT 1 FROM import_batches b WHERE b.space_id = s.space_id AND b.id = s.import_batch_id AND b.status IN ('draft','committing','committed')))" : ""}
     AND (?5 IS NULL OR s.occurred_on <= ?5) AND (?6 IS NULL OR
-      instr(lower(COALESCE(s.counterparty_name,'') || ' ' || COALESCE(s.external_trade_no,'') || ' ' || s.source_row_key), lower(?6)) > 0)`;
+      instr(lower(COALESCE(s.counterparty_name,'') || ' ' || COALESCE(s.external_trade_no,'') || ' ' ||
+        COALESCE(json_extract(s.planned_action_json, '$.data.source_row_key'), s.source_row_key)), lower(?6)) > 0)`;
   const bindings = [space.id, optionalText(args.batch_id), disposition, from, to, optionalText(args.search)];
   const [records, count] = await ctx.db.batch<Record<string, unknown>>([
-    ctx.db.prepare(`SELECT s.id, s.import_batch_id, s.source_platform, s.source_layer, s.source_row_key, s.currency, s.amount_cents,
+    ctx.db.prepare(`SELECT s.id, s.import_batch_id, s.source_platform, s.source_layer,
+      COALESCE(json_extract(s.planned_action_json, '$.data.source_row_key'), s.source_row_key) AS source_row_key,
+      json_extract(s.source_event_key, '$[1]') AS source_account_id, s.source_digest, s.source_updated_at, s.revision_json,
+      s.currency, s.amount_cents,
       s.external_trade_no, s.merchant_order_no, s.bank_ref_no, s.occurred_on, s.occurred_at, s.direction, s.raw_status,
       s.counterparty_name, s.raw_payload_json, s.disposition, s.disposition_reason, s.version,
       (SELECT b.status FROM import_batches b WHERE b.space_id = s.space_id AND b.id = s.import_batch_id) AS batch_status,
@@ -453,8 +555,9 @@ export async function listSourceRecords(ctx: ActorContext, space: ActiveSpace, a
     ctx.db.prepare(`SELECT COUNT(*) AS count FROM source_records s ${filters}`).bind(...bindings),
   ]);
   return { space_id: space.id, limit, offset, total_count: Number(count!.results[0]!.count),
-    source_records: records!.results.map(({ targets_json, ...record }) => ({
-      ...record, targets: JSON.parse(String(targets_json)) as Record<string, unknown>[],
+    source_records: records!.results.map(({ targets_json, revision_json, ...record }) => ({
+      ...record, revision: revision_json ? JSON.parse(String(revision_json)) : null,
+      targets: JSON.parse(String(targets_json)) as Record<string, unknown>[],
     })) };
 }
 

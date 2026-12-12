@@ -1,3 +1,4 @@
+import { reviewCenter, reviewFilters, type History } from "./review-center";
 import { IMPORT_ERRORS, type ImportConflict } from "./imports";
 import { centsToDecimalString, parseDecimalToCents } from "./account-payload";
 import { categoryOptions, type AccountItem, type BeneficiaryItem, type CategoryTreeItem } from "./dictionaries";
@@ -11,7 +12,8 @@ import type { AccountingType, OverviewSpace } from "./overview";
 export type ReviewQueueType = "order_items" | "payments" | "reimbursements" | "refunds" | "incomes" | "source_conflicts";
 type ReviewSectionFilter = "all" | "items" | "frozen" | "payments" | "reimbursements" | "refunds" | "incomes" | "source_conflicts";
 
-export interface ReviewQueueOrderItem {
+interface Sourced { source_account_ids?: string[] }
+export interface ReviewQueueOrderItem extends Sourced {
   order_item_id: string;
   order_id: string;
   payment_id: string;
@@ -69,7 +71,7 @@ export interface ReviewQueuePaymentItemSummary {
   reconcile_status: "reconciled" | "needs_review";
 }
 
-export interface ReviewQueuePayment {
+export interface ReviewQueuePayment extends Sourced {
   payment_id: string;
   version: number;
   paid_on: string;
@@ -160,9 +162,9 @@ export interface ReviewQueueResponse {
   order_items: ReviewQueueOrderItem[];
   payments: ReviewQueuePayment[];
   reimbursements: ReviewQueueReimbursement[];
-  refunds?: OrphanRefund[];
+  refunds?: (OrphanRefund & Sourced)[];
   source_conflicts?: ImportConflict[];
-  incomes?: IncomeItem[];
+  incomes?: (IncomeItem & Sourced)[];
 }
 
 interface FrozenAdjustTarget {
@@ -187,6 +189,8 @@ export interface ReviewUiDeps {
   api: LedgerApi;
   inform(text: string, isError?: boolean): void;
   onSelectSpace(spaceId: string): Promise<void>;
+  month: string;
+  onOpenMonthly(month: string): Promise<void>;
   onOpenReimbursements(): Promise<void>;
   onReviewCountChange(totalCount: number): void;
 }
@@ -400,6 +404,7 @@ export async function buildReviewPage(params: {
   const fundingOptions = activeAccountOptions(accounts, "funding_account");
   const accountNames = new Map(accounts.map((account) => [account.id, account.name]));
   const incomeCategories = categoryOptions(incomeCategoryTree);
+  let history: History;
   let recentItems: OrderItemCandidate[] = [];
   const container = node("div", undefined, "review-page");
   const base = `/api/spaces/${selectedSpace.id}`;
@@ -430,13 +435,18 @@ export async function buildReviewPage(params: {
   const refreshBtn = node("button", "刷新队列");
   refreshBtn.type = "button";
   refreshBtn.addEventListener("click", () => void refreshQueue("待核对队列已刷新。"));
-  controls.append(labeled("当前空间", spaceSelect), refreshBtn);
+  const monthly = node("button", "查看月度差异");
+  monthly.type = "button";
+  monthly.onclick = () => void deps.onOpenMonthly(filters?.querySelector<HTMLInputElement>("input[type=month]")?.value ?? "");
+  controls.append(labeled("当前空间", spaceSelect), refreshBtn, monthly);
   header.append(titleBlock, controls);
   container.append(header);
 
   const bodyRegion = node("div", undefined, "review-body");
   container.append(bodyRegion);
 
+  let filters: HTMLFormElement;
+  let filtered: ReviewQueueResponse;
   let activeSection: ReviewSectionFilter = "all";
   let requestSeq = 0;
 
@@ -527,7 +537,7 @@ export async function buildReviewPage(params: {
       btn.setAttribute("aria-pressed", String(activeSection === tab.key));
       btn.addEventListener("click", () => {
         activeSection = tab.key;
-        renderData(data);
+        renderData(data, filtered);
       });
       bar.append(btn);
     }
@@ -802,6 +812,7 @@ export async function buildReviewPage(params: {
     return panel;
   }
 
+  const confirmPath = `${base}/review-queue/confirm`;
   const resolvePath = `${base}/review-queue/resolve`;
 
   function reviewForm(label: string, fields: HTMLElement[], submitTask: () => Promise<string>) {
@@ -875,8 +886,20 @@ export async function buildReviewPage(params: {
 
       async function link(orderItemId: string) {
         if (!orderItemId) throw new Error("请选择消费明细或填写明细 ID。");
-        const body = { ...common, action: "link_orphan_refund", order_item_id: orderItemId };
-        await deps.api(resolvePath, "POST", body, keyForLink(body));
+        const item = await deps.api<{ space_id: string; id: string; payment_version: number; title: string;
+          merchant_name: string; paid_on: string; currency: string; remaining_cents: number }>(
+          `${base}/review-queue/target?order_item_id=${encodeURIComponent(orderItemId)}`);
+        if (item.space_id !== selectedSpace.id || item.id !== orderItemId) throw new Error("原单已变化，请重新核对。");
+        if (item.currency !== refund.currency || item.remaining_cents < refund.amount_cents)
+          throw new Error("原单币种不符或可退余额不足。");
+        if (!card.isConnected || !window.confirm([
+          `退款 ${refund.refunded_on} · ${formatMoney(refund.amount_cents, refund.currency)}`,
+          `关联至 ${item.paid_on} · ${item.merchant_name} · ${item.title} · ${item.id}`,
+          `可退余额 ${formatMoney(item.remaining_cents,item.currency)} → ${formatMoney(item.remaining_cents-refund.amount_cents,item.currency)}`,
+          "将改按原单归属并冻结分摊，可能影响报销。确认关联？",
+        ].join("\n"))) return "未关联退款。";
+        const body = { ...common, action: "link_orphan_refund", order_item_id: orderItemId, expected_payment_version: item.payment_version };
+        await deps.api(confirmPath, "POST", body, keyForLink(body));
         return "退款已回挂原单。";
       }
 
@@ -885,7 +908,7 @@ export async function buildReviewPage(params: {
         const candidateId = refund.candidate_order_item_id;
         if (candidateId) actions.append(reviewButton("确认挂接候选", () => link(candidateId)));
         actions.append(reviewButton("驳回候选", async () => {
-          await deps.api(resolvePath, "POST", { ...common, action: "reject_refund_candidate" });
+          await deps.api(confirmPath, "POST", { ...common, action: "reject_refund_candidate" });
           return "已驳回候选，可继续选择原单。";
         }));
       } else {
@@ -894,7 +917,7 @@ export async function buildReviewPage(params: {
         confirm.addEventListener("click", () => {
           if (!window.confirm("确认将这笔退款按退款日期计入未匹配退款冲减，并结束本次核对？")) return;
           void runAction(confirm, async () => {
-            await deps.api(resolvePath, "POST", { ...common, action: "confirm_orphan_refund" });
+            await deps.api(confirmPath, "POST", { ...common, action: "confirm_orphan_refund" });
             return "已确认永久跨期孤儿退款。";
           });
         });
@@ -1306,7 +1329,7 @@ export async function buildReviewPage(params: {
       const card = node("article", undefined, "ledger-card");
       const reason = row.disposition_reason ?? "";
       card.append(node("h3", row.counterparty_name ?? row.source_row_key), node("p",
-        `${row.occurred_on} · ${row.source_platform} · ${formatMoney(row.amount_cents, row.currency)}`, "muted"),
+        `${row.occurred_on} · ${row.source_platform} · ${row.source_account_id || "来源账户缺失"} · ${formatMoney(row.amount_cents, row.currency)}`, "muted"),
         node("p", IMPORT_ERRORS[reason] ?? reason));
       for (const target of row.targets) {
         if (target.payment_id) card.append(detailRow("目标支付", target.payment_id +
@@ -1366,12 +1389,25 @@ export async function buildReviewPage(params: {
     }));
   }
 
-  function renderData(data: ReviewQueueResponse): void {
+  function renderData(all: ReviewQueueResponse, data: ReviewQueueResponse = all): void {
     const frozenTargets = collectFrozenTargets(data);
+    const frozenCount = data === all ? frozenTargets.length : collectFrozenTargets(all).length;
     const nodes: HTMLElement[] = [
-      renderSummaryStrip(data, frozenTargets.length),
-      renderSectionFilterBar(data, frozenTargets.length),
+      renderSummaryStrip(all, frozenCount),
+      renderSectionFilterBar(all, frozenCount),
     ];
+    if (activeSection !== "reimbursements") {
+      nodes.push(node("p","上方为全空间数量。筛选按交易日期生效，不含报销提醒。待核清空不代表银行已核平。","muted"),
+        filters);
+    }
+    if (activeSection === "all" || activeSection === "payments" || activeSection === "refunds") {
+      nodes.push(reviewCenter({ payments: activeSection==="refunds" ? [] : data.payments, accounts, history,
+        api: deps.api, inform: deps.inform, run: runAction }));
+    }
+    if (data !== all && !data.order_items.length && !data.payments.length && !data.refunds?.length &&
+        !data.incomes?.length && !data.source_conflicts?.length) {
+      nodes.push(node("p","没有符合筛选条件的交易。","muted"));
+    }
 
     if (data.total_count === 0) {
       const emptyPanel = node("section", undefined, "panel review-empty");
@@ -1412,17 +1448,31 @@ export async function buildReviewPage(params: {
     refreshBtn.disabled = true;
     bodyRegion.setAttribute("aria-busy", "true");
     try {
-      const data = await deps.api<ReviewQueueResponse>(`${base}/review-queue`);
+      const [data, decisions] = await Promise.all([
+        deps.api<ReviewQueueResponse>(`${base}/review-queue?sources=1`),
+        deps.api<History>(`${base}/review-queue/history`),
+      ]);
+      if (data.space_id !== selectedSpace.id || decisions.space_id !== selectedSpace.id) throw new Error("空间已变化，请刷新。");
       const candidates = data.refunds?.length
         ? await deps.api<{ items: OrderItemCandidate[] }>(`${base}/ledger?record_type=expenses&limit=50`).catch(() => null)
         : null;
       if (seq !== requestSeq) return;
+      history = decisions;
+      filtered = data;
+      filters = reviewFilters(data, subset => {
+        filtered = subset;
+        renderData(data, subset);
+      });
       recentItems = candidates?.items ?? [];
       deps.onReviewCountChange(data.total_count);
-      renderData(data);
+      if (deps.month) {
+        filters.querySelector<HTMLInputElement>("input[type=month]")!.value = deps.month;
+        filters.dispatchEvent(new Event("submit", { cancelable: true }));
+      } else renderData(data);
       if (message) deps.inform(message);
     } catch (error) {
       if (seq !== requestSeq) return;
+      bodyRegion.replaceChildren();
       deps.inform(error instanceof Error ? error.message : "读取待核对队列失败，请稍后重试。", true);
     } finally {
       if (seq === requestSeq) {

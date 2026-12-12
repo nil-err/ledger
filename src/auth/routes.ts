@@ -1,3 +1,4 @@
+import { registerDayGrants, registerDayRead } from "./reconciliation-day";
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { getCookie, setCookie } from "hono/cookie";
@@ -98,6 +99,7 @@ export function registerIdentityRoutes(app: Hono<WebEnv>, { clock, externalOAuth
   app.use("/api/*", (c, next) =>
     (c.req.path.startsWith("/api/imports/") ? importLimit : defaultLimit)(c, next));
 
+  registerDayRead(app, clock);
   for (const path of ["/api/web/*", "/api/admin/*", "/api/spaces/*", "/api/tokens/*"]) {
     app.use(path, async (c, next) => {
       verifyRequestOrigin(c);
@@ -111,6 +113,8 @@ export function registerIdentityRoutes(app: Hono<WebEnv>, { clock, externalOAuth
       await next();
     });
   }
+
+  registerDayGrants(app, clock);
 
   app.use("/api/admin/*", async (c, next) => {
     if (c.get("session").user.is_admin !== 1) throw new AuthError(403, "admin_required");
