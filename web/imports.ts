@@ -1,7 +1,8 @@
 import type { LedgerApi } from "./bill-model";
+import { centsToDecimalString } from "./account-payload";
 
 type Batch = {
-  id: string; filename: string; source_platform: string; status: keyof typeof statusLabels;
+  chunk_count: number; id: string; filename: string; source_platform: string; status: keyof typeof statusLabels;
   row_count: number; processed_count: number; enriched_count: number; ignored_count: number;
   conflict_count: number; needs_review_count: number; summary_json: string;
 };
@@ -20,7 +21,11 @@ const dispositionLabels = {
   pending: "待处理", linked: "已关联", enriched: "已补全", ignored: "已忽略", conflict: "冲突",
 };
 export const IMPORT_ERRORS: Record<string, string> = {
-  import_batch_not_found: "当前空间未找到此批次，请核对空间和批次 ID。",
+  import_storage_unavailable: "未配置私有账单存储，请联系管理员。",
+  import_original_missing: "缺少账单原件，请重新上传原文件。",
+  import_digest_mismatch: "账单原件摘要不一致，请核对原文件。",
+  import_chunks_missing: "分片不完整，请用原文件和相同映射续传。",
+  import_batch_not_found: "当前空间未找到此批次，请核对空间和批次编号。",
   import_rollback_conflict: "以下关联或人工编辑阻止撤销。",
   adjust_frozen_allocation_required: "冻结金额须经审计调整。请核对拟应用的原币、实付和本位币分摊。",
   payment_version_changed: "支付记录已变化，请刷新后核对。",
@@ -54,7 +59,7 @@ function stats(batch: Batch) {
     已忽略 ${batch.ignored_count} · 冲突 ${batch.conflict_count} · 待核对 ${batch.needs_review_count}` +
     (batch.status === "draft" && planned ? ` · 预计补全 ${planned}` : "");
 }
-export async function buildImportsPage(api: LedgerApi, spaces: { id: string; name: string }[], selected: string,
+export async function buildImportsPage(api: LedgerApi, spaces: { id: string; name: string; base_currency: string }[], selected: string,
   switchSpace: (id: string) => Promise<void>, onProgress: () => void) {
   const base = `/api/spaces/${encodeURIComponent(selected)}/import-batches`;
   const page = el("div", undefined, "review-page");
@@ -70,9 +75,11 @@ export async function buildImportsPage(api: LedgerApi, spaces: { id: string; nam
   const notices = el("div");
   notices.setAttribute("role", "status");
   const lookup = el("form", undefined, "toolbar");
+  const advanced = el("details");
+  advanced.append(el("summary", "按批次编号查找（高级）"), lookup);
   const input = el("input");
-  input.setAttribute("aria-label", "批次 ID");
-  input.placeholder = "粘贴 CLI 返回的批次 ID";
+  input.setAttribute("aria-label", "批次编号");
+  input.placeholder = "输入批次编号";
   input.required = true;
   input.size = 38;
   input.addEventListener("input", () => {
@@ -85,7 +92,23 @@ export async function buildImportsPage(api: LedgerApi, spaces: { id: string; nam
     event.preventDefault();
     run(() => openBatch(input.value.trim()));
   });
-  page.append(head, lookup, notices, detail, list);
+  const { uploadPanel } = await import("./statement-upload");
+  const current = spaces.find(entry => entry.id === selected)!;
+  const upload = current.base_currency !== "CNY" ? el("p", "账单文件导入仅支持人民币本位币空间。") :
+    await uploadPanel(api, selected, current.name, id => run(async () => {
+    listOffset = 0;
+    await openBatch(id);
+    await batches();
+  }));
+  upload.addEventListener("change", event => {
+    if (event.target instanceof HTMLInputElement && event.target.type === "file") {
+      detail.hidden = true;
+      active = null;
+      input.value = "";
+      notices.replaceChildren();
+    }
+  });
+  page.append(head, upload, notices, detail, list, advanced);
   let active: Batch | null = null;
   let busy = false;
   let listOffset = 0;
@@ -105,11 +128,13 @@ export async function buildImportsPage(api: LedgerApi, spaces: { id: string; nam
   function run(task: () => Promise<void>) {
     if (busy) return;
     busy = true;
+    upload.inert = true;
     input.disabled = find.disabled = true;
     notices.replaceChildren();
     page.setAttribute("aria-busy", "true");
     void task().catch(report).finally(() => {
       busy = false;
+      upload.inert = false;
       input.disabled = find.disabled = false;
       page.setAttribute("aria-busy", "false");
     });
@@ -118,9 +143,9 @@ export async function buildImportsPage(api: LedgerApi, spaces: { id: string; nam
     active = null;
     detail.hidden = true;
     detail.replaceChildren();
-    if (!/^[\w-]{1,128}$/.test(id)) throw new Error("请填写完整的批次 ID。");
+    if (!/^[\w-]{1,128}$/.test(id)) throw new Error("请填写完整的批次编号。");
     const batch = await api<Batch>(base + "/" + encodeURIComponent(id));
-    if (batch.id !== id) throw new Error("批次 ID 不匹配，请重新核对。");
+    if (batch.id !== id) throw new Error("批次编号不匹配，请重新核对。");
     active = batch;
     input.value = batch.id;
     recordOffset = 0;
@@ -133,8 +158,10 @@ export async function buildImportsPage(api: LedgerApi, spaces: { id: string; nam
     list.replaceChildren(el("h3", "导入批次"));
     for (const batch of data.batches) {
       const row = el("div", undefined, "ledger-row");
+      const platform = batch.source_platform === "wechat" ? "微信" :
+        batch.source_platform === "alipay" ? "支付宝" : batch.source_platform;
       row.append(button(batch.filename, () => run(() => openBatch(batch.id))),
-        el("p", "批次 ID · " + batch.id), el("p", `${batch.source_platform} · ${statusLabels[batch.status]} · ${stats(batch)}`, "muted"));
+        el("p", `${platform} · ${statusLabels[batch.status]} · ${stats(batch)}`, "muted"));
       list.append(row);
     }
     if (!data.batches.length) list.append(el("p", "这一页暂无导入批次。", "muted"));
@@ -147,9 +174,18 @@ export async function buildImportsPage(api: LedgerApi, spaces: { id: string; nam
     const url = base + "/" + encodeURIComponent(batch.id);
     const summary = el("p", `${statusLabels[batch.status]} · ${stats(batch)}`);
     const controls = el("div", undefined, "actions");
+    const manifest = JSON.parse(batch.summary_json);
+    if (manifest.original_size) {
+      const link = el("a", "下载原件");
+      link.href = url + "/original";
+      link.download = "";
+      controls.append(link);
+    }
+    const incomplete = manifest.expected_chunks && (!manifest.original_size || batch.chunk_count !== manifest.expected_chunks);
+    if (incomplete) controls.append(el("p", "上传未完成，请重新选择原文件，使用相同映射续传。"));
     for (const action of ["commit", "rollback"] as const) {
       const allowed = batch.status === "draft" || batch.status === (action === "commit" ? "committing" : "rolling_back");
-      if (!allowed) continue;
+      if (!allowed || (action === "commit" && incomplete)) continue;
       const control = button(action === "commit" ? "确认提交" : "撤销草稿", () => run(async () => {
         const terminal = action === "commit" ? "committed" : "rolled_back";
         control.disabled = true;
@@ -185,12 +221,12 @@ export async function buildImportsPage(api: LedgerApi, spaces: { id: string; nam
     const entries = el("ul");
     for (const row of result.source_records) {
       entries.append(el("li", `${row.occurred_on} · ${row.counterparty_name ?? row.source_row_key} ·
-        ${row.amount_cents} 分 ${row.currency} · ${dispositionLabels[row.disposition]}` +
+        ${centsToDecimalString(row.amount_cents)} ${row.currency} · ${dispositionLabels[row.disposition]}` +
         (row.disposition_reason ? " · " + (IMPORT_ERRORS[row.disposition_reason] ?? row.disposition_reason) : "")));
     }
     if (!result.source_records.length) entries.append(el("li", "暂无符合筛选的账单行。"));
     detail.hidden = false;
-    detail.replaceChildren(el("h3", batch.filename), el("p", "批次 ID · " + batch.id), summary, controls, filter, entries);
+    detail.replaceChildren(el("h3", batch.filename), summary, controls, filter, entries);
     if (recordOffset) detail.append(button("上一页", () => run(async () => { recordOffset -= 25; await preview(); })));
     if (recordOffset + 25 < result.total_count) {
       detail.append(button("下一页", () => run(async () => { recordOffset += 25; await preview(); })));

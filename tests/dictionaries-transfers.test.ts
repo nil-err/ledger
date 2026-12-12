@@ -4,11 +4,10 @@ import { DEFAULT_CATEGORY_COUNT } from "../src/ledger/default-categories";
 import { serializeSanitizedIdempotencyResponse } from "../src/ledger/idempotency";
 import { isForeignKeysEnabled } from "../src/platform/d1";
 import { buildAccountUpdatePayload, centsToDecimalString } from "../web/account-payload";
-import { FakeExternalOAuth } from "./helpers/fake-external-oauth";
 import { createTestSeam } from "./helpers/seam";
 
 const ORIGIN = "https://ledger.example.com";
-const BOOTSTRAP = "demo-bootstrap-secret";
+const BOOTSTRAP = crypto.randomUUID();
 const RESOURCE_METADATA = `${ORIGIN}/.well-known/oauth-protected-resource`;
 
 interface BrowserSession {
@@ -83,11 +82,9 @@ interface McpToolCallResponse {
 }
 
 async function setupApp(opts: { initialTime?: string } = {}) {
-  const idp = new FakeExternalOAuth();
   const seam = await createTestSeam({
     upToPrefix: "0005",
     ...(opts.initialTime ? { initialTime: opts.initialTime } : {}),
-    externalOAuth: idp,
     envOverrides: {
       PUBLIC_ORIGIN: ORIGIN,
       BOOTSTRAP_SECRET: BOOTSTRAP,
@@ -132,18 +129,13 @@ async function setupApp(opts: { initialTime?: string } = {}) {
       loginOpts.bootstrap ? "/api/auth/bootstrap" : "/api/auth/login",
       "POST",
       {
-        provider: "github",
-        ...(loginOpts.bootstrap ? { secret: BOOTSTRAP } : {}),
+        username: subject, password: "synthetic-password",
+        ...(loginOpts.bootstrap ? { invite_code: BOOTSTRAP } : {}),
         ...(loginOpts.invite ? { invite_code: loginOpts.invite } : {}),
       },
     );
     expect(start.status, await start.clone().text()).toBe(200);
-    const loginCookie = start.headers.get("Set-Cookie")!.split(";")[0]!;
-    const { authorization_url } = await start.json<{ authorization_url: string }>();
-    const callbackUrl = idp.authorize(authorization_url, subject);
-    const callbackRes = await webRequest(callbackUrl, "GET", undefined, undefined, { cookie: loginCookie });
-    expect(callbackRes.status, await callbackRes.clone().text()).toBe(303);
-    const sessionCookie = callbackRes.headers
+    const sessionCookie = start.headers
       .getSetCookie()
       .find((value) => value.includes("ledger_session="))!
       .split(";")[0]!;

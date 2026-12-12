@@ -5,7 +5,6 @@ import { expect, it } from "vitest";
 import { createApp } from "../src/app";
 import { applyMigrations } from "../src/platform/d1";
 import { loadMigrationFilesFromDir } from "../tests/helpers/migrations-loader";
-import { FakeExternalOAuth } from "../tests/helpers/fake-external-oauth";
 import { actionConfirmation, client, localPreview } from "./batches.ts";
 import { prepare } from "./statement.ts";
 import { xlsx, csv, wx, ali } from "./fixtures.ts";
@@ -17,23 +16,20 @@ it.runIf(existsSync(migrations + "/0012_import_draft_grants.sql"))(
   Object.assign(crypto.subtle, { timingSafeEqual: (a: ArrayBuffer, b: ArrayBuffer) => timingSafeEqual(new Uint8Array(a), new Uint8Array(b)) });
   const options = convertV4MiniflareOptions({
     modules: true, compatibilityDate: "2026-11-01", cf: false,
-    script: "export default {fetch(){return Response.error()}}", d1Databases: ["DB"],
+    script: "export default {fetch(){return Response.error()}}", d1Databases: ["DB"], r2Buckets: ["IMPORT_ORIGINALS"],
   });
   const mf = new Miniflare({ ...options, cf: false, telemetry: { enabled: false } });
   try {
     const DB = await mf.getD1Database("DB");
     await applyMigrations(DB, await loadMigrationFilesFromDir(migrations));
     const origin = "https://ledger.example.com";
-    const idp = new FakeExternalOAuth();
-    const app = createApp({ externalOAuth: idp });
-    const env = { DB, PUBLIC_ORIGIN: origin, BOOTSTRAP_SECRET: "synthetic" };
+    const app = createApp();
+    const env = { DB, IMPORT_ORIGINALS: await mf.getR2Bucket("IMPORT_ORIGINALS"), PUBLIC_ORIGIN: origin, BOOTSTRAP_SECRET: "synthetic-bootstrap-for-local-testing" };
     const request = (url: string, init: RequestInit) => app.fetch(new Request(new URL(url, origin), init), env);
     const headers = { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "same-origin" };
     const start = await request("/api/auth/bootstrap", { method: "POST", headers,
-      body: JSON.stringify({ provider: "github", secret: env.BOOTSTRAP_SECRET }) });
-    const callback = idp.authorize((await start.json() as { authorization_url: string }).authorization_url, "demo");
-    const auth = await request(callback.href, { headers: { ...headers, Cookie: start.headers.getSetCookie()[0]!.split(";")[0]! } });
-    const Cookie = auth.headers.getSetCookie().find(value => value.includes("ledger_session="))!.split(";")[0]!;
+      body: JSON.stringify({ username: "demo", password: "synthetic-password", invite_code: env.BOOTSTRAP_SECRET }) });
+    const Cookie = start.headers.getSetCookie().find(value => value.includes("ledger_session="))!.split(";")[0]!;
     const me = await request("/api/web/me", { headers: { ...headers, Cookie } });
     const session = { ...headers, Cookie, "X-CSRF-Token": (await me.json() as { csrf_token: string }).csrf_token };
     const token = await request("/api/tokens", { method: "POST", headers: session, body: JSON.stringify({ name: "demo" }) });
@@ -61,7 +57,7 @@ it.runIf(existsSync(migrations + "/0012_import_draft_grants.sql"))(
         grants.set(request_hash, (await response.json() as { token: string }).token);
       }
       const draft = client(origin, space, grants.get(request_hash)!, async (url, init) => {
-        expect(init?.method).toBe("POST");
+        expect(init?.method).toBe(String(url).includes("/original?") ? "PUT" : "POST");
         expect(init?.redirect).toBe("error");
         const response = await request(String(url), init!);
         if (!lostCreate && response.ok) {

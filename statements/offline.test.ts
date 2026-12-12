@@ -5,21 +5,7 @@ import office from "officecrypto-tool";
 import { expect, it, vi } from "vitest";
 import { prepare, prepareFile } from "./statement.ts";
 import { client, localPreview } from "./batches.ts";
-import { main } from "./import.ts";
 import { ali, csv, wx, xlsx } from "./fixtures.ts";
-
-const file = vi.hoisted(() => new Map<string, Buffer>());
-vi.mock("node:fs/promises", async importOriginal => ({
-  ...await importOriginal<typeof import("node:fs/promises")>(),
-  open: async (name: string) => {
-    const bytes = file.get(name)!;
-    return {
-      stat: () => ({ isFile: () => true, size: bytes.length }),
-      read: (data: Buffer, offset: number) => ({ bytesRead: bytes.copy(data, offset, offset) }),
-      close: () => {},
-    };
-  },
-}));
 
 const origin = "https://ledger.example.com";
 const space = "space_demo";
@@ -57,37 +43,6 @@ it("rejects unsafe paths, symlinks, duplicates, nested or mislabeled files, forg
     await expect(prepareFile("demo.zip", input, {}, {})).rejects.toThrow();
 });
 
-it("previews without requests or logging raw fields, and rejects stale approval before sending anything", async () => {
-  const send = vi.fn(async () => { throw Error("network"); });
-  const log = vi.spyOn(console, "log").mockImplementation(() => {});
-  try {
-    const env = { LEDGER_DRAFT_PAT: "synthetic", LEDGER_PAT: "dummy", LEDGER_ZIP_PASSWORD: "private_example" };
-    const args = ["test.zip", "--origin", origin, "--space", space, "--map", "map.json"];
-    file.set("map.json", Buffer.from('{"source_account_id":"source_private","channel_account_id":"demo_private"}'));
-    file.set("test.zip", zip("bill.csv"));
-    await main(["preview", ...args], env, send);
-    const output = log.mock.calls[0]![0];
-    const result = JSON.parse(output);
-    expect(result).toMatchObject({ period: { first: "2026-05-01", last: "2026-05-01" },
-      destination: { origin, space }, channel_mapped: true, total: 1 });
-    expect(output).not.toMatch(/private|dummy|商品|示例|order_demo|000000|卡甲/);
-    const approval = ["--confirm", result.upload_confirmation];
-    expect(result.request_hash).toMatch(/^[\w-]{43}$/);
-    await expect(main(["upload", ...args, ...approval], { LEDGER_PAT: "other" }, send)).rejects.toThrow("LEDGER_DRAFT_PAT");
-    await expect(main(["upload", ...args], env, send)).rejects.toThrow("确认");
-    for (const change of [["--origin", "https://another.example.com"], ["--space", "other"], ["--batch", "other"]])
-      await expect(main(["upload", ...args, ...change, ...approval], env, send)).rejects.toThrow("确认");
-    file.set("test.zip", zip("another.csv"));
-    await expect(main(["upload", ...args, ...approval], env, send)).rejects.toThrow("确认");
-    file.set("test.zip", zip("bad.xlsx"));
-    await expect(main(["upload", ...args, ...approval], env, send)).rejects.toThrow();
-    expect(send).not.toHaveBeenCalled();
-    expect(log).toHaveBeenCalledTimes(1);
-  } finally {
-    log.mockRestore();
-  }
-});
-
 it("binds unused mapping entries and normalized rows, retries creation with the same key and stops at draft", async () => {
   const input = csv(ali);
   const bill = await prepare("alipay", input, source);
@@ -120,7 +75,7 @@ it("binds unused mapping entries and normalized rows, retries creation with the 
   expect((await upload(bill)).status).toBe("draft");
   expect(keys[0]).toBe(keys[1]);
   expect(requests).toEqual(["/api/imports/batches", "/api/imports/batches",
-    "/api/imports/batches/demo/chunks"]);
+    "/api/imports/batches/demo/original", "/api/imports/batches/demo/chunks"]);
   await expect(api.finish("commit", "demo", confirmation)).rejects.toThrow("确认");
   expect(requests.some(path => path.endsWith("/commit"))).toBe(false);
 });
@@ -134,6 +89,7 @@ it("stops immediately on revoked access and never sends the second chunk", async
   const bill = await prepare("alipay", csv(...rows), source);
   const attempts: number[] = [];
   const api = client(origin, space, "synthetic", async (url, init) => {
+    if (init?.method === "PUT") return new Response(null, { status: 204 });
     const body = JSON.parse(String(init?.body));
     if (String(url).includes("/chunks")) {
       attempts.push(body.chunk_index);

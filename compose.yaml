@@ -1,0 +1,33 @@
+services:
+  ledger:
+    image: ${LEDGER_IMAGE:-ledger:local}
+    platform: linux/arm64
+    build: .
+    restart: unless-stopped
+    stop_grace_period: 75s
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    mem_limit: 768m
+    environment:
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:${LEDGER_PORT:-8080}:8080"
+    volumes:
+      - type: bind
+        source: ${LEDGER_DATA_DIR:?Set LEDGER_DATA_DIR}
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${LEDGER_CONFIG_FILE:?Set LEDGER_CONFIG_FILE}
+        target: /run/ledger.env
+        read_only: true
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

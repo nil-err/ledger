@@ -1,17 +1,14 @@
 import { Buffer } from "node:buffer";
 import { reset } from "cloudflare:test";
 import { afterEach, expect, it } from "vitest";
-import { FakeExternalOAuth } from "./helpers/fake-external-oauth";
 import { createTestSeam } from "./helpers/seam";
 
 const ORIGIN = "https://ledger.example.com";
-const BOOTSTRAP = "demo-bootstrap-secret";
+const BOOTSTRAP = crypto.randomUUID();
 const SCHEMA_BUDGET_BYTES = 1800;
 
 async function setupMcp() {
-  const idp = new FakeExternalOAuth();
   const seam = await createTestSeam({
-    externalOAuth: idp,
     envOverrides: { PUBLIC_ORIGIN: ORIGIN, BOOTSTRAP_SECRET: BOOTSTRAP },
   });
   function post(path: string, payload: object, headers: Record<string, string> = {}) {
@@ -27,14 +24,9 @@ async function setupMcp() {
     });
   }
 
-  const start = await post("/api/auth/bootstrap", { provider: "github", secret: BOOTSTRAP });
+  const start = await post("/api/auth/bootstrap", { username: "demo-schema-owner", password: "synthetic-password", invite_code: BOOTSTRAP });
   expect(start.status).toBe(200);
-  const { authorization_url } = await start.json<{ authorization_url: string }>();
-  const callback = await seam.fetch(idp.authorize(authorization_url, "demo-schema-owner").toString(), {
-    headers: { Cookie: start.headers.get("Set-Cookie")!.split(";")[0]! },
-  });
-  expect(callback.status).toBe(303);
-  const cookie = callback.headers.getSetCookie()
+  const cookie = start.headers.getSetCookie()
     .find((value) => value.includes("ledger_session="))!.split(";")[0]!;
   const me = await seam.fetch("/api/web/me", { headers: { Cookie: cookie } });
   expect(me.status).toBe(200);

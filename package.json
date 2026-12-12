@@ -8,16 +8,17 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "demo": "node scripts/check-install.mjs && vite build && vitest run --config cli/vitest.config.ts cli/first-run.test.ts --disableConsoleIntercept",
-    "bill": "node cli/import.ts",
-    "test:bill": "tsc -p cli && vitest run --config cli/vitest.config.ts",
+    "demo": "node scripts/check-install.mjs && vite build && vitest run --config statements/vitest.config.ts statements/first-run.test.ts --disableConsoleIntercept",
     "dev": "wrangler dev",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit && tsc -p statements",
     "build:web": "vite build",
     "build:worker": "wrangler deploy --dry-run --outdir dist/worker --config wrangler.test.jsonc",
     "build": "pnpm build:web && pnpm build:worker",
-    "test": "pnpm build:web && vitest run",
-    "check": "pnpm typecheck && pnpm build && pnpm test"
+    "test": "pnpm build:web && vitest run && pnpm test:imports",
+    "check": "pnpm typecheck && pnpm build && pnpm test",
+    "build:selfhost": "pnpm build:web && vite build --config selfhost/vite.config.ts",
+    "test:selfhost": "tsc -p selfhost && pnpm build:selfhost && vitest run --config selfhost/vitest.config.ts",
+    "test:imports": "vitest run --config statements/vitest.config.ts"
   },
   "dependencies": {
     "hono": "^4.13.23"
@@ -25,12 +26,17 @@
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.10.3",
     "@cloudflare/workers-types": "^5.20261203.1",
+    "@noble/ciphers": "^2.5.0",
+    "@noble/hashes": "^2.5.0",
     "@types/node": "^24.0.0",
+    "cfb": "1.2.2",
+    "crc-32": "1.2.2",
     "csv-parse": "^7.0.3",
     "fflate": "^0.8.4",
     "iconv-lite": "^0.7.3",
     "miniflare": "5.20261201.0-beta",
     "officecrypto-tool": "^0.0.19",
+    "qrcode-generator": "^2.0.4",
     "saxes": "^6.0.0",
     "typescript": "^5.9.3",
     "vite": "^7.3.1",

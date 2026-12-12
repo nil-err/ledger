@@ -12,13 +12,12 @@ import type {
   ResolveReimbursementExcessHintResult,
   ReviewQueueResult,
 } from "../src/ledger/review-queue";
-import { FakeExternalOAuth } from "./helpers/fake-external-oauth";
 import { createTestSeam } from "./helpers/seam";
 
 const ORIGIN = "https://ledger.example.com";
 const RESOURCE = `${ORIGIN}/mcp`;
 const REDIRECT = "http://127.0.0.1:43211/callback";
-const BOOTSTRAP = "demo-t11-bootstrap-secret";
+const BOOTSTRAP = crypto.randomUUID();
 const JWT_SECRET = "demo-t11-jwt-signing-secret-value";
 
 type Session = {
@@ -32,11 +31,9 @@ type PurchaseResponse = PurchaseResult & { idempotent_replay: boolean };
 type RefundResponse = RefundResult & { idempotent_replay: boolean };
 
 async function setup(options: { initialTime?: string; upToPrefix?: string } = {}) {
-  const idp = new FakeExternalOAuth();
   const seam = await createTestSeam({
     ...(options.upToPrefix ? { upToPrefix: options.upToPrefix } : {}),
     initialTime: options.initialTime ?? "2026-06-15T17:00:00.000Z",
-    externalOAuth: idp,
     envOverrides: {
       PUBLIC_ORIGIN: ORIGIN,
       BOOTSTRAP_SECRET: BOOTSTRAP,
@@ -93,16 +90,11 @@ async function setup(options: { initialTime?: string; upToPrefix?: string } = {}
 
   async function login(subject: string, invite?: string, forceLogin = false): Promise<Session> {
     const start = await post(invite || forceLogin ? "/api/auth/login" : "/api/auth/bootstrap", {
-      provider: "github",
-      ...(invite ? { invite_code: invite } : forceLogin ? {} : { secret: BOOTSTRAP }),
+      username: subject, password: "synthetic-password",
+      ...(invite ? { invite_code: invite } : forceLogin ? {} : { invite_code: BOOTSTRAP }),
     });
     expect(start.status, await start.clone().text()).toBe(200);
-    const { authorization_url } = await start.json<{ authorization_url: string }>();
-    const callback = await seam.fetch(idp.authorize(authorization_url, subject).toString(), {
-      headers: { Cookie: start.headers.get("Set-Cookie")!.split(";")[0]! },
-    });
-    expect(callback.status, await callback.clone().text()).toBe(303);
-    const cookie = callback.headers
+    const cookie = start.headers
       .getSetCookie()
       .find((value) => value.includes("ledger_session="))!
       .split(";")[0]!;

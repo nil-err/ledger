@@ -49,7 +49,7 @@ GET `/api/spaces/{spaceId}/monthly/2026-01` 按新到旧返回版本、确认人
 
 ## 可选的单日只读接口
 
-先应用增量迁移 `0020_reconciliation_day_grants.sql`。仅当 `RECONCILIATION_DAY_ENABLED` 为字符串 `true` 时允许签发和读取，默认关闭。建议由调用方后端保管 Bearer，关闭时停止请求，断开或收到 401 时清除凭据与缓存。
+先应用增量迁移 `0020_reconciliation_day_grants.sql` 和 `0021_import_originals.sql`。仅当 `RECONCILIATION_DAY_ENABLED` 为字符串 `true` 时允许签发和读取，默认关闭。建议由调用方后端保管 Bearer，关闭时停止请求，断开或收到 401 时清除凭据与缓存。
 
 - 通过现有同源 Web 会话及 CSRF 校验向 `/api/spaces/{spaceId}/reconciliation/grants` 发 POST，正文只接受 `{"expires_in_days":1}`（整数 1–30）。保存响应中的授权 `id`、一次性显示的 `token` 和 `expires_at`。D1 仅保存令牌哈希。签发者通过同一 Web 会话机制向该路径追加 `/{id}` 发 DELETE 撤销，关闭开关后仍可撤销。移出空间会删除授权。
 - 使用 `Authorization: Bearer <token>`，不带 Cookie 或查询参数，请求 `GET /api/spaces/{spaceId}/reconciliation/day/2026-01-01`。授权只允许读取该空间的单日状态。响应禁止缓存，示例为 `{"date":"2026-01-01","coverage":"partial","has_pending":true}`。无效、过期、已撤销、空间不符或空间失效返回 401。普通 PAT、草稿 PAT 和 Web 会话均不能代替此授权。

@@ -4,7 +4,6 @@ import { base64Url, decodeBase64Url, hashToken, randomToken } from "../src/auth/
 import { cleanupOAuthCredentials } from "../src/auth/oauth-clients";
 import type { LedgerEnv } from "../src/env";
 import { isForeignKeysEnabled } from "../src/platform/d1";
-import { FakeExternalOAuth } from "./helpers/fake-external-oauth";
 import { createTestSeam } from "./helpers/seam";
 
 const ORIGIN = "https://ledger.example.com";
@@ -27,28 +26,21 @@ interface TokenResponse {
 }
 
 async function setup(overrides: Partial<LedgerEnv> = {}) {
-  const externalOAuth = new FakeExternalOAuth();
   const secret = randomToken();
   const bootstrap = randomToken();
   const seam = await createTestSeam({
-    upToPrefix: "0004", externalOAuth,
+    upToPrefix: "0004",
     envOverrides: { JWT_SIGNING_SECRET: secret, BOOTSTRAP_SECRET: bootstrap, ...overrides },
   });
   const { db, fetch } = seam;
 
   async function signIn(subject: string, inviteCode?: string) {
     const response = await fetch(inviteCode === undefined ? "/api/auth/bootstrap" : "/api/auth/login", {
-      ...json({ provider: "github", invite_code: inviteCode || undefined, secret: inviteCode === undefined ? bootstrap : undefined }),
+      ...json({ username: subject, password: "synthetic-password", invite_code: inviteCode === undefined ? bootstrap : inviteCode || undefined }),
       headers: { "Content-Type": "application/json", ...BROWSER_HEADERS },
     });
     expect(response.status, await response.clone().text()).toBe(200);
-    const { authorization_url } = await response.json<{ authorization_url: string }>();
-    const callback = externalOAuth.authorize(authorization_url, subject);
-    const session = await fetch(callback.href, {
-      headers: { Cookie: response.headers.get("Set-Cookie")!.split(";")[0]! },
-    });
-    expect(session.status).toBe(303);
-    const cookie = session.headers.getSetCookie().find((value) => value.includes("ledger_session="))!.split(";")[0]!;
+    const cookie = response.headers.getSetCookie().find((value) => value.includes("ledger_session="))!.split(";")[0]!;
     const me = await fetch("/api/web/me", { headers: { Cookie: cookie } });
     const { csrf_token, user, default_space_id } = await me.json<{
       csrf_token: string; user: { id: string }; default_space_id: string;
@@ -159,7 +151,7 @@ describe("T4 OAuth discovery, consent and MCP credentials", () => {
       grant_types_supported: ["authorization_code", "refresh_token"], response_types_supported: ["code"],
       scopes_supported: ["ledger:read", "ledger:write"], token_endpoint_auth_methods_supported: ["none"],
     });
-    const admin = await app.signIn("管理员");
+    const admin = await app.signIn("admin");
     const client = await app.register();
     const issued = await app.issue(client, admin.headers);
     expect(await app.family(issued.code)).not.toBeNull();
@@ -170,7 +162,7 @@ describe("T4 OAuth discovery, consent and MCP credentials", () => {
 
   it("requires session and all CSRF checks and binds code, JWT and MCP authorization", async () => {
     const app = await setup();
-    const admin = await app.signIn("管理员");
+    const admin = await app.signIn("admin");
     const client = await app.register();
     const otherClient = await app.register();
     const auth = await app.authorize(client);
@@ -270,7 +262,7 @@ describe("T4 OAuth discovery, consent and MCP credentials", () => {
 describe("T4 one-time grants and retention", () => {
   it("commits one concurrent code exchange and revokes only its family on replay", async () => {
     const app = await setup();
-    const admin = await app.signIn("管理员");
+    const admin = await app.signIn("admin");
     const client = await app.register();
     const independent = await app.issue(client, admin.headers);
     const auth = await app.authorize(client);
@@ -296,7 +288,7 @@ describe("T4 one-time grants and retention", () => {
 
   it("issues access only for clients registered without the refresh grant", async () => {
     const app = await setup();
-    const admin = await app.signIn("管理员");
+    const admin = await app.signIn("admin");
     const registration = await app.fetch("/oauth/register", json({ ...METADATA, grant_types: ["authorization_code"] }));
     expect(registration.status).toBe(201);
     const { client_id } = await registration.json<{ client_id: string }>();
@@ -309,7 +301,7 @@ describe("T4 one-time grants and retention", () => {
 
   it("keeps a single successor per parent and revokes all refresh tokens on concurrent reuse", async () => {
     const app = await setup();
-    const admin = await app.signIn("管理员");
+    const admin = await app.signIn("admin");
     const client = await app.register();
     const otherClient = await app.register();
     const issued = await app.issue(client, admin.headers);
@@ -338,7 +330,7 @@ describe("T4 one-time grants and retention", () => {
 
   it("retains a replay pointer after detaching a revoked chain, then deletes the entire family independently", async () => {
     const app = await setup();
-    const admin = await app.signIn("管理员");
+    const admin = await app.signIn("admin");
     const client = await app.register();
     const lease = await app.issue(client, admin.headers);
     await app.tokenResult(await app.rotate(client, lease.refresh_token));
@@ -397,7 +389,7 @@ describe("T4 DCR and administrator recovery", () => {
 
   it("reclaims a truly redeemed dynamic client after Stage B, preserves active credentials and allows preregistration", async () => {
     const app = await setup({ MAX_DYNAMIC_OAUTH_CLIENTS: "3" });
-    let admin = await app.signIn("管理员");
+    let admin = await app.signIn("admin");
     const expiredClient = await app.register();
     const refreshClient = await app.register();
     const codeClient = await app.register();
@@ -420,7 +412,7 @@ describe("T4 DCR and administrator recovery", () => {
     });
     expect(invite.status, await invite.clone().text()).toBe(201);
     const { code: inviteCode } = await invite.json<{ code: string }>();
-    const member = await app.signIn("成员", inviteCode);
+    const member = await app.signIn("member", inviteCode);
     expect((await app.fetch(ADMIN, { headers: member.headers })).status).toBe(403);
     expect((await adminWrite(ADMIN, METADATA, member.headers)).status).toBe(403);
 
@@ -433,7 +425,7 @@ describe("T4 DCR and administrator recovery", () => {
     await app.tokenResult(await app.rotate(expiredClient, expired.refresh_token));
     // Move the live test clock so the client and its real refresh chain age naturally.
     app.clock.advanceByDays(31);
-    admin = await app.signIn("管理员", "");
+    admin = await app.signIn("admin", "");
     expect((await app.issue(preregistered.client_id, admin.headers)).token_type).toBe("Bearer");
     const active = await app.issue(refreshClient, admin.headers);
     const pending = await app.authorize(codeClient);
@@ -464,14 +456,14 @@ describe("T4 DCR and administrator recovery", () => {
     const app = await setup({ OAUTH_DCR_ENABLED: "false" });
     expect((await app.fetch("/oauth/register", json(METADATA))).status).toBe(404);
     expect(await (await app.fetch("/.well-known/oauth-authorization-server")).json()).not.toHaveProperty("registration_endpoint");
-    const admin = await app.signIn("管理员");
+    const admin = await app.signIn("admin");
     expect((await app.fetch(ADMIN, { ...json(METADATA), headers: { "Content-Type": "application/json", ...admin.headers } })).status)
       .toBe(201);
   });
 
   it("allows up to 20 HTTPS redirect_uris in DCR for full OAuth flows and rejects 21", async () => {
     const app = await setup();
-    const admin = await app.signIn("管理员");
+    const admin = await app.signIn("admin");
 
     const sixRedirects = Array.from({ length: 6 }, (_, i) => `https://client.example.com/callback-${i + 1}`);
     const sixReg = await app.fetch("/oauth/register", json({ client_name: "多回调示例客户端", redirect_uris: sixRedirects }));
@@ -512,7 +504,7 @@ describe("T4 DCR and administrator recovery", () => {
 
   it("falls back to ledger:read for blank authorize scope, ignores blank token scope, and rejects unknown scopes", async () => {
     const app = await setup();
-    const admin = await app.signIn("管理员");
+    const admin = await app.signIn("admin");
     const client = await app.register();
 
     const emptyAuth = await app.authorize(client, "");

@@ -1,7 +1,6 @@
 import { reset } from "cloudflare:test";
 import { afterEach, expect, it } from "vitest";
 import { FakeClock } from "../src/platform/clock";
-import { FakeExternalOAuth } from "./helpers/fake-external-oauth";
 import { FakeObjectStorage } from "./helpers/fake-object-storage";
 import { createTestSeam } from "./helpers/seam";
 
@@ -19,11 +18,10 @@ const refund = (key: string, amount: number, extra: object = {}) => ({
 });
 
 async function setup() {
-  const idp = new FakeExternalOAuth();
   const initialTime = "2026-06-15T16:30:00.000Z";
   const storage = new FakeObjectStorage(new FakeClock(initialTime));
-  const app = await createTestSeam({ externalOAuth: idp, objectStorage: storage, initialTime,
-    envOverrides: { PUBLIC_ORIGIN: origin, BOOTSTRAP_SECRET: "demo-secret" } });
+  const app = await createTestSeam({ objectStorage: storage, initialTime,
+    envOverrides: { PUBLIC_ORIGIN: origin, BOOTSTRAP_SECRET: "synthetic-bootstrap-for-local-testing" } });
   function request(method: string, path: string, body?: object, headers?: Record<string, string>) {
     return app.fetch(path, { method, headers: { ...common, ...headers },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
@@ -34,12 +32,8 @@ async function setup() {
     expect(res.status, JSON.stringify(json)).toBe(status);
     return json;
   }
-  const start = await request("POST", "/api/auth/bootstrap", { provider: "github", secret: "demo-secret" });
-  const { authorization_url } = await check<{ authorization_url: string }>(start);
-  const callback = await request("GET", idp.authorize(authorization_url, "demo-import-owner").toString(),
-    undefined, { Cookie: start.headers.getSetCookie()[0]!.split(";")[0]! });
-  expect(callback.status).toBe(303);
-  const cookie = callback.headers.getSetCookie().find((value) => value.includes("ledger_session="))!.split(";")[0]!;
+  const start = await request("POST", "/api/auth/bootstrap", { username: "demo-import-owner", password: "synthetic-password", invite_code: "synthetic-bootstrap-for-local-testing" });
+  const cookie = start.headers.getSetCookie().find((value) => value.includes("ledger_session="))!.split(";")[0]!;
   const { csrf_token } = await check<{ csrf_token: string }>(request("GET", "/api/web/me", undefined, { Cookie: cookie }));
   const session = { Cookie: cookie, "X-CSRF-Token": csrf_token };
   async function token(scopes: string[]) {
@@ -657,7 +651,7 @@ it("checks leading zeros, multi-item orders, currency, dates and the inclusive 1
   expect(await a.db.prepare("SELECT SUM(allocation_frozen) FROM order_items").raw()).toEqual([[1]]);
 });
 
-it("does not trim a second numeric suffix from a CLI-derived original and attach to a shorter key", async () => {
+it("does not trim a second numeric suffix from a parser-derived original and attach to a shorter key", async () => {
   const a = await setup();
   const batch = await a.ingest("demo", [
     pay("demo"), refund("demo_1_2", 25, { original_external_order_no: "demo_1" }),

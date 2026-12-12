@@ -1,3 +1,4 @@
+import qrcode from "qrcode-generator";
 import { node, field, textInput } from "./ui";
 import { buildMonthlyPage, MONTHLY_ERRORS } from "./monthly";
 import { buildImportsPage, IMPORT_ERRORS } from "./imports";
@@ -38,7 +39,6 @@ interface Space {
 }
 
 type Role = "owner" | "member";
-type Provider = "github" | "google";
 type Scope = "imports:draft" | "ledger:read" | "ledger:write";
 interface Member { user_id: string; display_name: string; role: Role }
 interface Invite {
@@ -63,32 +63,32 @@ interface CreatedPatToken extends PatToken {
   token: string;
 }
 interface Me {
+  totp_enabled: boolean;
   user: { id: string; display_name: string; is_admin: boolean };
   default_space_id: string | null;
   csrf_token: string;
   spaces: Space[];
 }
-interface AuthOptions { initialized: boolean; bootstrap_available: boolean; providers: Provider[] }
+interface AuthOptions { initialized: boolean; bootstrap_available: boolean }
 
 const content = document.querySelector<HTMLElement>("#content")!;
 const nav = document.querySelector<HTMLElement>("#nav")!;
 const account = document.querySelector<HTMLElement>("#account")!;
 const notice = document.querySelector<HTMLElement>("#notice")!;
 const roleLabel: Record<Role, string> = { owner: "所有者", member: "成员" };
-const providerLabel: Record<Provider, string> = { github: "GitHub", google: "Google" };
 const errors = new Map(Object.entries({
-  invalid_bootstrap_secret: "引导密钥无效。请核对部署配置后重试。",
+  invalid_bootstrap_invite_code: "首次注册邀请码不正确，请核对后重试。",
+  invalid_username: "用户名应为 3–64 位英文字母、数字、点、下划线或短横线。",
+  invalid_password: "密码长度应为 12–256 位。",
+  invalid_credentials: "用户名、密码或验证码有误。请使用最新且未用过的验证码。",
+  try_later: "尝试次数过多，请稍等一分钟再试。",
+  totp_unavailable: "验证器服务暂不可用，请联系部署者。",
   bootstrap_closed: "管理员已经初始化。请返回后登录。",
   bootstrap_disabled: "管理员引导已停用。",
   bootstrap_required: "请先初始化管理员。",
   invite_required: "首次注册需要邀请码。",
   invite_unavailable: "邀请码不可用。请向签发者核对或索取新码。",
   invalid_invite_code: "邀请码格式有误。请粘贴完整的内容。",
-  oauth_provider_disabled: "此登录方式已停用，请选择其他登录方式。",
-  oauth_login_cancelled: "已取消登录，可以重新开始。",
-  oauth_provider_error: "无法完成第三方登录。请稍后重试。",
-  invalid_oauth_state: "登录请求已失效。请从设置页重新开始。",
-  invalid_oauth_nonce: "无法验证本次登录。请重新开始。",
   identity_already_registered: "此身份已注册，请直接登录。",
   invalid_timezone: "请输入有效的 IANA 时区名称，例如 Asia/Shanghai。",
   invalid_base_currency: "本位币使用三个大写字母，例如 CNY。",
@@ -135,10 +135,11 @@ const overviewFiltersBySpace = new Map<string, OverviewFilterState>();
 
 async function api<T>(path: string, method = "GET", body?: object, idempotencyKey?: string): Promise<T> {
   const headers = new Headers({ Accept: "application/json" });
-  if (body !== undefined) headers.set("Content-Type", "application/json");
+  if (body !== undefined) headers.set("Content-Type", body instanceof File ? "application/octet-stream" : "application/json");
   if (idempotencyKey) headers.set("Idempotency-Key", idempotencyKey);
   if (method !== "GET" && me) headers.set("X-CSRF-Token", me.csrf_token);
-  const response = await fetch(path, { method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  const response = await fetch(path, { method, headers, redirect: "error",
+    ...(body === undefined ? {} : { body: body instanceof File ? body : JSON.stringify(body) }) });
   if (!response.ok) {
     const result = await response.json().catch(() => ({}));
     throw new ApiError(response.status, result.error ?? "", result.conflicts);
@@ -189,41 +190,115 @@ function section(title: string, className = "") {
   return element;
 }
 
-function signIn(options: AuthOptions, joining = false) {
-  const setup = !options.initialized;
-  const panel = section(joining ? "加入家庭空间" : setup ? "初始化管理员" : "登录 Ledger", joining ? "panel" : "panel sign-in");
-  if (setup && !options.bootstrap_available) {
-    panel.append(node("p", "请由部署者配置引导密钥，再刷新此页。"));
-    return panel;
-  }
-  if (!options.providers.length) {
-    panel.append(node("p", "请由部署者启用 GitHub 或 Google 登录。"));
-    return panel;
-  }
+function passwordInput(creating = false) {
+  const input = textInput("password", "", "password");
+  input.autocomplete = creating ? "new-password" : "current-password";
+  input.required = true;
+  input.minLength = 12;
+  input.maxLength = 256;
+  return input;
+}
 
-  const provider = node("select");
-  provider.name = "provider";
-  for (const value of options.providers) {
-    const option = node("option", providerLabel[value]);
-    option.value = value;
-    provider.append(option);
+function codeInput(required = true) {
+  const input = textInput("code", "", "password");
+  input.autocomplete = "one-time-code";
+  input.required = required;
+  if (required) {
+    input.inputMode = "numeric";
+    input.pattern = "[0-9]{6}";
   }
-  const credential = textInput(setup ? "secret" : "invite_code", "", "password");
-  credential.autocomplete = "off";
-  credential.required = setup || joining;
-  const credentialLabel = setup ? "部署引导密钥" : joining ? "家庭空间邀请码" : "邀请码（首次注册时填写）";
-  panel.append(form(setup ? "初始化并登录" : joining ? "验证身份并加入" : "继续登录", [
-    field("登录方式", provider),
-    field(credentialLabel, credential),
-  ], async (values) => {
-    const raw = String(values.get(credential.name));
-    const { authorization_url } = await api<{ authorization_url: string }>(
-      setup ? "/api/auth/bootstrap" : "/api/auth/login", "POST",
-      { provider: values.get("provider"), [credential.name]: setup ? raw : raw.trim() || null },
-    );
-    credential.value = "";
-    window.location.assign(authorization_url);
-  }));
+  return input;
+}
+
+function signIn(options: AuthOptions, joining = false, register = false) {
+  const setup = !options.initialized;
+  const creating = setup || register;
+  const panel = section(joining ? "加入家庭空间" : setup ? "首次注册管理员" : register ? "受邀注册" : "登录 Ledger",
+    joining ? "panel" : "panel sign-in");
+  if (setup && !options.bootstrap_available) {
+    panel.append(node("p", "账本尚未启用。请联系部署者启用首次注册邀请码。"));
+    return panel;
+  }
+  if (creating) panel.append(node("p", setup ? "使用部署者提供的一次性邀请码注册，系统会为你创建个人空间。" :
+    "请使用管理员或家庭空间所有者提供的邀请码。", "muted"));
+  const username = textInput("username", joining ? me!.user.display_name : "");
+  username.required = true;
+  username.autocomplete = "username";
+  username.readOnly = joining;
+  username.pattern = "[a-zA-Z0-9._\\-]{3,64}";
+  if (creating) username.placeholder = "3–64 位英文字母、数字、点、下划线或短横线";
+  const password = passwordInput(creating);
+  const code = codeInput(false);
+  const invite = textInput("invite_code", "", "password");
+  invite.required = true;
+  invite.autocomplete = "off";
+  const fields: HTMLElement[] = [field("用户名", username), field(creating ? "密码（至少 12 位）" : "密码", password)];
+  if (setup) fields.unshift(field("首次注册邀请码", invite));
+  if (creating) {
+    const confirm = passwordInput(true);
+    confirm.name = "confirmation";
+    fields.push(field("确认密码", confirm));
+  } else {
+    code.placeholder = "未开启两步验证可留空";
+    fields.push(field("动态验证码", code));
+    const help = node("details");
+    help.append(node("summary", "无法使用验证器？"), node("p", "在动态验证码栏填写一次性恢复码。登录后两步验证会关闭，请在设置中重新绑定。"));
+    fields.push(help);
+  }
+  if (register || joining) fields.push(field("邀请码", invite));
+  panel.append(form(setup ? "创建并进入账本" : register ? "注册并登录" : joining ? "验证身份并加入" : "登录", fields,
+    async values => {
+      if (creating && password.value !== values.get("confirmation")) return inform("两次输入的密码不一致。", true);
+      const recovery = code.value.trim().length === 43;
+      await api(setup ? "/api/auth/bootstrap" : "/api/auth/login", "POST", {
+        username: username.value, password: password.value, code: code.value.trim(),
+        invite_code: (setup ? invite.value : invite.value.trim()) || null,
+      });
+      password.value = code.value = invite.value = "";
+      activeTab = joining || recovery ? "settings" : "imports";
+      await reload(recovery ? "已使用恢复码。请重新开启两步验证。" : undefined);
+    }));
+  if (!setup && !joining) panel.append(action(register ? "返回登录" : "使用邀请码注册", async () => {
+    inform("");
+    panel.replaceWith(signIn(options, false, !register));
+  }, "switch-auth"));
+  return panel;
+}
+
+function securityPanel(enabled: boolean) {
+  const panel = section("两步验证 · " + (enabled ? "已开启" : "未开启"), "panel");
+  const password = passwordInput();
+  const code = codeInput();
+  const fields = [field("当前密码", password)];
+  if (enabled) fields.push(field("动态验证码", code));
+  panel.append(node("p", enabled ? "关闭后所有浏览器都会退出登录，恢复码将失效。" :
+    "使用验证器扫码绑定。开启后，每次登录还需要输入 6 位动态验证码。", "muted"),
+    form(enabled ? "关闭两步验证" : "开始绑定", fields, async () => {
+      if (enabled) {
+        await api("/api/web/totp/disable", "POST", { password: password.value, code: code.value });
+        location.replace("/");
+        return;
+      }
+      const { uri, recovery } = await api<{ uri: string; recovery: string }>("/api/web/totp/start", "POST",
+        { password: password.value });
+      password.value = "";
+      const qr = qrcode(0, "M");
+      qr.addData(uri);
+      qr.make();
+      const image = node("img");
+      image.alt = "请用验证器扫描此二维码";
+      image.src = qr.createDataURL(5);
+      const saved = textInput("saved", "yes", "checkbox");
+      saved.required = true;
+      const recoveryText = node("code", recovery, "recovery-code");
+      panel.replaceChildren(node("h2", "绑定验证器"), node("p", "请在 10 分钟内扫码并输入验证码。不要分享二维码或恢复码。"),
+        image, node("p", "请将一次性恢复码单独保存到安全位置。离开此页后无法再次查看。"), recoveryText,
+        form("确认开启", [field("我已保存恢复码", saved), field("6 位动态验证码", code)], async () => {
+          await api("/api/web/totp/confirm", "POST", { code: code.value });
+          panel.replaceChildren();
+          await reload("两步验证已开启。下次登录请使用新生成的验证码。");
+        }), action("取消", async () => { panel.replaceWith(securityPanel(false)); }));
+    }));
   return panel;
 }
 
@@ -379,7 +454,7 @@ function invitePanel(title: string, path: string, invites: Invite[], household: 
 
 function patPanel(initialTokens: PatToken[], spaceId?: string) {
   const panel = section("个人访问令牌（PAT）", "panel");
-  panel.append(node("p", "用于本地 CLI、脚本或快捷指令通过 Bearer Token 访问无状态 MCP 网关（POST /mcp）。令牌仅绑定当前用户身份，每次调用实时校验空间成员资格。", "muted"));
+  panel.append(node("p", "用于自动化脚本访问导入 API 或 MCP 网关。网页导入直接使用登录会话。令牌仅绑定当前用户身份，每次调用实时校验空间成员资格。", "muted"));
 
   const tokenList = node("ul", undefined, "record-list");
   const generated = node("div", undefined, "generated");
@@ -390,7 +465,7 @@ function patPanel(initialTokens: PatToken[], spaceId?: string) {
   const nameInput = textInput("name", "");
   nameInput.required = true;
   nameInput.maxLength = 120;
-  nameInput.placeholder = "例如：本地 CLI / 快捷指令";
+  nameInput.placeholder = "例如：账单自动化";
 
   const scopeSelect = node("select");
   scopeSelect.name = "scope_mode";
@@ -838,6 +913,7 @@ async function renderSettings(view: Me, join: AuthOptions) {
   }
   if (signupInvites) column.append(invitePanel("注册邀请码", "/api/admin/invites", signupInvites.invites, false));
   column.append(patPanel(pats.tokens, selected?.id));
+  column.prepend(securityPanel(view.totp_enabled));
   layout.append(sidebar, column);
   if (me === view && activeTab === "settings") content.replaceChildren(node("h2", "空间与成员设置", "page-title"), layout);
 }
@@ -894,12 +970,6 @@ async function reload(message?: string) {
   }
 }
 
-const url = new URL(window.location.href);
-const loginError = url.searchParams.get("login_error");
-if (loginError) {
-  window.history.replaceState({}, "", "/");
-  inform(new ApiError(400, loginError).message, true);
-}
 void reload().catch((error) => {
   content.replaceChildren(action("重试", () => reload()));
   inform(error instanceof ApiError ? error.message : "无法读取设置，请稍后重试。", true);

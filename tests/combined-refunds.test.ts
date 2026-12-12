@@ -3,21 +3,18 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { PurchaseResult } from "../src/ledger/purchases";
 import type { AdjustAllocationResult, RefundResult } from "../src/ledger/refunds";
 import { isForeignKeysEnabled } from "../src/platform/d1";
-import { FakeExternalOAuth } from "./helpers/fake-external-oauth";
 import { createTestSeam } from "./helpers/seam";
 
 const ORIGIN = "https://ledger.example.com";
-const BOOTSTRAP = "demo-bootstrap-secret";
+const BOOTSTRAP = crypto.randomUUID();
 type Session = { cookie: string; csrf: string; userId: string; spaceId: string };
 type PurchaseResponse = PurchaseResult & { idempotent_replay: boolean };
 type RefundResponse = RefundResult & { idempotent_replay: boolean };
 
 async function setup() {
-  const idp = new FakeExternalOAuth();
   const seam = await createTestSeam({
     upToPrefix: "0007",
     initialTime: "2026-06-15T17:00:00+00:00",
-    externalOAuth: idp,
     envOverrides: { PUBLIC_ORIGIN: ORIGIN, BOOTSTRAP_SECRET: BOOTSTRAP },
   });
 
@@ -37,16 +34,11 @@ async function setup() {
 
   async function login(subject: string, invite?: string): Promise<Session> {
     const start = await post(invite ? "/api/auth/login" : "/api/auth/bootstrap", {
-      provider: "github",
-      ...(invite ? { invite_code: invite } : { secret: BOOTSTRAP }),
+      username: subject, password: "synthetic-password",
+      ...(invite ? { invite_code: invite } : { invite_code: BOOTSTRAP }),
     });
     expect(start.status, await start.clone().text()).toBe(200);
-    const { authorization_url } = await start.json<{ authorization_url: string }>();
-    const callback = await seam.fetch(idp.authorize(authorization_url, subject).toString(), {
-      headers: { Cookie: start.headers.get("Set-Cookie")!.split(";")[0]! },
-    });
-    expect(callback.status, await callback.clone().text()).toBe(303);
-    const cookie = callback.headers.getSetCookie()
+    const cookie = start.headers.getSetCookie()
       .find((value) => value.includes("ledger_session="))!.split(";")[0]!;
     const me = await seam.fetch("/api/web/me", { headers: { Cookie: cookie } });
     const info = await me.json<{

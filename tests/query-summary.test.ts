@@ -9,13 +9,12 @@ import {
 } from "../src/ledger/queries";
 import type { RefundResult } from "../src/ledger/refunds";
 import { isForeignKeysEnabled } from "../src/platform/d1";
-import { FakeExternalOAuth } from "./helpers/fake-external-oauth";
 import { createTestSeam } from "./helpers/seam";
 
 const ORIGIN = "https://ledger.example.com";
 const RESOURCE = `${ORIGIN}/mcp`;
 const REDIRECT = "http://127.0.0.1:43210/callback";
-const BOOTSTRAP = "demo-t8-bootstrap-secret";
+const BOOTSTRAP = crypto.randomUUID();
 const JWT_SECRET = "demo-t8-jwt-signing-secret-value";
 
 type Session = {
@@ -26,11 +25,9 @@ type Session = {
 };
 
 async function setup(initialTime = "2026-06-15T17:00:00.000Z") {
-  const idp = new FakeExternalOAuth();
   const seam = await createTestSeam({
     upToPrefix: "0007",
     initialTime,
-    externalOAuth: idp,
     envOverrides: {
       PUBLIC_ORIGIN: ORIGIN,
       BOOTSTRAP_SECRET: BOOTSTRAP,
@@ -76,16 +73,11 @@ async function setup(initialTime = "2026-06-15T17:00:00.000Z") {
 
   async function login(subject: string, invite?: string): Promise<Session> {
     const start = await post(invite ? "/api/auth/login" : "/api/auth/bootstrap", {
-      provider: "github",
-      ...(invite ? { invite_code: invite } : { secret: BOOTSTRAP }),
+      username: subject, password: "synthetic-password",
+      ...(invite ? { invite_code: invite } : { invite_code: BOOTSTRAP }),
     });
     expect(start.status, await start.clone().text()).toBe(200);
-    const { authorization_url } = await start.json<{ authorization_url: string }>();
-    const callback = await seam.fetch(idp.authorize(authorization_url, subject).toString(), {
-      headers: { Cookie: start.headers.get("Set-Cookie")!.split(";")[0]! },
-    });
-    expect(callback.status, await callback.clone().text()).toBe(303);
-    const cookie = callback.headers
+    const cookie = start.headers
       .getSetCookie()
       .find((value) => value.includes("ledger_session="))!
       .split(";")[0]!;

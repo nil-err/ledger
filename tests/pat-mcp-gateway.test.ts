@@ -1,11 +1,10 @@
 import { reset } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
 import { isForeignKeysEnabled } from "../src/platform/d1";
-import { FakeExternalOAuth } from "./helpers/fake-external-oauth";
 import { createTestSeam } from "./helpers/seam";
 
 const ORIGIN = "https://ledger.example.com";
-const BOOTSTRAP = "demo-bootstrap-secret";
+const BOOTSTRAP = crypto.randomUUID();
 const RESOURCE_METADATA = `${ORIGIN}/.well-known/oauth-protected-resource`;
 
 interface BrowserSession {
@@ -42,10 +41,8 @@ interface McpToolCallResponse {
 }
 
 async function setupApp(envOverrides: Record<string, string> = {}) {
-  const idp = new FakeExternalOAuth();
   const seam = await createTestSeam({
     upToPrefix: "0003",
-    externalOAuth: idp,
     envOverrides: {
       PUBLIC_ORIGIN: ORIGIN,
       BOOTSTRAP_SECRET: BOOTSTRAP,
@@ -88,18 +85,13 @@ async function setupApp(envOverrides: Record<string, string> = {}) {
       opts.bootstrap ? "/api/auth/bootstrap" : "/api/auth/login",
       "POST",
       {
-        provider: "github",
-        ...(opts.bootstrap ? { secret: BOOTSTRAP } : {}),
+        username: subject, password: "synthetic-password",
+        ...(opts.bootstrap ? { invite_code: BOOTSTRAP } : {}),
         ...(opts.invite ? { invite_code: opts.invite } : {}),
       },
     );
     expect(start.status, await start.clone().text()).toBe(200);
-    const loginCookie = start.headers.get("Set-Cookie")!.split(";")[0]!;
-    const { authorization_url } = await start.json<{ authorization_url: string }>();
-    const callbackUrl = idp.authorize(authorization_url, subject);
-    const callbackRes = await webRequest(callbackUrl, "GET", undefined, undefined, { cookie: loginCookie });
-    expect(callbackRes.status, await callbackRes.clone().text()).toBe(303);
-    const sessionCookie = callbackRes.headers
+    const sessionCookie = start.headers
       .getSetCookie()
       .find((value) => value.includes("ledger_session="))!
       .split(";")[0]!;
@@ -139,7 +131,7 @@ async function setupApp(envOverrides: Record<string, string> = {}) {
     return (await res.json<{ id: string }>()).id;
   }
 
-  async function createPat(session: BrowserSession, body: Record<string, unknown> = { name: "CLI 演示令牌" }) {
+  async function createPat(session: BrowserSession, body: Record<string, unknown> = { name: "自动化演示令牌" }) {
     const res = await webRequest("/api/tokens", "POST", body, session);
     expect(res.status, await res.clone().text()).toBe(201);
     return res.json<CreatedPatResponse>();
@@ -375,7 +367,7 @@ describe("T3 credential isolation matrix and MCP gateway security", () => {
       ["PUT", `/api/spaces/${householdId}/default`, undefined],
       ["GET", "/api/web/me", undefined],
       ["POST", "/api/web/logout", undefined],
-      ["POST", "/api/auth/login", { provider: "github" }],
+      ["POST", "/api/auth/login", {}],
     ] as const;
 
     for (const [method, path, body] of forbiddenRoutes) {

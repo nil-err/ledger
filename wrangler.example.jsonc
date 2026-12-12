@@ -6,6 +6,7 @@
   "name": "ledger-example",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
   "assets": {
     "directory": "./dist/client",
     "binding": "ASSETS",
@@ -18,6 +19,9 @@
       "/upload"
     ]
   },
+  "r2_buckets": [
+    { "binding": "IMPORT_ORIGINALS", "bucket_name": "ledger-imports-example" }
+  ],
   "d1_databases": [
     {
       "binding": "DB",
@@ -38,12 +42,13 @@
   "triggers": {
     "crons": ["*/15 * * * *"]
   },
+  // Set BOOTSTRAP_INVITE_CODE with `wrangler secret put BOOTSTRAP_INVITE_CODE`.
+  // The first admin enters it on the homepage. It expires on successful registration.
+  // BOOTSTRAP_SECRET is a fallback when BOOTSTRAP_INVITE_CODE is unset. Keep both out of vars.
   // Configure R2 S3-compatible credentials via `wrangler secret put` (R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY)
   // and set your sanitized non-secret bucket/endpoint placeholders below:
   "vars": {
     "PUBLIC_ORIGIN": "https://ledger.example.com",
-    "OAUTH_GITHUB_ENABLED": "false",
-    "OAUTH_GOOGLE_ENABLED": "false",
     "OAUTH_DCR_ENABLED": "true",
     "MAX_DYNAMIC_OAUTH_CLIENTS": "100",
     "R2_S3_ENDPOINT": "https://00000000000000000000000000000000.r2.cloudflarestorage.com",

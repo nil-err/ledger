@@ -81,6 +81,8 @@ export interface ListKeysResult {
 }
 
 export interface ObjectStoragePort {
+  /** An in-process transport for adapters that also serve their own signed requests. */
+  fetch?(request: Request): Promise<Response>;
   presignPut(params: PresignPutParams): Promise<PresignedPutResult>;
   presignGet(params: PresignGetParams): Promise<PresignedGetResult>;
   headObject(key: string): Promise<HeadObjectResult | null>;

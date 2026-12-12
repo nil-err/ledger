@@ -1,3 +1,5 @@
+import { formatBytes } from "./ui";
+
 export type WebAttachmentTargetType = "payment" | "order" | "order_item" | "reimbursement";
 
 export interface WebAttachmentSummary {
@@ -107,12 +109,6 @@ function node<K extends keyof HTMLElementTagNameMap>(
   if (text !== undefined) el.textContent = text;
   if (className) el.className = className;
   return el;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 function inferMimeType(file: File): string {

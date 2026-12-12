@@ -271,10 +271,11 @@ const dayFlags = `
       SELECT 1 FROM source_records s
       LEFT JOIN import_batches b ON b.space_id=s.space_id AND b.id=s.import_batch_id
       LEFT JOIN import_draft_grants g ON g.space_id=s.space_id AND g.batch_id=b.id
+      LEFT JOIN import_file_manifests m ON m.space_id=s.space_id AND m.batch_id=b.id
       WHERE s.space_id=?1 AND s.occurred_on BETWEEN substr(?2,1,7)||'-01' AND substr(?2,1,7)||'-31'
         AND (b.status IS NOT 'committed' OR b.processed_count!=b.row_count
           OR b.committed_at IS NULL OR b.committed_at>(SELECT confirmed_at FROM latest)
-          OR json_array_length(g.chunk_hashes_json) IS NOT b.chunk_count OR s.revision_json IS NOT NULL)
+          OR json_array_length(coalesce(g.chunk_hashes_json,m.chunk_hashes_json)) IS NOT b.chunk_count OR s.revision_json IS NOT NULL)
     )
     AND EXISTS(SELECT 1 FROM controls)
     AND NOT EXISTS(SELECT 1 FROM controls WHERE json_extract(item,'$.covered') IS NOT 1)
