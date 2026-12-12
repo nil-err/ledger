@@ -4,7 +4,6 @@ import { expect, it } from "vitest";
 import { createApp } from "../src/app";
 import { applyMigrations } from "../src/platform/d1";
 import { loadMigrationFilesFromDir } from "../tests/helpers/migrations-loader";
-import { FakeExternalOAuth } from "../tests/helpers/fake-external-oauth";
 import { uploadBank, uploadPreview, type Mapping } from "./bank/statement.ts";
 import { client, localPreview } from "./batches.ts";
 import { prepare } from "./statement.ts";
@@ -15,23 +14,20 @@ it("reconciles approved bank drafts and separately confirms monthly revisions", 
   Object.assign(crypto.subtle, { timingSafeEqual: (a: ArrayBuffer, b: ArrayBuffer) => timingSafeEqual(new Uint8Array(a), new Uint8Array(b)) });
   const options = convertV4MiniflareOptions({
     modules: true, compatibilityDate: "2026-11-01", cf: false,
-    script: "export default {fetch(){return Response.error()}}", d1Databases: ["DB"],
+    script: "export default {fetch(){return Response.error()}}", d1Databases: ["DB"], r2Buckets: ["IMPORT_ORIGINALS"],
   });
   const mf = new Miniflare({ ...options, cf: false, telemetry: { enabled: false } });
   try {
     const DB = await mf.getD1Database("DB");
     await applyMigrations(DB, await loadMigrationFilesFromDir(migrations));
     const origin = "https://ledger.example.com";
-    const idp = new FakeExternalOAuth();
-    const app = createApp({ externalOAuth: idp });
-    const env = { DB, PUBLIC_ORIGIN: origin, BOOTSTRAP_SECRET: "synthetic" };
+    const app = createApp();
+    const env = { DB, IMPORT_ORIGINALS: await mf.getR2Bucket("IMPORT_ORIGINALS"), PUBLIC_ORIGIN: origin, BOOTSTRAP_SECRET: "synthetic-bootstrap-for-local-testing" };
     const request = (url: string, init: RequestInit) => app.fetch(new Request(new URL(url, origin), init), env);
     const headers = { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "same-origin" };
     const start = await request("/api/auth/bootstrap", { method: "POST", headers,
-      body: JSON.stringify({ provider: "github", secret: env.BOOTSTRAP_SECRET }) });
-    const callback = idp.authorize((await start.json() as { authorization_url: string }).authorization_url, "demo");
-    const auth = await request(callback.href, { headers: { ...headers, Cookie: start.headers.getSetCookie()[0]!.split(";")[0]! } });
-    const Cookie = auth.headers.getSetCookie().find(value => value.includes("ledger_session="))!.split(";")[0]!;
+      body: JSON.stringify({ username: "demo", password: "synthetic-password", invite_code: env.BOOTSTRAP_SECRET }) });
+    const Cookie = start.headers.getSetCookie().find(value => value.includes("ledger_session="))!.split(";")[0]!;
     const me = await request("/api/web/me", { headers: { ...headers, Cookie } });
     const session = { ...headers, Cookie, "X-CSRF-Token": (await me.json() as { csrf_token: string }).csrf_token };
     async function post(path: string, body: object, auth = session) {
@@ -44,10 +40,8 @@ it("reconciles approved bank drafts and separately confirms monthly revisions", 
     const invite = await post(base + "/invites", { role: "member", max_uses: 1,
       expires_at: new Date(Date.now() + 600000).toISOString() });
     const login = await request("/api/auth/login", { method: "POST", headers,
-      body: JSON.stringify({ provider: "github", invite_code: invite.code }) });
-    const next = idp.authorize((await login.json() as { authorization_url: string }).authorization_url, "reviewer");
-    const signed = await request(next.href, { headers: { ...headers, Cookie: login.headers.getSetCookie()[0]!.split(";")[0]! } });
-    const reviewerCookie = signed.headers.getSetCookie().find(value => value.includes("ledger_session="))!.split(";")[0]!;
+      body: JSON.stringify({ username: "reviewer", password: "synthetic-password", invite_code: invite.code }) });
+    const reviewerCookie = login.headers.getSetCookie().find(value => value.includes("ledger_session="))!.split(";")[0]!;
     const who = await request("/api/web/me", { headers: { ...headers, Cookie: reviewerCookie } });
     const reviewer = { ...headers, Cookie: reviewerCookie, "X-CSRF-Token": (await who.json() as { csrf_token: string }).csrf_token };
     const review = (path: string, body: object) => post(base + path, body, reviewer);

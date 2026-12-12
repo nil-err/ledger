@@ -1,7 +1,6 @@
-import { TextDecoder } from "node:util";
-import { createHash } from "node:crypto";
+import { sha } from "../hash.ts";
 import { ImportError } from "../formats.ts";
-import { parse } from "csv-parse/sync";
+import { parse } from "csv-parse/browser/esm/sync";
 import { chunks, digest, requestHash, client, target, uploadFailure } from "../batches.ts";
 
 type Event = "expense" | "income" | "refund" | "credit_repayment";
@@ -62,13 +61,18 @@ function index<T>(rows: T[], key: (row: T) => string) {
 }
 const events = ["expense", "income", "refund", "credit_repayment"];
 
-function read(bytes: Buffer, map: Mapping) {
+export function bankTable(bytes: Uint8Array) {
   check(bytes.length <= 32 * 1024 * 1024 && !bytes.includes(0));
-  const [header, ...records]: string[][] = parse(new TextDecoder("utf8", { fatal: true }).decode(bytes), {
+  const [header, ...records]: string[][] = parse(new TextDecoder("utf8", { fatal: true, ignoreBOM: false }).decode(bytes), {
     record_delimiter: ["\r\n", "\n", "\r"], max_record_size: 512 * 1024, to: 50002,
     cast(value, context) { check(context.index < 128); return value; },
   });
   check(header && header.every(id) && new Set(header).size === header.length && records.length && records.length <= 50000);
+  return { header, records };
+}
+
+function read(bytes: Uint8Array, map: Mapping) {
+  const { header, records } = bankTable(bytes);
   const names = Object.values(map.columns);
   const required = ["account","date","debit","credit","reference","event"];
   const allowed = [...required,"balance","shared","original","peer","currency"];
@@ -188,7 +192,7 @@ function statement(account: Account, entries: Entry[], unknown: boolean, running
     arithmetic_ok: !issues.size, lines: entries.map(e => e.line) };
 }
 
-function prepare(bytes: Buffer, map: Mapping) {
+function prepare(bytes: Uint8Array, map: Mapping) {
   check(Object.keys(map).every(k => ["space_id","source_platform","month","currency","columns","accounts","events","evidence"].includes(k)));
   check(id(map.space_id) && /^[\w-]{1,128}$/.test(map.space_id) && id(map.source_platform) &&
     map.source_platform.length <= 64 && map.currency === "CNY" && validDate(map.month + "-01"));
@@ -211,7 +215,7 @@ function prepare(bytes: Buffer, map: Mapping) {
   const grouped = index(entries, e => e.account?.source_account_id ?? "");
   const balances = accounts.map(a => statement(a, grouped.get(a.source_account_id) ?? [], grouped.has(""), !!map.columns.balance));
   const rows = entries.filter(e => !e.review.length && e.disposition === "new").map(e => e.row);
-  const hash = createHash("sha256").update(bytes).digest("hex");
+  const hash = sha(bytes);
   const summary = { space_id: map.space_id, source_platform: map.source_platform, month: map.month, currency: map.currency,
     source_file_sha256: hash, balances, total: entries.length, proposed: rows.length,
     linked: entries.filter(e => e.disposition === "linked").length,
@@ -232,12 +236,12 @@ function prepare(bytes: Buffer, map: Mapping) {
   return { summary, entries, plan: { metadata, request_hash, key, bodies, confirmation: digest("local-draft", key) } };
 }
 
-export function preview(bytes: Buffer, map: Mapping) {
+export function preview(bytes: Uint8Array, map: Mapping) {
   const { summary, entries, plan } = prepare(bytes, map);
   return { summary, entries, confirmation: plan?.confirmation, request_hash: plan?.request_hash };
 }
 
-export function draft(bytes: Buffer, map: Mapping, confirmation: string) {
+export function draft(bytes: Uint8Array, map: Mapping, confirmation: string) {
   const { summary, entries, plan } = prepare(bytes, map);
   if (!plan || plan.confirmation !== confirmation) throw new Error("请重新核对本地预览");
   const { metadata, request_hash, key, bodies } = plan;
@@ -245,7 +249,7 @@ export function draft(bytes: Buffer, map: Mapping, confirmation: string) {
 }
 
 // Rebuild from the original bytes for each upload. Never trust an editable local draft.
-function uploadPlan(bytes: Buffer, map: Mapping, origin: string) {
+export function uploadPlan(bytes: Uint8Array, map: Mapping, origin: string) {
   const destination = target(origin, map.space_id);
   const { summary, entries, plan } = prepare(bytes, map);
   if (!plan) return { destination, summary, entries };
@@ -264,14 +268,14 @@ function uploadPlan(bytes: Buffer, map: Mapping, origin: string) {
   return { destination, summary, entries, upload: { bodies, metadata, key, request_hash, confirmation: digest("upload", key) } };
 }
 
-export function uploadPreview(bytes: Buffer, map: Mapping, origin: string) {
+export function uploadPreview(bytes: Uint8Array, map: Mapping, origin: string) {
   const { upload, ...view } = uploadPlan(bytes, map, origin);
   return { ...view, request_hash: upload?.request_hash, upload_confirmation: upload?.confirmation };
 }
 
-export async function uploadBank(bytes: Buffer, map: Mapping, origin: string, confirmation: string, pat: string, send = fetch) {
+export async function uploadBank(bytes: Uint8Array, map: Mapping, origin: string, confirmation: string, pat: string, send = fetch) {
   const { upload } = uploadPlan(bytes, map, origin);
   if (!upload || upload.confirmation !== confirmation) throw new Error("请重新核对本站点与空间的本批上传预览");
-  if (!pat.trim()) throw new ImportError("请提供该批专用的 LEDGER_DRAFT_PAT");
-  return client(origin, map.space_id, pat, send).uploadDraft(upload, undefined, () => {}).catch(uploadFailure);
+  if (!pat.trim()) throw new ImportError("请提供本批草稿授权");
+  return client(origin, map.space_id, pat, send).uploadDraft(upload, bytes, undefined, () => {}).catch(uploadFailure);
 }

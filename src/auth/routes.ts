@@ -3,10 +3,9 @@ import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { getCookie, setCookie } from "hono/cookie";
 import type { AppDeps, LedgerEnv } from "../env";
-import { hashToken, randomToken, secretsMatch, TOKEN_PATTERN } from "./crypto";
-import { OAUTH_PROVIDERS } from "./external-oauth";
-import type { OAuthProvider } from "./external-oauth";
-import { AuthError, Identity, LOGIN_LIFETIME, SESSION_LIFETIME } from "./identity";
+import { hashToken, secretsMatch, TOKEN_PATTERN } from "./crypto";
+import { bootstrapInviteCode, LocalAuth } from "./local";
+import { AuthError, Identity, SESSION_LIFETIME } from "./identity";
 import type { WebSession } from "./identity";
 import { PersonalAccessTokens, type Principal } from "./pat";
 import { Spaces } from "./spaces";
@@ -33,12 +32,12 @@ export async function verifyCsrf(c: WebContext, session: WebSession) {
   }
 }
 
-function cookieName(c: WebContext, kind: "login" | "session"): string {
+function cookieName(c: WebContext, kind: "session"): string {
   const prefix = new URL(c.req.url).protocol === "https:" ? "__Host-" : "";
   return prefix + "ledger_" + kind;
 }
 
-function readCookie(c: WebContext, kind: "login" | "session"): string | undefined {
+function readCookie(c: WebContext, kind: "session"): string | undefined {
   const value = getCookie(c, cookieName(c, kind));
   return value && TOKEN_PATTERN.test(value) ? value : undefined;
 }
@@ -48,7 +47,7 @@ export async function readWebSession(c: WebContext, identity: Identity): Promise
   return token ? identity.session(token) : null;
 }
 
-function writeCookie(c: WebContext, kind: "login" | "session", value: string, maxAge: number) {
+function writeCookie(c: WebContext, kind: "session", value: string, maxAge: number) {
   setCookie(c, cookieName(c, kind), value, {
     httpOnly: true,
     sameSite: "Lax",
@@ -67,16 +66,7 @@ export async function input(c: WebContext): Promise<Record<string, unknown>> {
   return body as Record<string, unknown>;
 }
 
-function oauthProvider(value: unknown): OAuthProvider {
-  if (value !== "github" && value !== "google") throw new AuthError(404, "unknown_oauth_provider");
-  return value;
-}
-
-function callbackUri(origin: string, provider: OAuthProvider): string {
-  return origin + "/oauth/external/" + provider + "/callback";
-}
-
-export function registerIdentityRoutes(app: Hono<WebEnv>, { clock, externalOAuth }: AppDeps) {
+export function registerIdentityRoutes(app: Hono<WebEnv>, { clock }: AppDeps) {
   const identity = (c: WebContext) => new Identity(c.env.DB, clock);
   const spaces = (c: WebContext) => new Spaces(c.env.DB, clock, c.get("session"));
   const tokens = (c: WebContext) => new PersonalAccessTokens(c.env.DB, clock, c.get("session"));
@@ -85,19 +75,19 @@ export function registerIdentityRoutes(app: Hono<WebEnv>, { clock, externalOAuth
     c.header("Cache-Control", "no-store");
     await next();
   });
-  app.use("/oauth/external/*", async (c, next) => {
-    c.header("Cache-Control", "no-store");
-    c.header("Referrer-Policy", "no-referrer");
-    await next();
-  });
   const apiLimit = (maxSize: number) => bodyLimit({
     maxSize,
     onError: (c) => c.json({ error: "request_too_large" }, 413),
   });
   const defaultLimit = apiLimit(8192);
   const importLimit = apiLimit(512 * 1024);
-  app.use("/api/*", (c, next) =>
-    (c.req.path.startsWith("/api/imports/") ? importLimit : defaultLimit)(c, next));
+  const originalLimit = apiLimit(32 * 1024 * 1024);
+  app.use("/api/*", (c, next) => {
+    const imports = c.req.path.startsWith("/api/imports/") ||
+      /^\/api\/spaces\/[^/]+\/import-batches(?:\/|$)/.test(c.req.path);
+    if (!imports) return defaultLimit(c, next);
+    return (c.req.method === "PUT" && c.req.path.endsWith("/original") ? originalLimit : importLimit)(c, next);
+  });
 
   registerDayRead(app, clock);
   for (const path of ["/api/web/*", "/api/admin/*", "/api/spaces/*", "/api/tokens/*"]) {
@@ -125,86 +115,40 @@ export function registerIdentityRoutes(app: Hono<WebEnv>, { clock, externalOAuth
     const initialized = await identity(c).initialized();
     return c.json({
       initialized,
-      bootstrap_available: !initialized && Boolean(c.env.BOOTSTRAP_SECRET),
-      providers: OAUTH_PROVIDERS.filter((provider) => externalOAuth.supports(c.env, provider)),
+      bootstrap_available: !initialized && (bootstrapInviteCode(c.env)?.trim().length ?? 0) >= 32,
     });
   });
 
-  const start = (bootstrap: boolean) => async (c: WebContext) => {
-    if (c.req.header("Authorization")) throw new AuthError(403, "credential_not_allowed");
-    verifySameOriginWrite(c);
-    const auth = identity(c);
-    const sessionToken = readCookie(c, "session");
-    const session = sessionToken ? await auth.session(sessionToken) : null;
-    if (session) await verifyCsrf(c, session);
-    const body = await input(c);
-    if (bootstrap) {
-      const secret = c.env.BOOTSTRAP_SECRET;
-      if (!secret || typeof body.secret !== "string" || !await secretsMatch(secret, body.secret)) {
-        throw new AuthError(403, "invalid_bootstrap_secret");
+  for (const action of ["bootstrap", "login"]) {
+    app.post("/api/auth/" + action, async c => {
+      const url = new URL(c.req.url);
+      if (url.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
+        throw new AuthError(403, "invalid_origin");
       }
-      if (await auth.initialized()) throw new AuthError(409, "bootstrap_closed");
-    } else if (!await auth.initialized()) {
-      throw new AuthError(403, "bootstrap_required");
-    }
-    const provider = oauthProvider(body.provider);
-    if (!externalOAuth.supports(c.env, provider)) throw new AuthError(403, "oauth_provider_disabled");
-
-    const inviteCode = bootstrap ? null : body.invite_code ?? null;
-    if (inviteCode !== null && (typeof inviteCode !== "string" || !TOKEN_PATTERN.test(inviteCode))) {
-      throw new AuthError(400, "invalid_invite_code");
-    }
-
-    const state = randomToken();
-    const binding = randomToken();
-    const verifier = randomToken();
-    const nonce = provider === "google" ? randomToken() : null;
-    const authorization_url = externalOAuth.authorizationUrl(c.env, {
-      provider, redirectUri: callbackUri(c.env.PUBLIC_ORIGIN!, provider),
-      state, nonce, codeChallenge: await hashToken(verifier),
-    });
-    await auth.storeLogin({ provider, state, binding, nonce, verifier, bootstrap, inviteCode });
-    writeCookie(c, "login", binding, LOGIN_LIFETIME);
-    return c.json({ authorization_url });
-  };
-
-  app.post("/api/auth/bootstrap", start(true));
-  app.post("/api/auth/login", start(false));
-  app.get("/oauth/external/:provider/callback", async (c) => {
-    if (c.req.raw.method !== "GET") return c.body(null, 405, { Allow: "GET" });
-    try {
-      verifyRequestOrigin(c);
-      const provider = oauthProvider(c.req.param("provider"));
-      if (!externalOAuth.supports(c.env, provider)) throw new AuthError(403, "oauth_provider_disabled");
-      const state = c.req.query("state");
-      const binding = readCookie(c, "login");
-      if (!state || !TOKEN_PATTERN.test(state) || !binding) throw new AuthError(400, "invalid_oauth_state");
-
-      const auth = identity(c);
-      const pending = await auth.consumeLogin(provider, state, binding);
-      if (pending.bootstrap && !c.env.BOOTSTRAP_SECRET) throw new AuthError(403, "bootstrap_disabled");
-      const code = c.req.query("code");
-      if (!code || code.length > 4096 || c.req.query("error")) throw new AuthError(400, "oauth_login_cancelled");
-
-      const externalIdentity = await externalOAuth.exchange(c.env, {
-        provider, code, codeVerifier: pending.pkce_verifier, redirectUri: callbackUri(c.env.PUBLIC_ORIGIN!, provider),
-      }).catch(() => { throw new AuthError(502, "oauth_provider_error"); });
-      const token = await auth.completeLogin(provider, externalIdentity, pending, readCookie(c, "session"));
-      writeCookie(c, "login", "", 0);
+      if (c.req.header("Authorization")) throw new AuthError(403, "credential_not_allowed");
+      verifySameOriginWrite(c);
+      const session = await readWebSession(c, identity(c));
+      if (session) await verifyCsrf(c, session);
+      const token = await new LocalAuth(c.env, clock).login(await input(c), action === "bootstrap", readCookie(c, "session"));
       writeCookie(c, "session", token, SESSION_LIFETIME);
-      return c.redirect("/", 303);
-    } catch (error) {
-      if (error instanceof AuthError && c.req.header("Accept")?.includes("text/html")) {
-        return c.redirect("/?login_error=" + encodeURIComponent(error.code), 303);
-      }
-      throw error;
-    }
+      return c.json({ ok: true });
+    });
+  }
+
+  app.post("/api/web/totp/:action", async c => {
+    const action = c.req.param("action");
+    const result = await new LocalAuth(c.env, clock).configure(c.get("session"), action, await input(c));
+    if (action === "disable") writeCookie(c, "session", "", 0);
+    if (result.token) writeCookie(c, "session", result.token, SESSION_LIFETIME);
+    return c.json(result.payload);
   });
 
   const whoAmI = async (c: WebContext) => {
     const { user, csrfToken } = c.get("session");
     const available = await spaces(c).list();
     return c.json({
+      totp_enabled: Boolean(await c.env.DB.prepare("SELECT 1 FROM local_credentials WHERE user_id=? AND last_step IS NOT NULL")
+        .bind(user.id).first()),
       user: { id: user.id, display_name: user.display_name, is_admin: user.is_admin === 1 },
       default_space_id: available.find((space) => space.id === user.default_space_id)?.id
         ?? available.find((space) => space.kind === "personal")?.id ?? null,

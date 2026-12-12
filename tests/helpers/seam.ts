@@ -1,5 +1,4 @@
 import { env } from "cloudflare:workers";
-import type { ExternalOAuthPort } from "../../src/auth/external-oauth";
 import { createApp } from "../../src/app";
 import type { LedgerEnv } from "../../src/env";
 import { FakeClock } from "../../src/platform/clock";
@@ -19,7 +18,6 @@ export interface CreateTestSeamOptions {
   readonly initialTime?: Date | number | string;
   readonly applyMigrations?: boolean;
   readonly upToPrefix?: string;
-  readonly externalOAuth?: ExternalOAuthPort;
   readonly objectStorage?: ObjectStoragePort;
   readonly envOverrides?: Partial<LedgerEnv>;
 }
@@ -34,6 +32,7 @@ export async function createTestSeam(options: CreateTestSeamOptions = {}): Promi
   const clock = new FakeClock(options.initialTime ?? "2026-06-15T16:30:00.000Z");
   const testEnv: LedgerEnv = {
     DB: env.DB,
+    ...(env.IMPORT_ORIGINALS ? { IMPORT_ORIGINALS: env.IMPORT_ORIGINALS } : {}),
     ...(env.ASSETS ? { ASSETS: env.ASSETS } : {}),
     ...(env.PUBLIC_ORIGIN ? { PUBLIC_ORIGIN: env.PUBLIC_ORIGIN } : {}),
     ...options.envOverrides,
@@ -50,9 +49,14 @@ export async function createTestSeam(options: CreateTestSeamOptions = {}): Promi
     );
   }
 
+  // Historical ledger fixtures still need the independent login tables.
+  if (options.upToPrefix && options.upToPrefix >= "0002" &&
+      (options.envOverrides?.BOOTSTRAP_INVITE_CODE || options.envOverrides?.BOOTSTRAP_SECRET)) {
+    await applyMigrations(testEnv.DB, migrations.filter(m => m.name.startsWith("0022_")));
+  }
+
   const app = createApp({
     clock,
-    ...(options.externalOAuth ? { externalOAuth: options.externalOAuth } : {}),
     ...(options.objectStorage ? { objectStorage: options.objectStorage } : {}),
   });
 

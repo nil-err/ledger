@@ -26,7 +26,7 @@ const files = checkout
   ? execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
     { encoding: "utf8" }).split("\0")
   : archiveFiles();
-const privateFile = /^(?:\.env(?:\..*)?|\.dev\.vars(?:\..*)?|wrangler\.(?:local\..+|jsonc?|toml)|.*\.(?:(?:sqlite3?|db)(?:-wal|-shm)?|csv|xlsx?|zip|pem|key|sql\.gz))$/i;
+const privateFile = /^(?:\.env(?:\..*)?|\.dev\.vars(?:\..*)?|wrangler\.(?:local\..+|jsonc?|toml)|.*\.(?:(?:sqlite3?|db)(?:-wal|-shm)?|csv|xlsx?|zip|pem|key|sql\.gz))$/is;
 check(!files.some(path => {
   const name = path.split("/").at(-1);
   return (/\.sql$/i.test(name) && !path.startsWith("migrations/")) ||
@@ -38,13 +38,17 @@ const parsed = ts.parseConfigFileTextToJson(file, readFileSync(file, "utf8"));
 if (parsed.error || !parsed.config) throw Error("请检查 Wrangler JSONC 语法。");
 const { assets, d1_databases, vars = {}, main, name } = parsed.config;
 const db = Array.isArray(d1_databases) && d1_databases.find(binding => binding.binding === "DB");
+check(parsed.config.compatibility_flags?.includes("nodejs_compat"), "请启用 nodejs_compat。");
 check(main === "src/index.ts" && assets?.binding === "ASSETS" && assets.directory === "./dist/client",
   "检查 Worker 入口、ASSETS 与 Web 构建目录。");
 check(["/healthz", "/api/*", "/mcp", "/oauth/*", "/.well-known/*", "/upload"]
   .every(path => assets?.run_worker_first?.includes(path)), "检查 assets.run_worker_first 路由。");
 check(db && db.migrations_dir === "migrations" && db.database_name, "检查 DB 绑定与迁移目录。");
-check(!Object.keys(vars).some(key => /SECRET|PASSWORD|TOKEN|ACCESS_KEY|PRIVATE_KEY/i.test(key)),
+check(!Object.keys(vars).some(key => /SECRET|PASSWORD|TOKEN|ACCESS_KEY|PRIVATE_KEY|TOTP_KEY|BOOTSTRAP_INVITE_CODE/i.test(key)),
   "vars 中有敏感字段，请使用 Worker secrets。");
+const originals = parsed.config.r2_buckets?.find(item => item.binding === "IMPORT_ORIGINALS");
+check(originals?.bucket_name && (deployment ? originals.bucket_name !== "ledger-imports-example" :
+  originals.bucket_name === "ledger-imports-example"), "检查私有账单桶 IMPORT_ORIGINALS 与示例名称。");
 const placeholder = "00000000-0000-0000-0000-000000000000";
 if (deployment) {
   const url = URL.parse(vars.PUBLIC_ORIGIN);
@@ -53,7 +57,6 @@ if (deployment) {
   check(name && name !== "ledger-example" && db?.database_name !== "ledger-db-example" &&
     db?.database_id !== placeholder && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(db?.database_id),
     "替换 Worker 名称、D1 名称与数据库 ID。");
-  check([vars.OAUTH_GOOGLE_ENABLED, vars.OAUTH_GITHUB_ENABLED].includes("true"), "至少开启一个登录提供方。");
   check(!vars.R2_S3_ENDPOINT?.includes("0".repeat(32)) && vars.R2_BUCKET_NAME !== "ledger-attachments-example",
     "替换 R2 示例配置，或在不用附件时移除这两项。");
 } else {

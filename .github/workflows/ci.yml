@@ -28,7 +28,7 @@ jobs:
           set -euo pipefail
           forbidden=$(
             git ls-files \
-              | grep -E '(^|/)(\.env($|\..+)|\.dev\.vars($|\..+)|wrangler\.(jsonc|json|toml)|wrangler\.local\..+|.*\.(csv|xlsx|xls|db|sqlite|sqlite3|pem|key))$' \
+              | grep -E '(^|/)(\.env($|\..+)|\.dev\.vars($|\..+)|wrangler\.(jsonc|json|toml)|wrangler\.local\..+|.*\.(csv|xlsx|xls|zip|db|sqlite|sqlite3|pem|key))$' \
               | grep -Ev '(^|/)(\.env\.example|\.dev\.vars\.example)$' \
               || true
           )
@@ -57,5 +57,5 @@ jobs:
       - name: Build
         run: pnpm build
 
-      - name: Test (real local D1 binding)
+      - name: Test (local D1, R2, statement parsers and API)
         run: pnpm test

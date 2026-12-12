@@ -1,15 +1,15 @@
-// Run via tests/first-release.sh. Only the external OAuth provider is substituted.
+// Run via tests/first-release.sh.
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { timingSafeEqual, randomUUID } from "node:crypto";
-import { writeFileSync, readFileSync, mkdtempSync, rmSync } from "node:fs";
+import { readFileSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:https";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
+import office from "officecrypto-tool";
 import { build, createServer as vite } from "vite";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
-import { ali, csv, wx, xlsx } from "../cli/fixtures.ts";
+import { ali, csv, wx, xlsx } from "../statements/fixtures.ts";
 
 assert.deepEqual(Object.keys(networkInterfaces()), ["lo"]);
 const { chromium } = await import(process.env.PLAYWRIGHT_CORE || "playwright-core");
@@ -34,15 +34,15 @@ try {
   const { createApp } = await load("/src/app.ts");
   const { applyMigrations } = await load("/src/platform/d1.ts");
   const { loadMigrationFilesFromDir } = await load("/tests/helpers/migrations-loader.ts");
-  const { FakeExternalOAuth } = await load("/tests/helpers/fake-external-oauth.ts");
   Object.assign(crypto.subtle, { timingSafeEqual: (a,b) => timingSafeEqual(new Uint8Array(a), new Uint8Array(b)) });
-  mf = new Miniflare({ ...convertV4MiniflareOptions({ modules: true, cf: false, d1Databases: ["DB"],
+  mf = new Miniflare({ ...convertV4MiniflareOptions({ modules: true, cf: false, d1Databases: ["DB"], r2Buckets: ["IMPORT_ORIGINALS"],
     compatibilityDate: "2026-12-01", script: "export default {fetch(){return Response.error()}}" }),
     cf: false, telemetry: { enabled: false }, resourcePersistencePath: file("db") });
+  const IMPORT_ORIGINALS = await mf.getR2Bucket("IMPORT_ORIGINALS");
   const DB = await mf.getD1Database("DB");
-  assert.equal((await applyMigrations(DB, await loadMigrationFilesFromDir("migrations"))).applied.length, 16);
-  const idp = new FakeExternalOAuth();
-  const app = createApp({ externalOAuth: idp });
+  assert.equal((await applyMigrations(DB, await loadMigrationFilesFromDir("migrations"))).applied.length, 18);
+  const app = createApp();
+  const accountPassword = randomUUID();
   const secret = randomUUID();
   let origin;
   const requests = [];
@@ -59,11 +59,11 @@ try {
     const chunks = [];
     for await (const data of req) chunks.push(data);
     const response = await app.fetch(new Request(url, { method: req.method, headers: req.headers,
-      body: chunks.length ? Buffer.concat(chunks) : undefined }), { DB, PUBLIC_ORIGIN: origin, BOOTSTRAP_SECRET: secret });
+      body: chunks.length ? Buffer.concat(chunks) : undefined }), { DB, IMPORT_ORIGINALS, PUBLIC_ORIGIN: origin, BOOTSTRAP_INVITE_CODE: secret });
     requests.push([req.method, url.pathname, response.status]);
-    if (dropCreateReply && req.method === "POST" && url.pathname === "/api/imports/batches") {
+    if (dropCreateReply && req.method === "POST" && url.pathname.endsWith("/import-batches")) {
       dropCreateReply = false;
-      return res.destroy();
+      return res.writeHead(503).end();
     }
     res.writeHead(response.status, { ...Object.fromEntries(response.headers), "set-cookie": response.headers.getSetCookie() });
     res.end(Buffer.from(await response.arrayBuffer()));
@@ -78,12 +78,17 @@ try {
     await page.route("**/*", route => {
       const url = new URL(route.request().url());
       if (url.origin === origin) return route.continue();
-      if (url.origin !== "https://idp.example.com") return route.abort();
-      return route.fulfill({ status: 302, headers: { Location: idp.authorize(url.href, subject).href } });
+      return route.abort();
     });
     await page.goto(origin);
-    await page.locator(invite ? "[name=invite_code]" : "[name=secret]").fill(invite || secret);
-    await button(page, invite ? "继续登录" : "初始化并登录").click();
+    if (invite) {
+      await button(page, "使用邀请码注册").click();
+    }
+    await page.locator("[name=invite_code]").fill(invite ?? secret);
+    await page.locator("[name=username]").fill(subject);
+    await page.locator("[name=password]").fill(accountPassword);
+    await page.locator("[name=confirmation]").fill(accountPassword);
+    await button(page, invite ? "注册并登录" : "创建并进入账本").click();
     await button(page,"设置").click();
     await page.locator("[name=scope_mode]").waitFor();
     return page;
@@ -116,13 +121,8 @@ try {
   assert.ok(await cashRow.getByLabel("账户 ID").evaluate(el =>
     el.selectionStart === 0 && el.selectionEnd === el.value.length));
   await p.evaluate(() => { delete navigator.clipboard; });
-  async function selectedSpace(page) {
-    await page.locator("[name=scope_mode]").selectOption("draft");
-    const label = await page.locator("label").filter({ has: page.locator("[name=request_hash]") }).textContent();
-    return label.match(/空间 ([\w-]+) ·/)[1];
-  }
+  const selectedSpace = async page => page.evaluate(async () => (await (await fetch("/api/web/me")).json()).default_space_id);
   const space = await selectedSpace(p);
-  await p.getByText("空间 " + space + " · 填入本次预览").waitFor();
   assert.ok(space && card);
   await click("生成邀请码");
   const other = await login("demo-guest", await field("new_code").inputValue());
@@ -140,56 +140,75 @@ try {
   },monthly);
   const row = [...ali];
   row[7] = "卡甲";
-  writeFileSync(file("wallet.csv"), csv(row));
-  writeFileSync(file("map.json"), JSON.stringify({ source_account_id: "demo_wallet" }));
-  const wallet = [file("wallet.csv"), "--map", file("map.json"), "--origin", origin, "--space", space];
-  async function cli(args, pat, bank = false) {
-    const { stdout } = await promisify(execFile)(process.execPath, [bank ? "cli/bank/import.ts" : "cli/import.ts", ...args],
-      { env: { NODE_EXTRA_CA_CERTS: cert, ...(pat ? { LEDGER_DRAFT_PAT: pat } : {}) } });
-    return JSON.parse(bank ? stdout : stdout.trim().split("\n").at(-1));
+  const detail = p.locator("section.panel").filter({ has: p.getByRole("link",{ name:"下载原件" }) });
+  const submit = "确认上传原件和草稿";
+  const label = name => p.getByLabel(name,{exact:true});
+  async function selectFile(name, buffer, source, password, config) {
+    await click("导入审核");
+    await label("账单类型").selectOption(source ? "wallet" : "bank");
+    await label("账单文件").setInputFiles({name, mimeType:"application/octet-stream",buffer});
+    if (config) {
+      const mapping = label("复用已有映射 JSON（可选）");
+      assert.equal(await mapping.isVisible(),false);
+      await p.getByText("高级：复用已有映射 JSON（可选）",{exact:true}).click();
+      assert.equal(await mapping.isVisible(),true);
+      await mapping.setInputFiles({
+        name:"map.json", mimeType:"application/json", buffer:Buffer.from(JSON.stringify(config)),
+      });
+    }
+    if (password) await label("工作簿密码（可选）").fill(password);
+    await click("读取文件");
+    if (source && !config) await label("来源账户别名").fill(source);
+    assert.equal(await label("工作簿密码（可选）").inputValue(),"");
   }
-  async function grant(plan) {
-    assert.ok(plan.request_hash && plan.upload_confirmation);
-    await click("设置");
-    await field("scope_mode").selectOption("draft");
-    await p.locator("form").filter({ has: field("scope_mode") }).locator("[name=name]").fill("demo");
-    await field("request_hash").fill(plan.request_hash);
-    await click("创建令牌");
-    return field("new_pat").inputValue();
+  async function upload(buffer, lost = false, previewHeading) {
+    const before = requests.length;
+    await click("预览映射");
+    await button(p,submit).waitFor();
+    assert.equal(requests.length,before);
+    if (previewHeading) await p.getByRole("heading", { name: previewHeading }).waitFor();
+    if (await label("账单类型").inputValue() === "bank") {
+      await p.getByText(/差额 0\.00 元/).waitFor();
+    }
+    if (lost) {
+      dropCreateReply = true;
+      await click(submit);
+      await p.getByText(/请核验批次/).waitFor();
+      assert.equal(dropCreateReply,false);
+    }
+    await click(submit);
+    await p.getByText(/草稿已上传|原批次已提交/).waitFor();
+    await detail.getByRole("link").waitFor();
+    const path = await detail.getByRole("link").getAttribute("href");
+    const response = await p.request.get(origin + path);
+    assert.equal(response.status(),200);
+    assert.ok((await response.body()).equals(buffer));
+    assert.equal((await other.request.get(origin + path)).status(),403);
+    const id = path.split("/").at(-2);
+    return (await read(p,base + "/import-batches/" + id)).data;
   }
   async function lookup(page, id) {
-    await page.getByLabel("批次 ID").fill(id);
+    const summary = page.getByText("按批次编号查找（高级）", { exact: true });
+    if (!await summary.locator("..").evaluate(el => el.open)) {
+      await summary.click();
+    }
+    await page.getByLabel("批次编号").fill(id);
     await button(page,"查看批次").click();
-    return page.locator("section.panel").filter({ has: page.getByRole("heading", { level: 3 }) })
-      .filter({ hasNotText: "导入批次" }).filter({ hasText: id });
   }
   async function commit(batch) {
-    await click("导入审核");
-    const detail = await lookup(p, batch.id);
+    await detail.getByRole("heading", { name: batch.filename, exact: true }).waitFor();
     await detail.getByText(/草稿 · 总行/).waitFor();
-    await detail.getByText(batch.row_count ? /分 CNY ·/ : "暂无符合筛选的账单行。").first().waitFor();
+    await detail.getByText(batch.row_count ? /\d+\.\d{2} CNY ·/ : "暂无符合筛选的账单行。").first().waitFor();
     await button(detail,"确认提交").click();
     await detail.getByText(/已提交 · 总行/).waitFor();
     await button(detail,"确认提交").waitFor({state:"detached"});
   }
-  step("Alipay offline preview + Web grant + CLI draft");
-  const initialRequests = requests.length;
-  const plan = await cli(["preview",...wallet]);
-  assert.equal(requests.length,initialRequests);
-  assert.equal(plan.total,1);
-  assert.equal(plan.held,0);
-  const pat = await grant(plan);
-  const upload = ["upload",...wallet,"--confirm",plan.upload_confirmation];
-  const draft = await cli(upload,pat);
+  step("Alipay browser preview and interrupted draft");
+  await selectFile("wallet.csv",csv(row),"demo_wallet");
+  const draft = await upload(csv(row),true);
   assert.equal(draft.status,"draft");
   assert.equal((await preview()).total_net_expense_base_cents,0);
-  assert.equal((await cli(upload,pat)).id,draft.id);
-  const isolated = await browser.newContext({ ignoreHTTPSErrors:true });
-  const forbidden = await isolated.request.post(origin + "/api/imports/batches/" + draft.id + "/commit", {
-    headers: { Authorization: "Bearer " + pat }, data: { space_id: space }
-  });
-  assert.equal(forbidden.status(),403);
-  await isolated.close();
+  assert.equal(await p.locator(".ledger-row").count(),1);
   step("Web commit");
   await commit(draft);
   assert.equal((await preview()).total_net_expense_base_cents,120);
@@ -252,27 +271,17 @@ try {
     const snapshot = p.getByRole("heading",{name:"2026-05 · 已确认 v" + version + "（只读）"}).locator("..");
     await snapshot.getByText(version === 1 ? "有待核" : "无待核",{exact:true}).waitFor();
   }
-  step("Retry committed export with original CLI command");
-  const creates = () => requests.filter(([method,path]) => method === "POST" && path === "/api/imports/batches");
-  const attempts = creates().length;
-  const beforeRetry = requests.length;
-  const completed = await cli(upload,pat);
+  step("Retry committed export");
+  await selectFile("wallet.csv",csv(row),"demo_wallet");
+  const completed = await upload(csv(row));
   assert.equal(completed.id,draft.id);
   assert.equal(completed.status,"committed");
-  assert.match(completed.message,/已提交/);
-  assert.deepEqual(requests.slice(beforeRetry), [["POST","/api/imports/batches",201]]);
-  assert.equal(creates().length,attempts + 1);
-  assert.equal(creates().at(-1)[2],201);
-  dropCreateReply = true;
-  await assert.rejects(cli(upload,pat), /无法确认上传结果.*导入审核/);
-  assert.equal(dropCreateReply,false);
-  const replacement = await grant(plan);
-  await assert.rejects(cli(upload,replacement), /HTTP 409.*导入审核/);
-  assert.equal(creates().length,attempts + 3);
-  assert.equal(creates().at(-1)[2],409);
-  await click("导入审核");
-  await (await lookup(p,draft.id)).getByText(/已提交 · 总行/).waitFor();
+  assert.equal(await p.getByLabel("批次编号").isVisible(),false);
+  await click("wallet.csv");
+  await detail.getByText(/已提交 · 总行/).waitFor();
+  await p.locator(".ledger-row").getByText(/支付宝 · 已提交/).waitFor();
   assert.equal(await p.locator(".ledger-row").count(),1);
+  assert.ok(!(await p.locator(".ledger-row").innerText()).includes(draft.id));
   await lookup(p,"missing");
   await p.getByText(/当前空间未找到此批次/).waitFor();
   assert.equal(await p.getByText(/已提交 · 总行/).count(),1); // list only
@@ -282,53 +291,50 @@ try {
   await other.getByText(/当前空间未找到此批次/).waitFor();
   assert.equal(await button(other,"确认提交").count(),0);
   step("Replay identical event from a separate export");
-  writeFileSync(file("wallet.csv"),Buffer.concat([Buffer.from("demo "),csv(row)]));
-  const again = await cli(["preview",...wallet]);
-  assert.notEqual(again.request_hash,plan.request_hash);
-  const replay = ["upload",...wallet,"--confirm",again.upload_confirmation];
-  await assert.rejects(cli(replay,pat), /HTTP 409/);
-  assert.equal(creates().at(-1)[2],409);
-  const duplicate = await cli(replay,await grant(again));
+  const repeat = Buffer.concat([Buffer.from("demo "),csv(row)]);
+  await selectFile("wallet.csv",repeat,"demo_wallet",undefined,{source_account_id:"demo_wallet"});
+  const duplicate = await upload(repeat);
   assert.equal(duplicate.row_count,0);
   await commit(duplicate);
   assert.equal((await preview()).total_net_expense_base_cents,120);
-  step("Bank local preview + separate Web grant + CLI draft + Web commit");
-  writeFileSync(file("bank.csv"),"日,户,借,贷,余,号,类\n2026-06-02,A,2.00,,6.80,DEMO,购\n");
-  writeFileSync(file("bank.json"),JSON.stringify({
-    space_id:space, source_platform:"bank_demo", month:"2026-06", currency:"CNY",
-    columns:{ date:"日",account:"户",debit:"借",credit:"贷",balance:"余",reference:"号",event:"类" },
-    events:{"购":"expense"},accounts:{ A:{ source_account_id:"demo_bank",funding_account_id:card,
-      kind:"deposit", debit:"out", opening_cents:880,closing_cents:680 } }
-  }));
-  const bank = [file("bank.csv"),file("bank.json")];
-  const local = await cli(["preview",...bank],null,true);
-  assert.ok(local.confirmation);
-  const bankPlan = await cli(["upload-preview",...bank,origin],null,true);
-  const bankPat = await grant(bankPlan);
-  const bankUpload = ["upload",...bank,origin,bankPlan.upload_confirmation];
-  const bankDraft = await cli(bankUpload,bankPat,true);
+  step("Bank CSV mapping and Web commit");
+  const bank = Buffer.from("日,户,借,贷,余,号,类\n2026-06-02,A,2.00,,6.80,DEMO,购\n");
+  await selectFile("bank.csv",bank);
+  await label("银行名称").fill("bank_demo");
+  await label("账期").fill("2026-06");
+  for (const [name,value] of Object.entries({ 日期:"日",账户:"户",借方:"借",贷方:"贷",余额:"余",流水号:"号",交易类型:"类" }))
+    await label(name + "列").selectOption(value);
+  await label("来源账户别名").fill("demo_bank");
+  await label("对应银行卡").selectOption({label:"示例卡（CNY）"});
+  await label("期初（元）").fill("8.80");
+  await label("期末（元）").fill("6.80");
+  await label("交易类型 · 购").selectOption("expense");
+  const bankDraft = await upload(bank);
+  await p.locator(".ledger-row").getByText(/bank_demo · 草稿/).waitFor();
   assert.equal(bankDraft.row_count,1);
   await commit(bankDraft);
-  assert.equal((await cli(bankUpload,bankPat,true)).status,"committed");
   await month("2026-06");
   await p.getByText("CNY · 净支出 200 分 · 收入 0 分",{exact:true}).waitFor();
-  step("WeChat XLSX + separate Web grant + CLI draft + Web commit");
+  step("Encrypted WeChat XLSX and Web commit");
   const wechat = [...wx];
   wechat[0] = "46204.5"; // 2026-07-01
   wechat[1] = "商户消费";
   wechat[6] = "零钱";
   wechat[7] = "支付成功";
   wechat[9] = "demo_other_order";
-  writeFileSync(file("wechat.xlsx"),xlsx(wechat));
-  writeFileSync(file("wx.json"),JSON.stringify({source_account_id:"demo_wx", accounts:{"零钱":cash}}));
-  const args = [file("wechat.xlsx"),"--map",file("wx.json"),"--origin",origin,"--space",space];
-  const wxPlan = await cli(["preview",...args]);
-  assert.equal(wxPlan.total,1);
-  const wxDraft = await cli(["upload",...args,"--confirm",wxPlan.upload_confirmation],await grant(wxPlan));
+  const password = randomUUID();
+  const encrypted = office.encrypt(xlsx(wechat), {password});
+  let leaked = false;
+  p.on("request",req => { if (req.postDataBuffer()?.includes(password) || req.url().includes(password)) leaked = true; });
+  await selectFile("wechat.xlsx",encrypted,"demo_wx",password);
+  await label("资金账户 · 零钱").selectOption({label:"示例现金（CNY）"});
+  const wxDraft = await upload(encrypted, false, /wechat\.xlsx · \d+\.\d KB$/);
+  assert.equal(leaked,false);
+  await p.locator(".ledger-row").getByText(/微信 · 草稿/).waitFor();
   await commit(wxDraft);
   await month("2026-07");
   await p.getByText("CNY · 净支出 325 分 · 收入 0 分",{exact:true}).waitFor();
-  step("Cross-month refund via Alipay CLI and Web review");
+  step("Cross-month refund via Alipay CSV and Web review");
   const refund = [...row];
   refund[0] = "2026-08-02 12:00:00";
   refund[1] = "退款";
@@ -337,10 +343,9 @@ try {
   refund[8] = "退款成功";
   refund[9] = "demo_unknown_2";
   refund[10] = "demo_missing";
-  writeFileSync(file("wallet.csv"), csv(refund));
-  writeFileSync(file("map.json"), JSON.stringify({ source_account_id:"demo_wallet", accounts:{"卡甲":card} }));
-  const refundPlan = await cli(["preview",...wallet]);
-  const refundDraft = await cli(["upload",...wallet,"--confirm",refundPlan.upload_confirmation],await grant(refundPlan));
+  await selectFile("wallet.csv",csv(refund),"demo_wallet");
+  await label("资金账户 · 卡甲").selectOption({label:"示例卡（CNY）"});
+  const refundDraft = await upload(csv(refund));
   await commit(refundDraft);
   await month("2026-08");
   const net = cents => p.getByRole("heading",{name:/实时预览/}).locator("..").getByText("CNY · 净支出 " + cents + " 分 · 收入 0 分",{exact:true}).waitFor();
@@ -380,7 +385,9 @@ try {
   assert.deepEqual((await DB.prepare("PRAGMA foreign_key_check").all()).results,[]);
   step("Sign out, sign back in and read May history");
   await click("退出登录");
-  await click("继续登录");
+  await field("username").fill("demo-owner");
+  await field("password").fill(accountPassword);
+  await click("登录");
   await click("设置");
   assert.equal(await selectedSpace(p),space);
   assert.deepEqual((await read(p,monthly + "?version=2")).data,second);

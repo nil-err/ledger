@@ -1,16 +1,18 @@
-import { createHash } from "node:crypto";
+import { sha } from "./hash.ts";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { ImportError } from "./formats.ts";
 import type { prepare } from "./statement.ts";
 
 type Statement = Awaited<ReturnType<typeof prepare>>;
 type Metadata = {
   space_id: string; version: number;
-  chunk_count: number; ignored_count: number; needs_review_count: number; conflict_count: number;
+  summary_json: string; chunk_count: number; ignored_count: number; needs_review_count: number; conflict_count: number;
   id: string; status: string; row_count: number; processed_count: number;
   filename: string; source_file_sha256: string; source_platform: string; source_layer: string };
 
 export function chunks(rows: unknown[]) {
   const result: string[] = [];
+  const encoder = new TextEncoder();
   let group: string[] = [], size = 0;
   function flush() {
     if (group.length) result.push(`{"chunk_index":${result.length},"rows":[${group.join(",")}]}`);
@@ -19,7 +21,7 @@ export function chunks(rows: unknown[]) {
   }
   for (const row of rows) {
     const json = JSON.stringify(row);
-    const length = Buffer.byteLength(json) + 1;
+    const length = encoder.encode(json).length + 1;
     const limit = 512 * 1024 - 64; // reserve envelope and commas
     if (length > limit) throw new ImportError("单行超出分片限制");
     if (size + length > limit || group.length === 50) flush();
@@ -42,10 +44,10 @@ export function target(origin: string, space: string) {
 }
 
 export function digest(...parts: unknown[]) {
-  return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+  return sha(JSON.stringify(parts));
 }
 
-// Node runs the CLI directly, outside the Worker build. Match computeRequestHash
+// Match computeRequestHash
 // on the actual JSON wire values (including omitted optional fields).
 export function requestHash(value: unknown) {
   function canonical(item: unknown): string {
@@ -54,11 +56,14 @@ export function requestHash(value: unknown) {
     const record = item as Record<string, unknown>;
     return "{" + Object.keys(record).sort().map(k => JSON.stringify(k) + ":" + canonical(record[k])).join(",") + "}";
   }
-  return createHash("sha256").update(canonical(value)).digest("base64url");
+  return btoa(String.fromCharCode(...sha256(new TextEncoder().encode(canonical(value)))))
+    .replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
 }
 
-function draft(statement: Statement, origin: string, space: string, resume?: string) {
+export function draft(statement: Statement, origin: string, space: string, resume?: string) {
   const destination = target(origin, space);
+  if (!statement.rows.length || statement.review.some(row => row.held))
+    throw new ImportError("请先核对未确定的交易方向或流转账户");
   if (!statement.source || statement.rows.some(row => row.source_account_id !== statement.source))
     throw new ImportError("请在映射中明确来源账户 source_account_id");
   const bodies = chunks(statement.rows);
@@ -67,7 +72,7 @@ function draft(statement: Statement, origin: string, space: string, resume?: str
   const metadata = {
     space_id: space, source_platform: statement.platform as string, source_layer: "payer_channel",
     source_file_sha256: statement.hash, chunk_hashes,
-    filename: statement.platform + "-" + bodies.length + "-" + binding + (statement.platform === "wechat" ? ".xlsx" : ".csv"),
+    filename: statement.platform + "-" + bodies.length + "-" + binding + statement.extension,
   };
   const request_hash = requestHash(metadata);
   const key = digest("imports:draft", request_hash);
@@ -79,7 +84,7 @@ export function localPreview(statement: Statement, origin?: string, space?: stri
   const destination = origin === undefined && space === undefined && resume === undefined
     ? undefined : target(origin ?? "", space ?? "");
   const held = statement.review.filter(r => r.held).length;
-  const plan = destination && !held && statement.source ? draft(statement, destination.origin, destination.space, resume) : undefined;
+  const plan = destination && !held && statement.source && statement.rows.length ? draft(statement, destination.origin, destination.space, resume) : undefined;
   const counts = Object.fromEntries(Object.entries(Object.groupBy(statement.rows, row => row.direction))
     .map(([key, rows]) => [key, rows!.length]));
   return { platform: statement.platform, period: statement.period, destination, resume,
@@ -103,7 +108,7 @@ export function uploadFailure(error: unknown): never {
 
 export function client(origin: string, space: string, pat: string, send = fetch) {
   target(origin, space);
-  if (!pat) throw new ImportError("请提供 LEDGER_PAT");
+  if (!pat) throw new ImportError("请提供访问令牌");
   const base = origin + "/api/imports/batches";
   async function request<T = Metadata>(path: string, body?: string, key?: string) {
     const response = await send(base + path + "?space_id=" + encodeURIComponent(space), {
@@ -121,52 +126,29 @@ export function client(origin: string, space: string, pat: string, send = fetch)
     return batch;
   }
   async function upload(statement: Statement, resume: string | undefined, onBatch: (id: string) => void, confirm: string | undefined) {
-    if (!statement.rows.length || statement.review.some(entry => entry.held))
-      throw new ImportError("存在未确定的交易方向或流转账户，请先核对本地预览");
     const { bodies, key, metadata, confirmation } = draft(statement, origin, space, resume);
     if (confirm !== confirmation) throw new ImportError("上传确认不匹配，请重新预览并核对目标与内容");
-    return uploadDraft({ bodies, key, metadata }, resume, onBatch);
+    return uploadDraft({ bodies, key, metadata }, statement.original, resume, onBatch);
   }
   async function uploadDraft({ bodies, key, metadata }: Pick<ReturnType<typeof draft>, "bodies" | "key" | "metadata">,
-    resume: string | undefined, onBatch: (id: string) => void) {
-    if (metadata.space_id !== space) throw new ImportError("空间不匹配");
-    // imports:draft has no GET permission. Replay create with the same key to recover the batch.
-    const batch = await request("", JSON.stringify(metadata), key);
-    if (batch.space_id !== space) throw new ImportError("空间不匹配");
-    if ((resume !== undefined && batch.id !== resume) || batch.source_platform !== metadata.source_platform ||
-      batch.source_layer !== metadata.source_layer || batch.source_file_sha256 !== metadata.source_file_sha256 ||
-      batch.filename !== metadata.filename) throw new ImportError("原批次、文件或映射不匹配");
-    const id = identifier(batch.id);
-    if (batch.status === "committed") {
-      if (batch.chunk_count !== bodies.length || !Number.isSafeInteger(batch.row_count) ||
-        batch.row_count < 0 || batch.processed_count !== batch.row_count ||
-        batch.row_count > bodies.reduce((sum, body) => sum + JSON.parse(body).rows.length, 0))
-        throw new ImportError("无法确认原批次提交结果");
-      return { id, status: "committed", message: "原批次已提交，无需重复上传或提交。",
-        chunk_count: batch.chunk_count, row_count: batch.row_count };
-    }
-    if (batch.status === "rolled_back") throw new ImportError("原批次已撤销");
-    if (batch.status !== "draft") throw new ImportError("无法确认原批次是否已提交");
-    onBatch(id);
-    // Replay from zero. Acknowledgements can be lost and row_count excludes duplicates.
-    let accepted = 0;
-    for (const [index, body] of bodies.entries()) {
-      const ack = await request<{ batch_id: string; chunk_index: number; accepted_count: number }>(
-        "/" + batch.id + "/chunks", body);
-      if (ack.batch_id !== batch.id || ack.chunk_index !== index || !Number.isSafeInteger(ack.accepted_count) ||
-        ack.accepted_count < 0 || ack.accepted_count > 50) throw new ImportError("分片回执不匹配");
-      accepted += ack.accepted_count;
-    }
-    return { id: batch.id, status: "draft", chunk_count: bodies.length, row_count: accepted };
+    original: Uint8Array, resume: string | undefined, onBatch: (id: string) => void) {
+    return sendDraft(space, { bodies, key, metadata }, request, async id => {
+      const stored = await send(base + "/" + id + "/original?space_id=" + encodeURIComponent(space), {
+        method: "PUT", redirect: "error", signal: AbortSignal.timeout(60000),
+        headers: { Authorization: "Bearer " + pat, "Content-Type": "application/octet-stream" },
+        body: Uint8Array.from(original).buffer,
+      });
+      if (!stored.ok) throw new ImportError("原件上传失败 HTTP " + stored.status);
+    }, onBatch, resume);
   }
   async function finish(action: "commit" | "rollback", id: string, confirm: string | undefined) {
-    if (!confirm) throw new ImportError("请先查询 status 并确认操作");
+    if (!confirm) throw new ImportError("请先核对批次并确认操作");
     const batch = await preview(id);
     if (actionConfirmation(action, origin, space, batch) !== confirm)
       throw new ImportError("批次或操作已变化，请重新查询 status 并确认");
     if (action === "commit") {
-      const expected = /^(?:wechat|alipay)-(\d+)-[a-f0-9]{64}\.(?:xlsx|csv)$/.exec(batch.filename);
-      if (!expected || batch.chunk_count !== Number(expected[1])) throw new ImportError("无法确认分片完整，请先续传原批次");
+      const expected = JSON.parse(batch.summary_json).expected_chunks;
+      if (!expected || batch.chunk_count !== expected) throw new ImportError("无法确认分片完整，请先续传原批次");
     }
     const end = action === "commit" ? "committed" : "rolled_back";
     const active = action === "commit" ? "committing" : "rolling_back";
@@ -180,8 +162,38 @@ export function client(origin: string, space: string, pat: string, send = fetch)
   return { upload, uploadDraft, preview, finish };
 }
 
-export function summary(batch: Metadata) {
-  const { id, status, row_count, processed_count } = batch;
-  const { ignored_count, conflict_count, needs_review_count, chunk_count } = batch;
-  return { id, status, row_count, processed_count, chunk_count, ignored_count, conflict_count, needs_review_count };
+export type FilePlan = Pick<ReturnType<typeof draft>, "bodies" | "key" | "metadata">;
+export async function sendDraft(space: string, { bodies, key, metadata }: FilePlan,
+  request: <T = Metadata>(path: string, body: string, key?: string) => Promise<T>,
+  put: (id: string) => Promise<void>, onBatch: (id: string) => void, resume?: string) {
+  if (metadata.space_id !== space) throw new ImportError("空间不匹配");
+  // imports:draft has no GET permission. Replay create with the same key to recover the batch.
+  const batch = await request<Metadata>("", JSON.stringify(metadata), key);
+  if (batch.space_id !== space) throw new ImportError("空间不匹配");
+  if ((resume !== undefined && batch.id !== resume) || batch.source_platform !== metadata.source_platform ||
+    batch.source_layer !== metadata.source_layer || batch.source_file_sha256 !== metadata.source_file_sha256 ||
+    batch.filename !== metadata.filename) throw new ImportError("原批次、文件或映射不匹配");
+  const id = identifier(batch.id);
+  if (batch.status === "committed") {
+    if (batch.chunk_count !== bodies.length || !Number.isSafeInteger(batch.row_count) ||
+      batch.row_count < 0 || batch.processed_count !== batch.row_count ||
+      batch.row_count > bodies.reduce((sum, body) => sum + JSON.parse(body).rows.length, 0))
+      throw new ImportError("无法确认原批次提交结果");
+    return { id, status: "committed", message: "原批次已提交，无需重复上传或提交。",
+      chunk_count: batch.chunk_count, row_count: batch.row_count };
+  }
+  if (batch.status === "rolled_back") throw new ImportError("原批次已撤销");
+  if (batch.status !== "draft") throw new ImportError("无法确认原批次是否已提交");
+  onBatch(id);
+  await put(id);
+  // Replay from zero. Acknowledgements can be lost and row_count excludes duplicates.
+  let accepted = 0;
+  for (const [index, body] of bodies.entries()) {
+    const ack = await request<{ batch_id: string; chunk_index: number; accepted_count: number }>(
+      "/" + batch.id + "/chunks", body);
+    if (ack.batch_id !== batch.id || ack.chunk_index !== index || !Number.isSafeInteger(ack.accepted_count) ||
+      ack.accepted_count < 0 || ack.accepted_count > 50) throw new ImportError("分片回执不匹配");
+    accepted += ack.accepted_count;
+  }
+  return { id: batch.id, status: "draft", chunk_count: bodies.length, row_count: accepted };
 }

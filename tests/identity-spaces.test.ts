@@ -1,13 +1,12 @@
+import { createHmac } from "node:crypto";
 import { reset } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
-import type { OAuthProvider } from "../src/auth/external-oauth";
 import { isForeignKeysEnabled } from "../src/platform/d1";
-import { FakeExternalOAuth } from "./helpers/fake-external-oauth";
 import { createTestSeam } from "./helpers/seam";
 
 const ORIGIN = "https://ledger.example.com";
-const BOOTSTRAP = "demo-bootstrap-secret";
-const TABLES = ["system_state", "users", "user_identities", "spaces", "space_members",
+const BOOTSTRAP = crypto.randomUUID();
+const TABLES = ["system_state", "users", "local_credentials", "spaces", "space_members",
   "invite_code_redemptions", "web_sessions"] as const;
 
 interface BrowserSession {
@@ -18,13 +17,11 @@ interface BrowserSession {
 }
 interface Invite { id: string; code: string }
 
-async function testApp(options: { bootstrap?: boolean; origin?: string; oauth?: FakeExternalOAuth } = {}) {
-  const idp = options.oauth ?? new FakeExternalOAuth();
+async function testApp(options: { bootstrap?: boolean; origin?: string } = {}) {
   const origin = options.origin ?? ORIGIN;
   const seam = await createTestSeam({
     upToPrefix: "0002",
-    externalOAuth: idp,
-    envOverrides: { PUBLIC_ORIGIN: origin, ...(options.bootstrap === false ? {} : { BOOTSTRAP_SECRET: BOOTSTRAP }) },
+    envOverrides: { PUBLIC_ORIGIN: origin, ...(options.bootstrap === false ? {} : { BOOTSTRAP_INVITE_CODE: BOOTSTRAP }) },
   });
 
   function request(path: string | URL, method = "GET", body?: object, session?: BrowserSession,
@@ -49,23 +46,16 @@ async function testApp(options: { bootstrap?: boolean; origin?: string; oauth?: 
   }
 
   async function start(subject: string, opts: {
-    bootstrap?: boolean; invite?: string; provider?: OAuthProvider; nonce?: string; session?: BrowserSession;
+    bootstrap?: boolean; invite?: string; session?: BrowserSession;
   } = {}) {
-    const { bootstrap, invite, provider = "github", nonce, session } = opts;
-    const response = await request(bootstrap ? "/api/auth/bootstrap" : "/api/auth/login", "POST", {
-      provider, ...(bootstrap ? { secret: BOOTSTRAP } : {}), ...(invite ? { invite_code: invite } : {}),
-    }, session);
-    expect(response.status, await response.clone().text()).toBe(200);
-    const cookie = response.headers.get("Set-Cookie")!.split(";")[0]!;
-    const { authorization_url } = await response.json<{ authorization_url: string }>();
-    const url = idp.authorize(authorization_url, subject, nonce);
-    return { url, cookie, callback: () => request(url, "GET", undefined, undefined, {
-      cookie: session ? cookie + "; " + session.cookie : cookie,
-    }) };
+    const { bootstrap, invite, session } = opts;
+    return { submit: () => request(bootstrap ? "/api/auth/bootstrap" : "/api/auth/login", "POST", {
+      username: subject, password: "synthetic-password", invite_code: bootstrap ? BOOTSTRAP : invite,
+    }, session) };
   }
 
   async function sessionFrom(response: Response): Promise<BrowserSession> {
-    expect(response.status, await response.clone().text()).toBe(303);
+    expect(response.status, await response.clone().text()).toBe(200);
     const cookie = response.headers.getSetCookie().find((value) => value.includes("ledger_session="))!.split(";")[0]!;
     const me = await request("/api/web/me", "GET", undefined, undefined, { cookie });
     expect(me.status).toBe(200);
@@ -79,7 +69,7 @@ async function testApp(options: { bootstrap?: boolean; origin?: string; oauth?: 
   }
 
   async function login(subject: string, opts?: Parameters<typeof start>[1]) {
-    return sessionFrom(await (await start(subject, opts)).callback());
+    return sessionFrom(await (await start(subject, opts)).submit());
   }
 
   async function counts() {
@@ -108,15 +98,31 @@ async function testApp(options: { bootstrap?: boolean; origin?: string; oauth?: 
 
 afterEach(async () => { await reset(); });
 
-describe("T2 admin bootstrap and external OAuth", () => {
+describe("T2 admin bootstrap and local login", () => {
   it("rejects unconfigured and incorrect bootstrap before recording login state", async () => {
     const disabled = await testApp({ bootstrap: false });
-    expect((await disabled.request("/api/auth/bootstrap", "POST", { secret: BOOTSTRAP, provider: "github" })).status).toBe(403);
+    expect((await disabled.request("/api/auth/bootstrap", "POST", { invite_code: BOOTSTRAP })).status).toBe(403);
     const app = await testApp();
-    expect((await app.request("/api/auth/bootstrap", "POST", { secret: "different", provider: "github" })).status).toBe(403);
-    expect((await app.request("/api/auth/login", "POST", { provider: "github" })).status).toBe(403);
+    const body = { username: "new-admin", password: "synthetic-password", invite_code: "different" };
+    const invalid = await app.request("/api/auth/bootstrap", "POST", body);
+    expect(invalid.status).toBe(403);
+    expect(await invalid.json()).toMatchObject({ error: "invalid_bootstrap_invite_code" });
+    expect((await app.request("/api/auth/login", "POST", {  })).status).toBe(403);
     expect(await app.db.prepare("SELECT 1 FROM oauth_login_states").first()).toBeNull();
     expect(Object.values(await app.counts())).toEqual(Array(TABLES.length).fill(0));
+  });
+
+  it("closes bootstrap when a User already exists without a system state row", async () => {
+    const app = await testApp();
+    const now = new Date(app.clock.nowMs()).toISOString();
+    await app.db.prepare(`INSERT INTO users (id, display_name, created_at, updated_at)
+      VALUES ('demo-legacy', 'demo', ?, ?)`).bind(now, now).run();
+    expect(await (await app.request("/api/auth/options")).json())
+      .toMatchObject({ initialized: true, bootstrap_available: false });
+    const attempt = await (await app.start("new-admin", { bootstrap: true })).submit();
+    expect(attempt.status).toBe(409);
+    expect(await attempt.json()).toMatchObject({ error: "bootstrap_closed" });
+    expect(await app.counts()).toMatchObject({ users: 1, system_state: 0 });
   });
 
   it("applies the T1–T2 prefix with foreign keys and atomically bootstraps exactly one admin", async () => {
@@ -125,13 +131,13 @@ describe("T2 admin bootstrap and external OAuth", () => {
     expect(await isForeignKeysEnabled(app.db)).toBe(true);
     const [first, second] = await Promise.all([
       app.start("admin-first", { bootstrap: true }),
-      app.start("admin-second", { bootstrap: true, provider: "google" }),
+      app.start("admin-second", { bootstrap: true }),
     ]);
-    const responses = await Promise.all([first.callback(), second.callback()]);
-    expect(responses.map((response) => response.status).sort()).toEqual([303, 409]);
-    const winner = await app.sessionFrom(responses.find((response) => response.status === 303)!);
+    const responses = await Promise.all([first.submit(), second.submit()]);
+    expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
+    const winner = await app.sessionFrom(responses.find((response) => response.status === 200)!);
     expect(await app.counts()).toEqual({
-      system_state: 1, users: 1, user_identities: 1, spaces: 1, space_members: 1,
+      system_state: 1, users: 1, local_credentials: 1, spaces: 1, space_members: 1,
       invite_code_redemptions: 0, web_sessions: 1,
     });
     expect(await app.db.prepare("SELECT 1 FROM oauth_login_states").first()).toBeNull();
@@ -140,76 +146,73 @@ describe("T2 admin bootstrap and external OAuth", () => {
     expect(await app.db.prepare("SELECT role FROM space_members").first()).toEqual({ role: "owner" });
     expect(await app.db.prepare("PRAGMA foreign_key_check").all()).toMatchObject({ results: [] });
     await expect(app.db.prepare("UPDATE users SET default_space_id = 'missing-space'").run()).rejects.toThrow(/FOREIGN KEY/);
-    expect((await app.request("/api/auth/bootstrap", "POST", { secret: BOOTSTRAP, provider: "github" })).status).toBe(409);
+    expect((await app.request("/api/auth/bootstrap", "POST", { invite_code: BOOTSTRAP })).status).toBe(409);
   });
 
-  it("binds state to provider, browser and lifetime, and allows only one concurrent callback", async () => {
+  it("rejects retired callbacks, wrong credentials and excessive attempts", async () => {
     const app = await testApp();
-    const admin = await app.login("admin", { bootstrap: true });
-    const active = await app.start("admin");
-    const elsewhere = await app.start("admin");
-    expect((await app.request(active.url, "HEAD", undefined, undefined, { cookie: active.cookie })).status).toBe(405);
-    const wrongState = new URL(active.url);
-    wrongState.searchParams.set("state", elsewhere.url.searchParams.get("state")!);
-    const wrongProvider = new URL(active.url);
-    wrongProvider.pathname = "/oauth/external/google/callback";
-    for (const [url, cookie] of [[active.url, ""], [active.url, elsewhere.cookie], [wrongState, active.cookie],
-      [wrongProvider, active.cookie]] as const) {
-      expect((await app.request(url, "GET", undefined, undefined, { cookie })).status).toBe(400);
+    await app.login("admin", { bootstrap: true });
+    expect((await app.request("/oauth/external/github/callback")).status).toBe(404);
+    for (let i = 0; i < 10; i++) {
+      const result = await app.request("/api/auth/login", "POST", { username: "ADMIN", password: "incorrect-password" });
+      expect(result.status).toBe(i < 9 ? 401 : 429);
     }
-    const race = await Promise.all([active.callback(), active.callback()]);
-    expect(race.map((response) => response.status).sort()).toEqual([303, 400]);
-    expect((await active.callback()).status).toBe(400);
-    expect((await app.sessionFrom(race.find((response) => response.status === 303)!)).userId).toBe(admin.userId);
-    app.clock.advanceByMinutes(10);
-    expect((await elsewhere.callback()).status).toBe(400);
-    expect(await app.counts()).toMatchObject({ users: 1, user_identities: 1, web_sessions: 2 });
+    app.clock.advanceByMinutes(1);
+    await app.login("admin");
   });
 
-  it("requires a valid Google nonce and an invite for a new identity", async () => {
+  it.each(["disable", "recover"])("binds a seed to the session and supports %s without replay", async mode => {
     const app = await testApp();
+    app.env.TOTP_KEY = crypto.randomUUID();
+    const password = "synthetic-password";
     const admin = await app.login("admin", { bootstrap: true });
-    const invite = await app.issue(admin);
-    const invalid = await app.start("demo-google", { provider: "google", invite: invite.code, nonce: "mismatch" });
-    expect((await invalid.callback()).status).toBe(400);
-    expect((await invalid.callback()).status).toBe(400);
-    expect((await (await app.start("unknown")).callback()).status).toBe(403);
-    expect(await app.counts()).toMatchObject({ users: 1, invite_code_redemptions: 0 });
-    const google = await app.login("demo-google", { provider: "google", invite: invite.code });
-    expect((await app.login("demo-google", { provider: "google" })).userId).toBe(google.userId);
+    const second = await app.login("admin");
+    const post = (action: string, body: object, session?: BrowserSession) =>
+      app.request("/api/web/totp/" + action, "POST", body, session ?? admin);
+    const begin = await post("start", { password });
+    expect(begin.status).toBe(200);
+    expect(begin.headers.get("Cache-Control")).toBe("no-store");
+    const { uri, recovery } = await begin.json<{ uri: string; recovery: string }>();
+    const secret = new URL(uri).searchParams.get("secret")!;
+    const stored = await app.db.prepare("SELECT * FROM local_credentials").first();
+    expect([password, recovery, secret].some(v => JSON.stringify(stored).includes(v))).toBe(false);
+    const bits = [...secret].map(c => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("");
+    const key = Buffer.from(bits.match(/.{8}/g)!.map(x => parseInt(x, 2)));
+    const otp = () => {
+      const buf = Buffer.alloc(8);
+      buf.writeBigUInt64BE(BigInt(Math.floor(app.clock.nowMs() / 30000)));
+      const hmac = createHmac("sha1", key).update(buf).digest();
+      return String((hmac.readUInt32BE(hmac[19]! & 15) & 0x7fffffff) % 1000000).padStart(6, "0");
+    };
+    const code = otp();
+    expect((await post("confirm", { code }, second)).status).toBe(401);
+    expect((await post("confirm", { code: "invalid" })).status).toBe(401);
+    expect(await app.db.prepare("SELECT last_step FROM local_credentials").first("last_step")).toBeNull();
+    const bound = await app.sessionFrom(await post("confirm", { code }));
+    for (const session of [admin, second]) expect((await app.request("/api/web/me", "GET", undefined, session)).status).toBe(401);
+    const login = (value: string) => app.request("/api/auth/login", "POST", { username: "admin", password, code: value });
+    expect((await login("")).status).toBe(401);
+    expect((await login(code)).status).toBe(401);
+    app.clock.advanceByMinutes(1);
+    const fresh = otp();
+    const attempts = await Promise.all([login(fresh), login(fresh)]);
+    expect(attempts.map(r => r.status).sort()).toEqual([200, 401]);
+    app.clock.advanceByMinutes(1);
+    if (mode === "disable") {
+      expect((await post("disable", { password: "wrong-password", code: otp() }, bound)).status).toBe(401);
+      expect((await post("disable", { password, code: otp() }, bound)).status).toBe(200);
+    } else {
+      expect((await login(recovery)).status).toBe(200);
+    }
+    expect((await app.request("/api/web/me", "GET", undefined, bound)).status).toBe(401);
+    expect((await login(recovery)).status).toBe(401);
+    expect((await login("")).status).toBe(200);
   });
 
-  it("configures production OAuth authorization only for enabled providers with credentials", async () => {
-    const app = await createTestSeam({ upToPrefix: "0002", envOverrides: {
-      BOOTSTRAP_SECRET: BOOTSTRAP,
-      OAUTH_GITHUB_ENABLED: "false",
-      GITHUB_OAUTH_CLIENT_ID: "example-github-client",
-      GITHUB_OAUTH_CLIENT_SECRET: "example-github-secret",
-      OAUTH_GOOGLE_ENABLED: "true",
-      GOOGLE_OAUTH_CLIENT_ID: "example-google-client",
-      GOOGLE_OAUTH_CLIENT_SECRET: "example-google-secret",
-    } });
-    expect(await (await app.fetch("/api/auth/options")).json()).toMatchObject({ providers: ["google"] });
-    const start = await app.fetch("/api/auth/bootstrap", {
-      method: "POST",
-      headers: { Origin: ORIGIN, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json" },
-      body: JSON.stringify({ provider: "google", secret: BOOTSTRAP }),
-    });
-    expect(start.status).toBe(200);
-    const url = new URL((await start.json<{ authorization_url: string }>()).authorization_url);
-    expect(url.origin).toBe("https://accounts.google.com");
-    expect(url.searchParams.get("redirect_uri")).toBe(ORIGIN + "/oauth/external/google/callback");
-    expect(url.searchParams.get("code_challenge_method")).toBe("S256");
-    expect(url.searchParams.get("nonce")).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    expect(url.searchParams.has("client_secret")).toBe(false);
-  });
-
-  it("honors provider switches and adds Secure only on HTTPS", async () => {
-    const app = await testApp({ origin: "http://localhost:8787", oauth: new FakeExternalOAuth(["github"]) });
-    expect(await (await app.request("/api/auth/options")).json()).toMatchObject({ providers: ["github"] });
-    expect((await app.request("/api/auth/bootstrap", "POST", { secret: BOOTSTRAP, provider: "google" })).status).toBe(403);
+  it("uses unprefixed cookies on local HTTP", async () => {
+    const app = await testApp({ origin: "http://localhost:8787" });
     const started = await app.start("admin", { bootstrap: true });
-    const response = await started.callback();
+    const response = await started.submit();
     const sessionCookie = response.headers.getSetCookie().find((value) => value.startsWith("ledger_session="))!;
     expect(sessionCookie).toMatch(/HttpOnly/);
     expect(sessionCookie).toMatch(/SameSite=Lax/);
@@ -220,7 +223,7 @@ describe("T2 admin bootstrap and external OAuth", () => {
   it("issues a secure session, enforces session expiry and version and destroys the session on logout", async () => {
     const app = await testApp();
     const started = await app.start("admin", { bootstrap: true });
-    const response = await started.callback();
+    const response = await started.submit();
     expect(response.headers.getSetCookie().find((cookie) => cookie.startsWith("__Host-ledger_session=")))
       .toMatch(/(?=.*Path=\/)(?=.*HttpOnly)(?=.*SameSite=Lax)(?=.*Secure)/);
     const admin = await app.sessionFrom(response);
@@ -255,14 +258,14 @@ describe("T2 invite redemption and Space-first access", () => {
       app.start("member-a", { invite: invite.code }),
       app.start("member-b", { invite: invite.code }),
     ]);
-    const responses = await Promise.all([a.callback(), b.callback()]);
-    expect(responses.map((response) => response.status).sort()).toEqual([303, 409]);
+    const responses = await Promise.all([a.submit(), b.submit()]);
+    expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
     const after = await app.counts();
     expect(after).toEqual({
-      system_state: 1, users: 2, user_identities: 2, spaces: 2, space_members: 2,
+      system_state: 1, users: 2, local_credentials: 2, spaces: 2, space_members: 2,
       invite_code_redemptions: 1, web_sessions: 2,
     });
-    expect((await (await app.start("member-c", { invite: invite.code })).callback()).status).toBe(409);
+    expect((await (await app.start("member-c", { invite: invite.code })).submit()).status).toBe(409);
     expect(await app.counts()).toEqual(after);
     expect(await app.db.prepare("SELECT used_count FROM invite_codes").first("used_count")).toBe(1);
   });
@@ -278,7 +281,7 @@ describe("T2 invite redemption and Space-first access", () => {
     if (rejected === "revoked") expect((await app.request(path + "/" + invite.id, "DELETE", undefined, owner)).status).toBe(204);
     if (rejected === "deleting") await app.db.prepare("UPDATE spaces SET status = 'deleting' WHERE id = ?").bind(space).run();
     const before = await app.counts();
-    expect((await pending.callback()).status).toBe(409);
+    expect((await pending.submit()).status).toBe(409);
     expect(await app.counts()).toEqual(before);
     expect(await app.db.prepare("SELECT used_count, last_write_token FROM invite_codes").first())
       .toEqual({ used_count: 0, last_write_token: "" });
@@ -293,6 +296,7 @@ describe("T2 invite redemption and Space-first access", () => {
     const member = await app.login("member", { invite: invite.code });
     const inviteInput = { max_uses: 2, expires_at: "2026-06-16T00:00:00.000Z" };
     const routes = [
+      ["/api/web/totp/start", "POST", {}],
       ["/api/web/logout", "POST", undefined],
       ["/api/admin/invites", "POST", inviteInput],
       ["/api/admin/invites/" + invite.id, "DELETE", undefined],
@@ -304,7 +308,7 @@ describe("T2 invite redemption and Space-first access", () => {
       [space + "/members/" + admin.userId, "DELETE", undefined],
       [space + "/invites", "POST", inviteInput],
       [space + "/invites/" + invite.id, "DELETE", undefined],
-      ["/api/auth/login", "POST", { provider: "github" }],
+      ["/api/auth/login", "POST", {  }],
     ] as const;
     const before = await app.counts();
     for (const [path, method, body] of routes) {

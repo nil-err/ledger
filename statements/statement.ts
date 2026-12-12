@@ -1,12 +1,11 @@
 import { archive } from "./archive.ts";
-import { createHash } from "node:crypto";
+import { sha } from "./hash.ts";
 import { ImportError, readStatement, type Platform, type RecordLine } from "./formats.ts";
 
-const sha = (input: string | Buffer) => createHash("sha256").update(input).digest("hex");
 const transfers = ["credit_repayment", "withdrawal", "top_up", "investment_purchase", "investment_redeem", "bank_transfer"] as const;
 type Transfer = typeof transfers[number];
 type Direction = "expense" | "income" | "refund" | "transfer" | "neutral";
-type Mapping = {
+export type Mapping = {
   source_account_id?: string;
   channel_account_id?: string;
   accounts?: Record<string, string>;
@@ -191,8 +190,12 @@ function normalize(platform: Platform, { fields }: RecordLine, config: Mapping) 
   return { row };
 }
 
-export async function prepare(platform: Platform, input: Buffer, config: Mapping = {}, password?: string) {
+export async function prepare(platform: Platform, input: Uint8Array, config: Mapping = {}, password?: string) {
   const records = await readStatement(platform, input, password);
+  return mapRecords(platform, input, records, config);
+}
+
+export function mapRecords(platform: Platform, input: Uint8Array, records: RecordLine[], config: Mapping) {
   const rows: Row[] = [];
   const review: { line: number; reason: string; held: boolean }[] = [];
   const details = [];
@@ -218,15 +221,16 @@ export async function prepare(platform: Platform, input: Buffer, config: Mapping
       throw e;
     }
   }
-  return { platform, hash: sha(input), mappingHash: sha(JSON.stringify(config)), rows, review,
+  return { platform, records, extension: platform === "wechat" ? ".xlsx" : ".csv", original: input, hash: sha(input), mappingHash: sha(JSON.stringify(config)), rows, review,
     period: { first, last }, channel: config.channel_account_id, source: config.source_account_id, details };
 }
 
-export async function prepareFile(name: string, input: Buffer, config: Mapping, passwords: {
+export async function prepareFile(name: string, input: Uint8Array, config: Mapping, passwords: {
   zip?: string | undefined; xlsx?: string | undefined;
 }) {
+  const extension = /\.zip$/i.test(name) ? ".zip" : undefined;
   let bytes = input;
-  if (/\.zip$/i.test(name)) {
+  if (extension) {
     try {
       const entries = archive(input, "outer", passwords.zip);
       name = Object.keys(entries)[0]!;
@@ -238,5 +242,5 @@ export async function prepareFile(name: string, input: Buffer, config: Mapping, 
   }
   if (!/\.(csv|xlsx)$/i.test(name)) throw new ImportError("请选择一份微信 XLSX、支付宝 CSV 或单文件 ZIP");
   const bill = await prepare(/\.xlsx$/i.test(name) ? "wechat" : "alipay", bytes, config, passwords.xlsx);
-  return { ...bill, hash: sha(input) };
+  return { ...bill, extension: extension ?? bill.extension, original: input, hash: sha(input) };
 }

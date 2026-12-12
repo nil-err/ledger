@@ -1,8 +1,9 @@
+import { FakeObjectStorage } from "./helpers/fake-object-storage";
+import { FakeClock } from "../src/platform/clock";
 import { reset } from "cloudflare:test";
 import { afterEach, expect, it } from "vitest";
 import { computeRequestHash } from "../src/ledger/idempotency";
 import { applyMigrations } from "../src/platform/d1";
-import { FakeExternalOAuth } from "./helpers/fake-external-oauth";
 import { createTestSeam } from "./helpers/seam";
 
 const path = "/api/imports/batches";
@@ -13,26 +14,22 @@ const chunks = ["first", "second"].map(source_row_key => [{
 
 afterEach(async () => { await reset(); });
 
-async function setup(upgrade = false, manifest: object[][] = chunks) {
-  const idp = new FakeExternalOAuth();
-  const app = await createTestSeam({ externalOAuth: idp, ...(upgrade ? { upToPrefix: "0011" } : {}),
-    envOverrides: { PUBLIC_ORIGIN: origin, BOOTSTRAP_SECRET: "demo" } });
+async function setup(upgrade = false, manifest: object[][] = chunks, objects?: FakeObjectStorage) {
+  const app = await createTestSeam({ ...(objects ? { objectStorage: objects } : {}), ...(upgrade ? { upToPrefix: "0011" } : {}),
+    envOverrides: { PUBLIC_ORIGIN: origin, BOOTSTRAP_SECRET: "synthetic-bootstrap-for-local-testing" } });
   function post(url: string, body: object, headers: Record<string, string> = {}) {
     return app.fetch(url, { method: "POST", body: JSON.stringify(body),
       headers: { Origin: origin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json", ...headers } });
   }
-  const start = await post("/api/auth/bootstrap", { provider: "github", secret: "demo" });
-  const { authorization_url } = await start.json<{ authorization_url: string }>();
-  const callback = await app.fetch(idp.authorize(authorization_url, "demo").toString(),
-    { headers: { Cookie: start.headers.getSetCookie()[0]!.split(";")[0]! } });
-  const Cookie = callback.headers.getSetCookie().find(s => s.includes("ledger_session="))!.split(";")[0]!;
+  const start = await post("/api/auth/bootstrap", { username: "demo", password: "synthetic-password", invite_code: "synthetic-bootstrap-for-local-testing" });
+  const Cookie = start.headers.getSetCookie().find(s => s.includes("ledger_session="))!.split(";")[0]!;
   const me = await app.fetch("/api/web/me", { headers: { Cookie } });
   const { csrf_token, spaces } = await me.json<{ csrf_token: string; spaces: { id: string }[] }>();
   const web = { Cookie, "X-CSRF-Token": csrf_token };
   const other = (await (await post("/api/spaces", { name: "示例空间" }, web)).json<{ id: string }>()).id;
   const space_id = spaces[0]!.id;
   const meta = { space_id, source_platform: "demo", source_layer: "payer_channel", filename: "demo.csv" };
-  const body = { ...meta, source_file_sha256: "a".repeat(64), chunk_hashes: await Promise.all(manifest.map(computeRequestHash)) };
+  const body = { ...meta, source_file_sha256: "a5891355d67e8622dfabcd9322ee700af5453aafc8bc7eebec02dcbfdba731bc", chunk_hashes: await Promise.all(manifest.map(computeRequestHash)) };
   const grant = { name: "示例导入", scopes: ["imports:draft"], space_id, request_hash: await computeRequestHash(body) };
   async function issue(input: object) {
     const res = await post("/api/tokens", input, web);
@@ -49,12 +46,16 @@ async function setup(upgrade = false, manifest: object[][] = chunks) {
   }
   const issued = await issue(grant);
   const draft = { ...issued.headers, "Idempotency-Key": "demo-create" };
+  function original(id: string, auth = issued.headers, value = "synthetic statement", space = space_id) {
+    return app.fetch(path + "/" + id + "/original?space_id=" + space, { method: "PUT", body: value,
+      headers: { ...auth, "Content-Type": "application/octet-stream" } });
+  }
   async function create() {
     const res = await post(path, body, draft);
     expect(res.status, await res.clone().text()).toBe(201);
     return res.json<{ id: string; status: string }>();
   }
-  return { ...app, body, meta, web, grant, full, draft, create, post, issue, space_id, other, issued };
+  return { ...app, body, meta, web, grant, full, draft, original, create, post, issue, space_id, other, issued };
 }
 
 it("upgrades populated 0011 and persists one approved batch through concurrent creates and rollback", async () => {
@@ -67,7 +68,7 @@ it("upgrades populated 0011 and persists one approved batch through concurrent c
   expect((await applyMigrations(a.db, a.migrations, { upToPrefix: "0013" })).applied).toEqual(["0013_source_versions.sql"]);
   expect((await applyMigrations(a.db, a.migrations, { upToPrefix: "0014" })).applied).toEqual(["0014_monthly_reports.sql"]);
   expect((await applyMigrations(a.db, a.migrations, { upToPrefix: "0019" })).applied).toEqual(["0019_review_center.sql"]);
-  expect((await applyMigrations(a.db, a.migrations)).applied).toEqual(["0020_reconciliation_day_grants.sql"]);
+  expect((await applyMigrations(a.db, a.migrations)).applied).toEqual(["0020_reconciliation_day_grants.sql", "0021_import_originals.sql"]);
   expect((await applyMigrations(a.db, a.migrations)).applied).toEqual([]);
   expect((await a.db.prepare("PRAGMA foreign_key_check").all()).results).toEqual([]);
   expect(await grants()).toEqual(before);
@@ -99,6 +100,20 @@ it("restricts draft PAT to the approved upload, including retries, MCP and missi
   expect((await a.post("/api/files/presign", {}, a.draft)).status).toBe(403);
   const chunk = (chunk_index: number, rows = chunks[chunk_index], headers = a.issued.headers) =>
     a.post(url + "/chunks", { space_id: a.space_id, chunk_index, rows }, headers);
+  expect((await chunk(0)).status).toBe(409);
+  expect((await a.original(id, a.full)).status).toBe(403);
+  expect((await a.original(id, a.issued.headers, "different")).status).toBe(409);
+  expect((await a.original(id)).status).toBe(204);
+  expect((await a.original(id)).status).toBe(204);
+  expect((await a.original(id, a.issued.headers, "different")).status).toBe(409);
+  for (const auth of [a.issued.headers, {}]) {
+    expect((await a.fetch(url + "/original?space_id=" + a.space_id, { headers: auth })).ok).toBe(false);
+  }
+  expect((await a.fetch(url + "/original?space_id=" + a.other, { headers: a.full })).status).toBe(404);
+  const file = await a.fetch(url + "/original?space_id=" + a.space_id, { headers: a.full });
+  expect(file.headers.get("Cache-Control")).toContain("no-store");
+  expect(file.headers.get("X-Content-SHA256")).toBe(a.body.source_file_sha256);
+  expect(new TextDecoder().decode(await file.arrayBuffer())).toBe("synthetic statement");
   expect((await chunk(1, chunks[0])).status).toBe(409);
   expect((await chunk(2, chunks[0])).status).toBe(409);
   expect((await chunk(1, chunks[1], a.full)).status).toBe(403);
@@ -251,6 +266,7 @@ it("separates source-day review from confirmed coverage and refuses incomplete i
   const manifest = [[source], [{ ...chunks[1]![0]!, source_account_id: "demo-source", occurred_on: "2026-01-02" }]];
   const a = await daySetup(manifest);
   const { id } = await a.create();
+  expect((await a.original(id)).status).toBe(204);
   const chunk = (chunk_index: number) => a.post(path + "/" + id + "/chunks",
     { space_id: a.space_id, chunk_index, rows: manifest[chunk_index] }, a.issued.headers);
   expect((await chunk(0)).status).toBe(200);
@@ -312,4 +328,63 @@ it("separates source-day review from confirmed coverage and refuses incomplete i
   // Simulate a legacy import without a verified manifest, despite matching monthly totals.
   await a.db.prepare("DELETE FROM import_draft_grants WHERE batch_id=?").bind(id).run();
   expect(await a.read()).toEqual({ ...pending, has_pending: false });
+});
+
+it("recovers a failed private object write, verifies retries and keeps the original after rollback", async () => {
+  class Objects extends FakeObjectStorage {
+    available = false;
+    async fetch(request: Request) {
+      if (!this.available) return new Response(null, { status: 503 });
+      const { status } = await this.executePresignedPut(request.url, Object.fromEntries(request.headers),
+        new Uint8Array(await request.arrayBuffer()));
+      return new Response(null, { status });
+    }
+  }
+  const objects = new Objects(new FakeClock());
+  const a = await setup(false, chunks, objects);
+  const { id } = await a.create();
+  const base = "/api/spaces/" + a.space_id + "/import-batches/" + id;
+  const download = () => a.fetch(base + "/original", { headers: a.web });
+  expect((await a.original(id)).status).toBe(503);
+  expect((await download()).status).toBe(404);
+  expect((await a.post(base + "/commit", {}, a.web)).status).toBe(409);
+  objects.available = true;
+  expect((await a.original(id)).status).toBe(204);
+  expect((await a.original(id)).status).toBe(204);
+  const key = "spaces/" + a.space_id + "/imports/" + id + "/" + a.body.source_file_sha256;
+  expect(objects.keys()).toEqual([key]);
+  expect((await a.post(base + "/rollback", {}, a.web)).status).toBe(200);
+  expect((await download()).status).toBe(200);
+  expect(await a.db.prepare("SELECT COUNT(*) AS n FROM file_gc_jobs").first("n")).toBe(0);
+  await objects.putRawObject(key, new TextEncoder().encode("corrupted statement"));
+  expect((await download()).status).toBe(409);
+  await a.db.prepare("UPDATE users SET default_space_id = ?").bind(a.other).run();
+  await a.db.prepare("DELETE FROM space_members WHERE space_id = ?").bind(a.space_id).run();
+  expect((await download()).status).toBe(403);
+});
+
+it("requires same-origin CSRF, exact manifest and complete original for Web uploads", async () => {
+  const a = await setup();
+  const base = "/api/spaces/" + a.space_id + "/import-batches";
+  const auth = { ...a.web, "Idempotency-Key":"test-web" };
+  expect((await a.post(base, a.body, { ...auth, "X-CSRF-Token": "" })).status).toBe(403);
+  expect((await a.post(base, { ...a.body, password: "forbidden" }, auth)).status).toBe(400);
+  const created = await a.post(base, a.body, auth);
+  expect(created.status).toBe(201);
+  const { id } = await created.json<{id: string}>();
+  const url = base + "/" + id;
+  const headers = { ...a.web, Origin: origin, "Sec-Fetch-Site":"same-origin", "Content-Type":"application/octet-stream" };
+  const put = (extra: Record<string,string>) => a.fetch(url + "/original", {
+    method:"PUT", headers: { ...headers, ...extra }, body:"synthetic statement",
+  });
+  expect((await put({ Origin:"https://other.example.com" })).status).toBe(403);
+  expect((await put({ "X-CSRF-Token":"" })).status).toBe(403);
+  expect((await put({})).status).toBe(204);
+  expect((await a.post(url + "/chunks", { chunk_index: 0, rows: [{ zip_password: "forbidden" }] }, a.web)).status).toBe(400);
+  expect((await a.post(url + "/chunks", { chunk_index: 0, rows: chunks[1] }, a.web)).status).toBe(409);
+  expect((await a.post(url + "/chunks", { chunk_index: 0, rows: chunks[0] }, a.web)).status).toBe(200);
+  expect((await a.post(url + "/commit", {}, a.web)).status).toBe(409);
+  expect((await a.post(url + "/chunks", { chunk_index: 1, rows: chunks[1] }, a.web)).status).toBe(200);
+  expect((await a.post(url + "/commit", {}, a.web)).status).toBe(200);
+  expect((await put({})).status).toBe(409);
 });

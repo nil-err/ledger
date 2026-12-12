@@ -17,14 +17,13 @@ import type { ReimbursementRecord } from "../src/ledger/reimbursements";
 import { FakeClock } from "../src/platform/clock";
 import { applyMigrations, isForeignKeysEnabled } from "../src/platform/d1";
 import { ObjectStorageError } from "../src/platform/object-storage";
-import { FakeExternalOAuth } from "./helpers/fake-external-oauth";
 import { FakeObjectStorage } from "./helpers/fake-object-storage";
 import { createTestSeam } from "./helpers/seam";
 
 const ORIGIN = "https://ledger.example.com";
 const RESOURCE = `${ORIGIN}/mcp`;
 const REDIRECT = "http://127.0.0.1:43210/callback";
-const BOOTSTRAP = "demo-t10-bootstrap-secret";
+const BOOTSTRAP = crypto.randomUUID();
 const JWT_SECRET = "demo-t10-jwt-signing-secret-value";
 
 const JPEG_BYTES = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
@@ -62,7 +61,6 @@ async function setup(options: {
   initialTime?: string;
   quotaOverride?: string;
 } = {}) {
-  const idp = new FakeExternalOAuth();
   const initialTime = options.initialTime ?? "2026-06-15T16:30:00.000Z";
   // Create a temporary seam clock proxy? No — construct seam first, or pass FakeObjectStorage bound to seam.clock!
   // Let's initialize storage with a clock that we share with createTestSeam via a minimal helper:
@@ -72,7 +70,6 @@ async function setup(options: {
   const seam = await createTestSeam({
     upToPrefix: "0009",
     initialTime,
-    externalOAuth: idp,
     objectStorage: storage,
     envOverrides: {
       PUBLIC_ORIGIN: ORIGIN,
@@ -137,16 +134,11 @@ async function setup(options: {
 
   async function login(subject: string, invite?: string, forceLogin = false): Promise<Session> {
     const start = await post(invite || forceLogin ? "/api/auth/login" : "/api/auth/bootstrap", {
-      provider: "github",
-      ...(invite ? { invite_code: invite } : forceLogin ? {} : { secret: BOOTSTRAP }),
+      username: subject, password: "synthetic-password",
+      ...(invite ? { invite_code: invite } : forceLogin ? {} : { invite_code: BOOTSTRAP }),
     });
     expect(start.status, await start.clone().text()).toBe(200);
-    const { authorization_url } = await start.json<{ authorization_url: string }>();
-    const callback = await seam.fetch(idp.authorize(authorization_url, subject).toString(), {
-      headers: { Cookie: start.headers.get("Set-Cookie")!.split(";")[0]! },
-    });
-    expect(callback.status, await callback.clone().text()).toBe(303);
-    const cookie = callback.headers
+    const cookie = start.headers
       .getSetCookie()
       .find((value) => value.includes("ledger_session="))!
       .split(";")[0]!;
@@ -390,7 +382,7 @@ describe("T10 R2 presigned attachments, write-before-claim, two-stage finalizati
     // Verify full end-to-end order & reimbursement attachment write works on 0001..0009 prefix
     await reset();
     const ctx = await setup();
-    const admin = await ctx.login("github-admin-t10");
+    const admin = await ctx.login("local-admin-t10");
     const entities = await ctx.seedLedgerEntities(admin);
 
     // Reject file > 20 MiB at DB STRICT CHECK level too
@@ -444,7 +436,7 @@ describe("T10 R2 presigned attachments, write-before-claim, two-stage finalizati
 
   it("executes Path A (MCP request_attachment_upload -> /upload -> atomic ticket claim with retry/race/quota/expiry guards -> confirm)", async () => {
     const ctx = await setup({ quotaOverride: "40" });
-    const admin = await ctx.login("github-owner");
+    const admin = await ctx.login("local-owner");
     const entities = await ctx.seedLedgerEntities(admin);
 
     // Register a second user for cross-user ticket denial tests
@@ -455,7 +447,7 @@ describe("T10 R2 presigned attachments, write-before-claim, two-stage finalizati
     );
     expect(inviteRes.status).toBe(201);
     const { code: signupInvite } = await inviteRes.json<{ code: string }>();
-    const otherUser = await ctx.login("github-other-user", signupInvite);
+    const otherUser = await ctx.login("local-other-user", signupInvite);
 
     const oauthWrite = await ctx.issueOAuthJwt(admin, "ledger:read ledger:write");
     const oauthReadOnly = await ctx.issueOAuthJwt(admin, "ledger:read");
@@ -716,7 +708,7 @@ describe("T10 R2 presigned attachments, write-before-claim, two-stage finalizati
 
   it("enforces Path B (PAT direct upload) and strict credential path / CSRF / scope isolation", async () => {
     const ctx = await setup();
-    const admin = await ctx.login("github-pat-owner");
+    const admin = await ctx.login("local-pat-owner");
     const entities = await ctx.seedLedgerEntities(admin);
 
     const patRW = await ctx.createPat(admin, ["ledger:read", "ledger:write"]);
@@ -884,7 +876,7 @@ describe("T10 R2 presigned attachments, write-before-claim, two-stage finalizati
 
   it("validates allowed magic bytes (JPEG/PNG/WebP/PDF/HEIC/HEIF) and rejects SVG/HTML, forged MIME, size mismatch, and modified ETag", async () => {
     const ctx = await setup();
-    const admin = await ctx.login("github-magic-admin");
+    const admin = await ctx.login("local-magic-admin");
     const entities = await ctx.seedLedgerEntities(admin);
 
     // 1. Disallowed MIME rejected at presign (SVG, HTML, JS)
@@ -1040,7 +1032,7 @@ describe("T10 R2 presigned attachments, write-before-claim, two-stage finalizati
 
   it("recovers from all two-stage crashes, late CopyObject after first GC (+15m verify_delete), and space=deleting during Stage 3", async () => {
     const ctx = await setup();
-    const admin = await ctx.login("github-gc-admin");
+    const admin = await ctx.login("local-gc-admin");
     const entities = await ctx.seedLedgerEntities(admin);
 
     // Helper to create & stage a valid JPEG file
@@ -1189,7 +1181,7 @@ describe("T10 R2 presigned attachments, write-before-claim, two-stage finalizati
 
   it("handles lease expiry reclaim, dead_letter admin retry, Worker scheduled GC, and NEVER deletes an active file's final key", async () => {
     const ctx = await setup();
-    const admin = await ctx.login("github-ops-admin");
+    const admin = await ctx.login("local-ops-admin");
     const entities = await ctx.seedLedgerEntities(admin);
 
     // Non-admin user must be denied /api/admin/file-gc/*
@@ -1199,7 +1191,7 @@ describe("T10 R2 presigned attachments, write-before-claim, two-stage finalizati
       admin,
     );
     const { code } = await inviteRes.json<{ code: string }>();
-    const normalUser = await ctx.login("github-normal-member", code);
+    const normalUser = await ctx.login("local-normal-member", code);
     const nonAdminDead = await ctx.get("/api/admin/file-gc/dead-letter", normalUser);
     expect(nonAdminDead.status).toBe(403);
     expect((await nonAdminDead.json<{ error: string }>()).error).toBe("admin_required");
@@ -1351,7 +1343,7 @@ describe("T10 R2 presigned attachments, write-before-claim, two-stage finalizati
   it("enforces Space quota across active + unexpired pending/finalizing, releases expired pending quota, and gates Household membership & PAT revocation", async () => {
     // Set quota to 36 bytes = 3 * JPEG_BYTES (12 bytes each)
     const ctx = await setup({ quotaOverride: "36" });
-    const owner = await ctx.login("github-hh-owner");
+    const owner = await ctx.login("local-hh-owner");
 
     // Create a Household Space and invite a second member
     const createSpaceRes = await ctx.post(
@@ -1369,7 +1361,7 @@ describe("T10 R2 presigned attachments, write-before-claim, two-stage finalizati
     );
     expect(hhInviteRes.status).toBe(201);
     const { code: hhInvite } = await hhInviteRes.json<{ code: string }>();
-    const member = await ctx.login("github-hh-member", hhInvite);
+    const member = await ctx.login("local-hh-member", hhInvite);
 
     const entities = await ctx.seedLedgerEntities(owner, hhSpaceId);
 
@@ -1506,7 +1498,7 @@ describe("T10 R2 presigned attachments, write-before-claim, two-stage finalizati
 
   it("P1-1 regression: draft Reimbursement deletion cleanly handles unused/expired tickets, pending uploads, deleted attachments, and blocks active/finalizing attachments with 409", async () => {
     const ctx = await setup();
-    const admin = await ctx.login("github-p1-draft-admin");
+    const admin = await ctx.login("local-p1-draft-admin");
     const entities = await ctx.seedLedgerEntities(admin);
     const mcpPat = await ctx.createPat(admin);
     const base = `/api/spaces/${admin.spaceId}/reimbursements`;

@@ -1,15 +1,13 @@
 import { reset } from "cloudflare:test";
 import { afterEach, expect, it } from "vitest";
-import { FakeExternalOAuth } from "./helpers/fake-external-oauth";
 import { createTestSeam } from "./helpers/seam";
 
 afterEach(async () => { await reset(); });
 
 async function setup() {
-  const idp = new FakeExternalOAuth();
   const origin = "https://ledger.example.com";
-  const app = await createTestSeam({ externalOAuth: idp,
-    envOverrides: { PUBLIC_ORIGIN: origin, BOOTSTRAP_SECRET: "demo-secret" } });
+  const app = await createTestSeam({
+    envOverrides: { PUBLIC_ORIGIN: origin, BOOTSTRAP_SECRET: "synthetic-bootstrap-for-local-testing" } });
   async function request(path: string, headers: Record<string, string>, body?: object, status = 200) {
     const response = await app.fetch(path, { method: body ? "POST" : "GET",
       headers: { Origin: origin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json", ...headers },
@@ -17,11 +15,8 @@ async function setup() {
     expect(response.status, await response.clone().text()).toBe(status);
     return response;
   }
-  const start = await request("/api/auth/bootstrap", {}, { provider: "github", secret: "demo-secret" });
-  const { authorization_url } = await start.json<{ authorization_url: string }>();
-  const callback = await request(idp.authorize(authorization_url, "demo-owner").toString(),
-    { Cookie: start.headers.getSetCookie()[0]!.split(";")[0]! }, undefined, 303);
-  const Cookie = callback.headers.getSetCookie().find((s) => s.includes("ledger_session="))!.split(";")[0]!;
+  const start = await request("/api/auth/bootstrap", {}, { username: "demo-owner", password: "synthetic-password", invite_code: "synthetic-bootstrap-for-local-testing" });
+  const Cookie = start.headers.getSetCookie().find((s) => s.includes("ledger_session="))!.split(";")[0]!;
   const { csrf_token } = await (await request("/api/web/me", { Cookie })).json<{ csrf_token: string }>();
   const session = { Cookie, "X-CSRF-Token": csrf_token };
   const { token } = await (await request("/api/tokens", session,
@@ -99,7 +94,7 @@ it("treats pattern characters literally and keeps unrelated, ambiguous and uniqu
   ]);
 });
 
-it("rejects zero refunds and records CLI-classified neutral rows without posting money", async () => {
+it("rejects zero refunds and records parser-classified neutral rows without posting money", async () => {
   const { db, stage } = await setup();
   const zero = { ...refund("zero", "original"), amount_cents: 0 };
   await stage([zero], undefined, 400);

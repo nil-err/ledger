@@ -279,3 +279,15 @@ button.danger { color: var(--error); }
 .review-center input[type="checkbox"] { width: 1rem; height: 1rem; }
 .review-center .checkbox-field span { flex: 1; }
 .review-center .actions { margin-block: .65rem; align-items: end; }
+
+.statement-upload fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.statement-upload .toolbar { align-items: end; }
+.statement-upload .toolbar label { flex: 1 1 12rem; }
+.statement-upload input, .statement-upload select { width: 100%; }
+.statement-upload button { margin-top: .75rem; }
+.statement-upload pre { overflow: auto; max-height: 24rem; }
+.statement-upload summary { cursor: pointer; }
+.statement-upload, .ledger-row button { overflow-wrap: anywhere; }
+.sign-in .switch-auth { margin-top: .8rem; width: 100%; }
+.recovery-code { display: block; overflow-wrap: anywhere; user-select: all; margin-bottom: 1rem; }
+.panel img[alt="请用验证器扫描此二维码"] { max-width: 100%; }

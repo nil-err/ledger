@@ -1,7 +1,7 @@
-import { TextDecoder } from "node:util";
-import { parse } from "csv-parse/sync";
+import { parse } from "csv-parse/browser/esm/sync";
 import { archive, ImportError, maxInput } from "./archive.ts";
-import office from "officecrypto-tool";
+import { decryptWorkbook } from "./office.ts";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { SaxesParser } from "saxes";
 
 export type Platform = "wechat" | "alipay";
@@ -17,10 +17,10 @@ function check(ok: unknown): asserts ok {
 }
 
 // Read OOXML text directly so long identifiers and decimal amounts never pass through Number.
-function workbook(buffer: Buffer) {
+function workbook(buffer: Uint8Array) {
   const files = archive(buffer, "xlsx");
   check(files["xl/workbook.xml"]);
-  const decode = (name: string) => new TextDecoder("utf-8", { fatal: true }).decode(files[name]);
+  const decode = (name: string) => new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(files[name]);
   const shared: string[] = [];
   let remainingText = 64 * 1024 * 1024;
   if (files["xl/sharedStrings.xml"]) {
@@ -80,20 +80,20 @@ function workbook(buffer: Buffer) {
   return rows;
 }
 
-export async function readStatement(platform: Platform, bytes: Buffer, password?: string) {
+export async function readStatement(platform: Platform, bytes: Uint8Array, password?: string) {
   let rows: string[][];
   try {
     check(bytes.length <= maxInput);
     if (platform === "wechat") {
-      if (bytes.readUInt16LE() !== 0x4b50) {
-        check(bytes.subarray(0, 8).toString("hex") === "d0cf11e0a1b11ae1");
-        if (!password) throw new ImportError("请通过 LEDGER_XLSX_PASSWORD 提供解密密码");
-        bytes = await office.decrypt(bytes, { password });
+      if ((bytes[0] !== 0x50 || bytes[1] !== 0x4b)) {
+        check(bytesToHex(bytes.subarray(0, 8)) === "d0cf11e0a1b11ae1");
+        if (!password) throw new ImportError("请提供工作簿解密密码");
+        bytes = decryptWorkbook(bytes, password);
       }
       rows = workbook(bytes);
     } else {
-      check(bytes.readUInt16LE() !== 0x4b50 && !bytes.includes(0));
-      const csv = new TextDecoder("gb18030", { fatal: true }).decode(bytes);
+      check((bytes[0] !== 0x50 || bytes[1] !== 0x4b) && !bytes.includes(0));
+      const csv = new TextDecoder("gb18030", { fatal: true, ignoreBOM: false }).decode(bytes);
       rows = parse(csv, { relax_column_count: true, to: 60001, max_record_size: 512 * 1024,
         cast(value, context) { check(context.index < 128); return value; },
         record_delimiter: ["\r\n", "\n", "\r"] });

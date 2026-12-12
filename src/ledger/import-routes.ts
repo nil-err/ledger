@@ -6,9 +6,10 @@ import { input, type WebContext, type WebEnv } from "../auth/routes";
 import type { AppDeps } from "../env";
 import { batchGuardStatement } from "../platform/d1";
 import type { ActorContext } from "./dictionaries";
-import { createImportBatch, ingestImportChunk, manageImportBatch } from "./import-batches";
+import { originalStorage } from "./import-storage";
+import { createImportBatch, importOriginal, ingestImportChunk, manageImportBatch } from "./import-batches";
 
-export function registerImportRoutes(app: Hono<WebEnv>, { clock }: AppDeps) {
+export function registerImportRoutes(app: Hono<WebEnv>, { clock, objectStorage }: AppDeps) {
   const patPath = "/api/imports/batches";
   const upload = patOnlyMiddleware(clock, true);
 
@@ -56,9 +57,30 @@ export function registerImportRoutes(app: Hono<WebEnv>, { clock }: AppDeps) {
     const { args, draftPatId } = await uploadInput(c);
     return c.json(await ingestImportChunk(actor(c, true), c.req.param("batchId")!, args, draftPatId));
   });
-  // Only the two upload handlers above accept draft-only credentials.
+  app.put(patPath + "/:batchId/original", upload, async c => {
+    const principal = c.get("patPrincipal")!;
+    if (c.req.queries("space_id")?.length !== 1) throw new AuthError(400, "invalid_space_id");
+    return importOriginal(actor(c, true), originalStorage(c.env, objectStorage), c.req.query("space_id")!, c.req.param("batchId")!, {
+      request: c.req.raw, draftPatId: principal.scopes.includes(DRAFT_SCOPE) ? principal.credentialId : null,
+    });
+  });
+  const web = "/api/spaces/:spaceId/import-batches";
+  async function webInput(c: WebContext) {
+    const body = await input(c);
+    const space_id = c.req.param("spaceId")!;
+    if (body.space_id !== undefined && body.space_id !== space_id) throw new AuthError(400, "invalid_space_id");
+    if (body.origin !== undefined && body.origin !== c.env.PUBLIC_ORIGIN) throw new AuthError(403, "invalid_origin");
+    return { ...body, space_id };
+  }
+  app.post(web, async c => c.json(await createImportBatch(actor(c, false), await webInput(c), null,
+    c.req.header("Idempotency-Key")), 201));
+  app.put(web + "/:batchId/original", async c => importOriginal(actor(c, false), originalStorage(c.env, objectStorage),
+    c.req.param("spaceId")!, c.req.param("batchId")!, { request: c.req.raw, draftPatId: null }));
+  app.post(web + "/:batchId/chunks", async c => c.json(await ingestImportChunk(actor(c, false),
+    c.req.param("batchId")!, await webInput(c), null)));
+  // Draft-only credentials cannot read originals, review or commit.
   app.use("/api/imports/*", patOnlyMiddleware(clock));
-  for (const [path, pat] of [[patPath, true], ["/api/spaces/:spaceId/import-batches", false]] as const) {
+  for (const [path, pat] of [[patPath, true], [web, false]] as const) {
     const spaceId = (c: WebContext) => pat ? c.req.query("space_id") : c.req.param("spaceId");
     app.get(path, async (c) => c.json(await manageImportBatch(actor(c, pat), {
       action: "list", space_id: spaceId(c), ...readArgs(c),
@@ -66,6 +88,8 @@ export function registerImportRoutes(app: Hono<WebEnv>, { clock }: AppDeps) {
     app.get(path + "/:batchId", async (c) => c.json(await manageImportBatch(actor(c, pat), {
       action: "preview", space_id: spaceId(c), batch_id: c.req.param("batchId"),
     })));
+    app.get(path + "/:batchId/original", async c => importOriginal(actor(c, pat), originalStorage(c.env, objectStorage),
+      spaceId(c)!, c.req.param("batchId")!));
     app.get(path + "/:batchId/records", async (c) => c.json(await manageImportBatch(actor(c, pat), {
       action: "list_records", space_id: spaceId(c), batch_id: c.req.param("batchId"), ...readArgs(c),
     })));

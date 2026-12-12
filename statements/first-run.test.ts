@@ -7,7 +7,6 @@ import { expect, it } from "vitest";
 import { createApp } from "../src/app";
 import { applyMigrations } from "../src/platform/d1";
 import { loadMigrationFilesFromDir } from "../tests/helpers/migrations-loader";
-import { FakeExternalOAuth } from "../tests/helpers/fake-external-oauth";
 import { actionConfirmation, client, localPreview } from "./batches.ts";
 import { prepare } from "./statement.ts";
 import { csv, ali } from "./fixtures.ts";
@@ -15,7 +14,7 @@ import { csv, ali } from "./fixtures.ts";
 function localD1(resourcePersistencePath: string) {
   const options = convertV4MiniflareOptions({
     modules: true, compatibilityDate: "2026-12-01", cf: false,
-    script: "export default {fetch(){return Response.error()}}", d1Databases: ["DB"],
+    script: "export default {fetch(){return Response.error()}}", d1Databases: ["DB"], r2Buckets: ["IMPORT_ORIGINALS"],
   });
   return new Miniflare({ ...options, cf: false, resourcePersistencePath, telemetry: { enabled: false } });
 }
@@ -29,9 +28,9 @@ it("首次安装、升级、合成账单导入、月核和离线恢复", async (
     Object.assign(crypto.subtle, { timingSafeEqual: (a: ArrayBuffer, b: ArrayBuffer) =>
       timingSafeEqual(new Uint8Array(a), new Uint8Array(b)) });
     const migrations = await loadMigrationFilesFromDir("migrations");
-    expect(migrations.slice(10, 16).map(m => m.name)).toEqual([
+    expect(migrations.slice(10, 17).map(m => m.name)).toEqual([
       "0011_m2_multi_source_import.sql", "0012_import_draft_grants.sql", "0013_source_versions.sql",
-      "0014_monthly_reports.sql", "0019_review_center.sql", "0020_reconciliation_day_grants.sql",
+      "0014_monthly_reports.sql", "0019_review_center.sql", "0020_reconciliation_day_grants.sql", "0021_import_originals.sql",
     ]);
     let DB = await mf.getD1Database("DB");
     expect((await applyMigrations(DB, migrations)).applied).toEqual(migrations.map(m => m.name));
@@ -42,17 +41,15 @@ it("首次安装、升级、合成账单导入、月核和离线恢复", async (
     mf = localD1(live);
     DB = await mf.getD1Database("DB");
     await applyMigrations(DB, migrations.slice(0, 11));
+    await applyMigrations(DB, migrations.filter(m => m.name.startsWith("0022_")));
     const origin = "https://ledger.example.com";
-    const idp = new FakeExternalOAuth();
-    const app = createApp({ externalOAuth: idp });
-    const env = { DB, PUBLIC_ORIGIN: origin, BOOTSTRAP_SECRET: "synthetic" };
+    const app = createApp();
+    const env = { DB, IMPORT_ORIGINALS: await mf.getR2Bucket("IMPORT_ORIGINALS"), PUBLIC_ORIGIN: origin, BOOTSTRAP_SECRET: "synthetic-bootstrap-for-local-testing" };
     const request = (url: string, init: RequestInit) => app.fetch(new Request(new URL(url, origin), init), env);
     const headers = { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "same-origin" };
     const start = await request("/api/auth/bootstrap", { method: "POST", headers,
-      body: JSON.stringify({ provider: "github", secret: env.BOOTSTRAP_SECRET }) });
-    const callback = idp.authorize((await start.json() as { authorization_url: string }).authorization_url, "demo");
-    const auth = await request(callback.href, { headers: { ...headers, Cookie: start.headers.getSetCookie()[0]!.split(";")[0]! } });
-    const Cookie = auth.headers.getSetCookie().find(value => value.includes("ledger_session="))!.split(";")[0]!;
+      body: JSON.stringify({ username: "demo", password: "synthetic-password", invite_code: env.BOOTSTRAP_SECRET }) });
+    const Cookie = start.headers.getSetCookie().find(value => value.includes("ledger_session="))!.split(";")[0]!;
     const me = await request("/api/web/me", { headers: { ...headers, Cookie } });
     const session = { ...headers, Cookie, "X-CSRF-Token": (await me.json() as { csrf_token: string }).csrf_token };
     const token = await request("/api/tokens", { method: "POST", headers: session, body: JSON.stringify({ name: "demo" }) });
@@ -64,7 +61,7 @@ it("首次安装、升级、合成账单导入、月核和离线恢复", async (
       return (await res.json() as { account: { id: string } }).account.id;
     }
     const card = await account("示例储蓄卡");
-    expect((await applyMigrations(DB, migrations)).applied).toEqual(migrations.slice(11).map(m => m.name));
+    expect((await applyMigrations(DB, migrations)).applied).toEqual(migrations.slice(11).filter(m => !m.name.startsWith("0022_")).map(m => m.name));
     expect((await applyMigrations(DB, migrations)).applied).toEqual([]);
     console.log("已建立个人空间和储蓄卡，升级后再次迁移无变更。");
 
@@ -121,6 +118,10 @@ it("首次安装、升级、合成账单导入、月核和离线恢复", async (
     mf = localD1(restored);
     DB = await mf.getD1Database("DB");
     env.DB = DB;
+    env.IMPORT_ORIGINALS = await mf.getR2Bucket("IMPORT_ORIGINALS");
+    const original = await request(`/api/spaces/${space}/import-batches/${batch.id}/original`, { headers: session });
+    expect(original.status).toBe(200);
+    expect(Buffer.from(await original.arrayBuffer()).equals(csv(row))).toBe(true);
     expect((await DB.prepare("PRAGMA foreign_key_check").all()).results).toEqual([]);
     expect((await applyMigrations(DB, migrations)).applied).toEqual([]);
     const history = await request(monthly + "?version=1", { headers: session });

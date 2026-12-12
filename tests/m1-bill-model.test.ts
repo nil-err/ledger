@@ -4,11 +4,10 @@ import { completeIncomeAccount, recordIncome } from "../src/ledger/incomes";
 import { recordRefund } from "../src/ledger/refunds";
 import { resolveReviewItem } from "../src/ledger/review-queue";
 import { batchGuardStatement } from "../src/platform/d1";
-import { FakeExternalOAuth } from "./helpers/fake-external-oauth";
 import { createTestSeam } from "./helpers/seam";
 
 const ORIGIN = "https://ledger.example.com";
-const SECRET = "demo-bootstrap-secret";
+const SECRET = crypto.randomUUID();
 
 async function json<T>(response: Response, status: number): Promise<T> {
   const data = await response.json<T>();
@@ -17,19 +16,13 @@ async function json<T>(response: Response, status: number): Promise<T> {
 }
 
 async function setup() {
-  const idp = new FakeExternalOAuth();
-  const seam = await createTestSeam({ externalOAuth: idp,
+  const seam = await createTestSeam({
     envOverrides: { PUBLIC_ORIGIN: ORIGIN, BOOTSTRAP_SECRET: SECRET } });
   const writeHeaders = { "Content-Type": "application/json", Origin: ORIGIN, "Sec-Fetch-Site": "same-origin" };
   const start = await seam.fetch("/api/auth/bootstrap", {
-    method: "POST", headers: writeHeaders, body: JSON.stringify({ provider: "github", secret: SECRET }),
+    method: "POST", headers: writeHeaders, body: JSON.stringify({ username: "demo-m1-owner", password: "synthetic-password", invite_code: SECRET }),
   });
-  const { authorization_url } = await json<{ authorization_url: string }>(start, 200);
-  const callback = await seam.fetch(idp.authorize(authorization_url, "demo-m1-owner").toString(), {
-    headers: { Cookie: start.headers.getSetCookie()[0]!.split(";")[0]! },
-  });
-  expect(callback.status).toBe(303);
-  const cookie = callback.headers.getSetCookie().find((value) => value.includes("ledger_session="))!.split(";")[0]!;
+  const cookie = start.headers.getSetCookie().find((value) => value.includes("ledger_session="))!.split(";")[0]!;
   const me = await json<{ csrf_token: string }>(
     await seam.fetch("/api/web/me", { headers: { Cookie: cookie } }), 200,
   );

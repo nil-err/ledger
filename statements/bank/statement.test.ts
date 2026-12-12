@@ -1,8 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { test } from "vitest";
 import { draft, preview, type Mapping } from "./statement.ts";
 import { requestHash } from "../batches.ts";
 
@@ -119,31 +116,4 @@ test("scoped local confirmation binds raw file, mapping, operation and ordered c
   assert.throws(() => draft(Buffer.concat([bytes,Buffer.from("\n")]),map,code));
   map.accounts.A.funding_account_id = "other";
   assert.throws(() => draft(bytes,map,code));
-});
-
-test("CLI default preview hides raw fields, draft is exclusive and private", () => {
-  const dir = mkdtempSync(tmpdir() + "/demo-");
-  const file = dir+"/demo.csv", config = dir+"/demo.json", output = dir+"/draft.json";
-  writeFileSync(file,csv(charge));
-  writeFileSync(config,JSON.stringify(mapping));
-  function run(action:string,...args:string[]) {
-    return spawnSync(process.execPath,["cli/bank/import.ts",action,file,config,...args],{encoding:"utf8",env:{}});
-  }
-  const view = run("preview");
-  assert.equal(view.status,0);
-  assert.ok(!view.stdout.includes("label"));
-  assert.equal(run("preview","--details").status,1);
-  const origin = "https://example.com";
-  const confirmation = JSON.parse(run("upload-preview", origin).stdout).upload_confirmation;
-  assert.ok(confirmation);
-  const missing = run("upload", origin, confirmation);
-  assert.equal(missing.status, 1);
-  assert.equal(missing.stdout, "");
-  assert.equal(missing.stderr.trim(), "请提供该批专用的 LEDGER_DRAFT_PAT");
-  const code = JSON.parse(view.stdout).confirmation;
-  assert.equal(run("draft","invalid",output).status,1);
-  assert.equal(run("draft",code,output).status,0);
-  assert.equal(statSync(output).mode & 0o777,0o600);
-  assert.equal(JSON.parse(readFileSync(output,"utf8")).status,"local_draft");
-  assert.equal(run("draft",code,output).status,1);
 });

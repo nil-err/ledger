@@ -12,13 +12,12 @@ import type {
   ReimbursementRecord,
 } from "../src/ledger/reimbursements";
 import { applyMigrations, isForeignKeysEnabled } from "../src/platform/d1";
-import { FakeExternalOAuth } from "./helpers/fake-external-oauth";
 import { createTestSeam } from "./helpers/seam";
 
 const ORIGIN = "https://ledger.example.com";
 const RESOURCE = `${ORIGIN}/mcp`;
 const REDIRECT = "http://127.0.0.1:43210/callback";
-const BOOTSTRAP = "demo-t9-bootstrap-secret";
+const BOOTSTRAP = crypto.randomUUID();
 const JWT_SECRET = "demo-t9-jwt-signing-secret-value";
 
 type Session = {
@@ -33,11 +32,9 @@ type RefundResponse = RefundResult & { idempotent_replay: boolean };
 type PayoutResponse = RecordPayoutResult & { idempotent_replay: boolean };
 
 async function setup(initialTime = "2026-06-15T17:00:00.000Z") {
-  const idp = new FakeExternalOAuth();
   const seam = await createTestSeam({
     upToPrefix: "0008",
     initialTime,
-    externalOAuth: idp,
     envOverrides: {
       PUBLIC_ORIGIN: ORIGIN,
       BOOTSTRAP_SECRET: BOOTSTRAP,
@@ -88,16 +85,11 @@ async function setup(initialTime = "2026-06-15T17:00:00.000Z") {
 
   async function login(subject: string, invite?: string, forceLogin = false): Promise<Session> {
     const start = await post(invite || forceLogin ? "/api/auth/login" : "/api/auth/bootstrap", {
-      provider: "github",
-      ...(invite ? { invite_code: invite } : forceLogin ? {} : { secret: BOOTSTRAP }),
+      username: subject, password: "synthetic-password",
+      ...(invite ? { invite_code: invite } : forceLogin ? {} : { invite_code: BOOTSTRAP }),
     });
     expect(start.status, await start.clone().text()).toBe(200);
-    const { authorization_url } = await start.json<{ authorization_url: string }>();
-    const callback = await seam.fetch(idp.authorize(authorization_url, subject).toString(), {
-      headers: { Cookie: start.headers.get("Set-Cookie")!.split(";")[0]! },
-    });
-    expect(callback.status, await callback.clone().text()).toBe(303);
-    const cookie = callback.headers
+    const cookie = start.headers
       .getSetCookie()
       .find((value) => value.includes("ledger_session="))!
       .split(";")[0]!;
@@ -291,12 +283,10 @@ afterEach(async () => {
 
 describe("T9 reimbursements, partial payouts, LIFO over-reimbursement, next_claim_offset & two-basis summary", () => {
   it("applies 0001..0008 cleanly with exact 5 STRICT tables, 7 indexes, no T10+ tables, and preserves idempotency_records on upgrade", async () => {
-    const idp = new FakeExternalOAuth();
     // First apply 0001..0007 and insert a historical idempotency_records row via record_purchase
     const seam = await createTestSeam({
       upToPrefix: "0007",
       initialTime: "2026-06-15T17:00:00.000Z",
-      externalOAuth: idp,
       envOverrides: { PUBLIC_ORIGIN: ORIGIN, BOOTSTRAP_SECRET: BOOTSTRAP },
     });
     expect(seam.migrationResult?.applied).toHaveLength(7);
@@ -305,13 +295,9 @@ describe("T9 reimbursements, partial payouts, LIFO over-reimbursement, next_clai
     const start = await seam.fetch("/api/auth/bootstrap", {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: ORIGIN, "Sec-Fetch-Site": "same-origin" },
-      body: JSON.stringify({ provider: "github", secret: BOOTSTRAP }),
+      body: JSON.stringify({ username: "demo-upgrade-owner", password: "synthetic-password", invite_code: BOOTSTRAP }),
     });
-    const { authorization_url } = await start.json<{ authorization_url: string }>();
-    const cb = await seam.fetch(idp.authorize(authorization_url, "demo-upgrade-owner").toString(), {
-      headers: { Cookie: start.headers.get("Set-Cookie")!.split(";")[0]! },
-    });
-    const cookie = cb.headers.getSetCookie().find((v) => v.includes("ledger_session="))!.split(";")[0]!;
+    const cookie = start.headers.getSetCookie().find((v) => v.includes("ledger_session="))!.split(";")[0]!;
     const me = await (await seam.fetch("/api/web/me", { headers: { Cookie: cookie } })).json<{
       csrf_token: string;
       spaces: Array<{ id: string; kind: string }>;

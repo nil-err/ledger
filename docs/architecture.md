@@ -33,7 +33,7 @@
 - 不在 **Household Space** 内叠加记录级 `private/shared` 可见性字段；一期不做 `viewer` 只读角色，也不做行级“仅允许修改自己记录”锁（空间级 **Beneficiary** 与 **Settlement Role** 仅用于消费归属与筛选分组，不构成行级可见性 ACL）。
 - 一期不做成员间 AA 欠款清算（Splitwise），但保留 `payer_user_id`、`claimant_user_id`、`recipient_user_id`、`beneficiary_id` 及 `incomes(income_type = 'shared_recovery')` 支持按人筛选汇总与实收 AA/代付回款记录。
 - 不做强复式记账与账户余额实时强制对平（保留两层账户字典与可选余额校准快照）。
-- 不在 Cloudflare Worker 内代理大文件传输、执行图片压缩，也不在 Worker 服务端解密微信加密 `.xlsx` 或全量解析超大 `GB18030` `.csv`（均由本地 CLI 解密转码并按小分片经 PAT 上传）。
+- 不在 Cloudflare Worker 内代理大文件传输、执行图片压缩，也不在 Worker 服务端解密微信加密 `.xlsx` 或全量解析超大 `GB18030` `.csv`（浏览器解密转码，原件限 32 MiB，经鉴权校验摘要后保存到私有存储，结构化行分片上传）。
 
 ---
 
@@ -45,7 +45,7 @@
 flowchart TB
     subgraph Clients["客户端入口"]
         MCPClient["远程 AI Agent<br/>(Streamable HTTP MCP + OAuth 2.1)"]
-        LocalClient["本地 CLI / iOS 快捷指令 / 账单解析导入器<br/>(Bearer PAT, 本地解密 .xlsx / GB18030 .csv 分片上传)"]
+        LocalClient["自动化客户端 / iOS 快捷指令<br/>(Bearer PAT, 本地解密 .xlsx / GB18030 .csv 分片上传)"]
         Browser["极简 Web 看板<br/>(Static Assets + Same-Origin Session)"]
     end
 
@@ -66,8 +66,7 @@ flowchart TB
 
     subgraph Storage["持久化与外部依赖"]
         D1[("Cloudflare D1 (SQLite STRICT)<br/>复合外键业务表 + OAuth/PAT/Session/GC 队列")]
-        R2[("Cloudflare R2<br/>小票/发票原图")]
-        IdP["第三方 OAuth IdP<br/>(GitHub / Google，按环境开关)"]
+        R2[("Cloudflare R2<br/>小票/发票原图及私有账单原件")]
     end
 
     MCPClient --> EdgeGuard
@@ -83,13 +82,13 @@ flowchart TB
 
     Core --> D1
     MAttach --> R2
-    MAuth --> IdP
+    MImport --> R2
 ```
 
 ### 2.2 准入、MCP OAuth 2.1（RFC 8707 / 9728）与 DCR 防滥用
 
 1. **首启初始化（部署者密钥门禁）与邀请码原子核销**：
-   - **首启初始化**：必须校验请求携带的部署环境变量 `BOOTSTRAP_SECRET`（恒定时间比对，拒绝未授权首启），校验通过后才使用单例表 `system_state(singleton = 1)` 作为原子锁，在单次 `db.batch()` 内同时写入 `system_state(1)`、首位管理员 **User**、其 **Personal Space** 与 **Membership**；引导密钥授权一次浏览器绑定的外部登录。回调在首启批内同时创建第三方身份和 Web Session。并发或二次初始化由 `_batch_guard` 与单例主键阻止。首启成功后该入口永久关闭，推荐部署者在完成初始化后立即移除 `BOOTSTRAP_SECRET`。
+   - **首启初始化**：仅允许持有 `BOOTSTRAP_INVITE_CODE` 的用户从空库站点首页创建管理员。`_batch_guard` 断言用户与系统状态均为空，在同一事务内写入单例状态、管理员、本地凭据、个人空间、成员关系及 Web Session。详见 [ADR-0006](adr/0006-local-login.md)。
    - **邀请码原子核销**：所有注册写入（邀请码递增 + 目标空间活跃校验 + 用户 + Identity + 个人空间 + 家庭空间成员 + 核销日志）必须在**同一次 `db.batch()`** 内按以下顺序完成：
      1. 条件递增并打本次唯一 `attempt_token`：
         `UPDATE invite_codes SET used_count = used_count + 1, last_write_token = :attempt_token WHERE id = :id AND revoked_at IS NULL AND expires_at > :now AND used_count < max_uses;`
@@ -106,7 +105,7 @@ flowchart TB
           )
         );
         ```
-     3. 依次写入 `users`、`user_identities`、个人 `spaces`、`space_members`（及邀请码绑定的家庭空间成员）、回填 `users.default_space_id` 与 `invite_code_redemptions`。
+     3. 依次写入 `users`、`local_credentials`、个人 `spaces`、`space_members`（及邀请码绑定的家庭空间成员）、回填 `users.default_space_id` 与 `invite_code_redemptions`。
      - 竞争最后一次名额、已耗尽、已过期、已吊销或目标家庭空间已进入 `deleting` 时，步骤 2 触发 `CHECK (ok = 1)` 失败并整批回滚，**零残余用户、空间或成员**。
 2. **MCP OAuth 2.1 + PKCE (S256) + RFC 8707 资源绑定**：
    - 固定规范 MCP 资源 URI：`MCP_RESOURCE_URI = "${PUBLIC_ORIGIN}/mcp"`（不含尾部斜杠与查询串）。
@@ -138,9 +137,9 @@ flowchart TB
 | 凭证类型 | 签发/吊销机制 | 允许访问路径 | 明确禁止 / 门禁规则 |
 | --- | --- | --- | --- |
 | **OAuth 2.1 JWT** | 无状态签名 JWT（15m），强校验 `iss` / `aud = MCP_RESOURCE_URI` / `scope` / `tv` | 仅 `/mcp`（按 `ledger:read` / `ledger:write` 放行） | 禁止访问 `/api/web/*`、`/api/admin/*`、`/api/files/*`、`/api/imports/*`；禁止管理 PAT、邀请码、成员与解散空间 |
-| **草稿 PAT** | Web 会话逐批签发，D1 实时校验 PAT、授权和成员关系 | 仅 `POST /api/imports/batches` 和 `POST /api/imports/batches/:id/chunks` | 独占 `imports:draft`，禁止读取、提交、回滚、MCP 和附件操作，详见 §4.9 |
+| **草稿 PAT** | Web 会话逐批签发，D1 实时校验 PAT、授权和成员关系 | 仅 `POST /api/imports/batches`、`PUT /api/imports/batches/:id/original` 和 `POST /api/imports/batches/:id/chunks` | 独占 `imports:draft`，禁止读取、提交、回滚、MCP 和附件操作，详见 §4.9 |
 | **普通 PAT** | D1 存 SHA-256 哈希，Web 即时吊销（实时查 `revoked_at IS NULL`） | `/mcp`、`/api/files/presign`、`/api/files/:id/confirm`、`/api/files/:id/download-url`、`/api/imports/*`、`/api/export` | 受 `scopes_json` 约束；禁止访问 `/api/web/*` 与 `/api/admin/*`（一律 403）；禁止管理 PAT、变更 `owner`、生成邀请码或解散空间 |
-| **Web Session** | 第三方 OAuth 登录签发，D1 `web_sessions` 存哈希，立即吊销 | `/api/web/*`、`/oauth/authorize` 同意页、`/upload` 票据上传、`/api/admin/*`（额外要求 `users.is_admin = 1`） | 所有写操作强制通过同源 + Fetch Metadata + CSRF 校验；空间管理与解散额外校验 `space_members.role = 'owner'` 与 `users.token_version` |
+| **Web Session** | 本地密码与可选 TOTP 登录签发，D1 `web_sessions` 存哈希，立即吊销 | `/api/web/*`、`/oauth/authorize` 同意页、`/upload` 票据上传、`/api/admin/*`（额外要求 `users.is_admin = 1`） | 所有写操作强制通过同源 + Fetch Metadata + CSRF 校验；空间管理与解散额外校验 `space_members.role = 'owner'` 与 `users.token_version` |
 
 ### 2.4 浏览器与传输侧安全边界
 
@@ -152,7 +151,7 @@ flowchart TB
     2. **Fetch Metadata 校验**：必须携带 `Sec-Fetch-Site`，其值必须严格等于 `same-origin`；
     3. **会话绑定 CSRF Token**：请求头 `X-CSRF-Token` 的哈希必须匹配当前有效 `web_sessions.csrf_token_hash`。
   - 集成测试必须同时覆盖 `/api/web/*` 与 `/api/admin/*` 的跨源/缺 CSRF 拒绝用例。
-- **外部 IdP 登录回调防重放**：发起 GitHub / Google 登录前在 D1 `oauth_login_states` 写入 10 分钟有效的 `state_hash`、PKCE `pkce_verifier` 及（Google OIDC）`nonce_hash`，并绑定短时 `HttpOnly; Secure; SameSite=Lax` Cookie；回调时在单次原子提交中以 `used_attempt_id` + `_batch_guard` 一次性消耗 `state_hash` 并校验 OIDC `id_token` 的 `nonce`、`iss`、`aud`、`exp`。
+- **登录防重放**：TOTP 绑定、登录、恢复、关闭都校验凭据版本。登录核销与会话签发同批完成。
 - **CORS 策略**：`/api/web/*` 与 `/api/admin/*` 严格同源，不下发跨源凭据头；R2 Bucket CORS 仅放行精确 `PUBLIC_ORIGIN` 的 `PUT` / `GET` 与显式 `AllowedHeaders: ["Content-Type", "Content-Length", "If-None-Match"]`。
 
 ### 2.5 Space-first 实时权限、写入屏障与历史成员归属
@@ -187,7 +186,7 @@ CREATE TABLE _batch_guard (
   ok INTEGER NOT NULL CHECK (ok = 1)
 ) STRICT;
 
--- [Migration: T2] 用户、第三方身份、空间、成员、邀请码、登录态与 Web Session
+-- [Migration: T2] 用户、本地凭据（0022）、空间、成员、邀请码、登录态与 Web Session
 CREATE TABLE users (
   id TEXT PRIMARY KEY,
   display_name TEXT NOT NULL,
@@ -199,13 +198,23 @@ CREATE TABLE users (
   FOREIGN KEY (default_space_id, id) REFERENCES space_members(space_id, user_id) ON DELETE RESTRICT
 ) STRICT;
 
-CREATE TABLE user_identities (
-  id TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
-  provider TEXT NOT NULL CHECK (provider IN ('github', 'google')),
-  provider_subject TEXT NOT NULL,
-  created_at TEXT NOT NULL CHECK (created_at LIKE '%Z'),
-  UNIQUE (provider, provider_subject)
+CREATE TABLE local_credentials (
+  user_id TEXT PRIMARY KEY REFERENCES users(id),
+  username TEXT NOT NULL UNIQUE,
+  salt TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 0,
+  encrypted_seed TEXT,
+  recovery_hash TEXT,
+  pending_until INTEGER,
+  pending_session TEXT,
+  last_step INTEGER
+) STRICT;
+
+CREATE TABLE login_limits (
+  bucket TEXT PRIMARY KEY,
+  expires INTEGER NOT NULL,
+  attempts INTEGER NOT NULL
 ) STRICT;
 
 CREATE TABLE spaces (
@@ -252,20 +261,6 @@ CREATE TABLE invite_code_redemptions (
   PRIMARY KEY (invite_code_id, user_id)
 ) STRICT;
 
-CREATE TABLE oauth_login_states (
-  state_hash TEXT PRIMARY KEY,
-  provider TEXT NOT NULL CHECK (provider IN ('github', 'google')),
-  nonce_hash TEXT,                                       -- Google OIDC 必填
-  pkce_verifier TEXT NOT NULL,
-  cookie_binding_hash TEXT NOT NULL,
-  bootstrap INTEGER NOT NULL DEFAULT 0 CHECK (bootstrap IN (0, 1)),
-  invite_code_hash TEXT,
-  return_to TEXT NOT NULL DEFAULT '/',
-  expires_at TEXT NOT NULL CHECK (expires_at LIKE '%Z'),
-  used_at TEXT CHECK (used_at IS NULL OR used_at LIKE '%Z'),
-  used_attempt_id TEXT,
-  created_at TEXT NOT NULL CHECK (created_at LIKE '%Z')
-) STRICT;
 
 CREATE TABLE web_sessions (
   id TEXT PRIMARY KEY,
@@ -349,7 +344,6 @@ CREATE TABLE oauth_refresh_tokens (
   created_at TEXT NOT NULL CHECK (created_at LIKE '%Z')
 ) STRICT;
 
-CREATE INDEX idx_user_identities_user ON user_identities(user_id);
 CREATE INDEX idx_space_members_user ON space_members(user_id);
 CREATE INDEX idx_invite_codes_space ON invite_codes(space_id) WHERE space_id IS NOT NULL;
 CREATE INDEX idx_web_sessions_user ON web_sessions(user_id);
@@ -2174,18 +2168,18 @@ stateDiagram-v2
 | **资金实扣 / 立减 / 外币入账层**（实扣额、`bank_promo`、外币 `base_amount_cents`） | `bank_statement`（银行账单） > `payer_channel` / `consumer_channel`（支付通道账单） > `ecommerce`（电商账单） | 目标 `payments` 与其全部 `order_items` 均满足 `manually_edited_at IS NULL` 且 `allocation_frozen = 0`（且银行实扣额 ≤ 原资金腿之和、匹配无歧义） | 若目标已人工修改、存在已冻结明细（实付变动须人工走 T7 `allocation_adjustments`）、或银行实扣大于原额/多组合歧义：一律落 `conflict` 进待核对队列 |
 
    - **1 银行合并扣款 ↔ N 子单 `bank_promo` 分摊**：当 1 条银行实扣匹配 N 条未锁定且未冻结的通道 `payments` 且 `bank_debit < SUM(pre_funding_legs)` 时，总差额 `total_bank_promo = SUM(pre_funding_legs) - bank_debit` 按既有确定性最大余数法（权重为各子单原资金腿金额，同余按 `payment.id ASC`）分配到 N 条支付的 `bank_promo` 腿，同步重算各子单未冻结 `order_items` 并清除 `promo_unsplit = 0`。
-3. **50,000 行本地 CLI 解析、分片上传与可续传 `commit` / `rollback` 状态机（Q11）**：
-   - **本地 CLI 预处理**：微信加密 `.xlsx` 解密与支付宝 `GB18030` `.csv` 解码全部在本地 CLI 执行，输出规范化 JSON 分片（每片 50–100 行，单行带确定性 `source_row_key`），通过 PAT 调用 `/api/imports/batches` 建批次与 `/api/imports/batches/:id/chunks` 逐片上传（支持断点续传；单批累计 `row_count <= 50,000`）。
-   - 建批次传 `source_platform`、`source_layer`、`filename`，可带 `space_id` 和文件 SHA-256。分片传 `chunk_index` 与 `rows`，每片接受 1–100 行，JSON 上限 512 KiB。规范化行包含 `source_row_key`、`direction`、整数 `amount_cents`，可附 `occurred_on` / `occurred_at`、币种、原单号、商户单号、银行参考号与 `raw_payload`。导入端点仅接受 PAT。Web 会话通过空间路由预览、提交和撤销。
-   - **逐批批准的自动化上传（A3）**。客户端预览后固定创建请求体，包含显式 `space_id`、`source_platform`、`source_layer`、`filename`、文件原始字节的 64 位小写十六进制 `source_file_sha256` 和非空数组 `chunk_hashes`。第 i 项是序号 i 的 `rows` 数组摘要，序号从 0 开始。数组摘要与整个创建请求的 `request_hash` 都使用 `computeRequestHash`，递归按 JS 默认排序排列对象键、保留数组顺序、按 JSON.stringify 序列化标量、无额外空白，对 UTF-8 文本取 SHA-256，编码为无填充 base64url。文件留在本地，服务端只校验批准的摘要和实际上传行的一致性。
+3. **50,000 行浏览器解析、分片上传与可续传 `commit` / `rollback` 状态机（Q11）**：
+   - Web 会话使用 `/api/spaces/:spaceId/import-batches`，自动化 PAT 使用 `/api/imports/batches`。浏览器完成微信解密、支付宝转码、银行映射，按批确认后先建批，再 PUT 原件至 `/:id/original`，最后 POST `/:id/chunks`。原件保持加密外层，密码仅在本地内存使用。空间成员可经同路径 GET 取回。见[协议](../statements/README.md)。
+   - 分片传 `chunk_index` 与 `rows`，每片 1–100 行，JSON 上限 512 KiB。规范化行含确定性 `source_row_key`、`direction`、整数 `amount_cents` 和来源原文。单批最多 50,000 行。会话和普通 PAT 的文件清单落 `import_file_manifests`，草稿 PAT 沿用 `import_draft_grants`。两者均须确认原件及分片齐全才可提交。
+   - **逐批批准的自动化上传（A3）**。客户端预览后固定创建请求体，包含显式 `space_id`、`source_platform`、`source_layer`、`filename`、文件原始字节的 64 位小写十六进制 `source_file_sha256` 和非空数组 `chunk_hashes`。第 i 项是序号 i 的 `rows` 数组摘要，序号从 0 开始。数组摘要与整个创建请求的 `request_hash` 都使用 `computeRequestHash`，递归按 JS 默认排序排列对象键、保留数组顺序、按 JSON.stringify 序列化标量、无额外空白，对 UTF-8 文本取 SHA-256，编码为无填充 base64url。服务端校验原件字节与分片摘要。
    - 用户确认后由 Web 会话带 CSRF 调用 `POST /api/tokens`，提交 `name`、`scopes: ["imports:draft"]`、`space_id` 和 `request_hash`，可指定过期时间。D1 的 `import_draft_grants` 将授权与 PAT 关联，每次请求仍检查有效成员关系。变更空间、文件或解析结果须重新批准。通过 `DELETE /api/tokens/:tokenId` 撤权。
-   - 草稿 PAT 创建时必传 `Idempotency-Key`（1–128 字符，不含逗号），普通 PAT 可选。每个空间内的 `import_batch_draft` 键校验用户、凭证类型、草稿 PAT ID 与请求摘要。创建批次、登记键、绑定分片清单同批写入。同键重放返回原批次当前状态（201），内容冲突或同一授权另起新键返回 409。创建记录只缓存 ID，随空间保留，回滚后重放不会重建草稿。
-   - 上传时必须使用原草稿 PAT 并显式传 `space_id`。序号越界或摘要不匹配拒绝写入。所有提交入口在草稿转入提交前按清单长度检查已接收的不同序号数，缺片返回 `409 import_chunks_missing`。提交和回滚仍须独立授权。兼容旧客户端的普通 PAT 批次没有分片清单，无法判断末片缺失。
+   - 草稿 PAT 创建时必传 `Idempotency-Key`（1–128 字符，不含逗号），无文件的旧版结构化写入可选。每个空间内的 `import_batch_draft` 键校验用户、凭证类型、草稿 PAT ID 与请求摘要。创建批次、登记键、绑定分片清单同批写入。同键重放返回原批次当前状态（201），内容冲突或同一授权另起新键返回 409。创建记录只缓存 ID，随空间保留，回滚后重放不会重建草稿。
+   - 上传时必须使用原草稿 PAT 并显式传 `space_id`。序号越界或摘要不匹配拒绝写入。所有提交入口在草稿转入提交前按清单长度检查已接收的不同序号数，缺片返回 `409 import_chunks_missing`。提交和回滚仍须独立授权。兼容旧客户端的无文件普通 PAT 批次没有分片清单，无法判断末片缺失。
    - **双重幂等防重**：分片级由 `idempotency_records(scope = 'import_batch_chunk', idempotency_key = '<batch_id>:<chunk_index>')` 防重放，行级由 `source_records UNIQUE(space_id, source_platform, source_row_key)` 跨分片、跨重叠账期自动去重（仅净新增行计入本批 `row_count`）。
    - **草稿零污染历史原则**：分片写入 `draft` 阶段，仅将**本批全新实体**物化为 `reconcile_status = 'draft_import'`（对全部正式报表不可见）；所有涉及修改既有已提交记录的操作（亲属卡明细补全、银行立减校准、既有孤儿退款回挂、Tier-1 退款挂接既有已提交明细）仅写入 `source_records.planned_action_json` 供整批预览统计，**绝不在 `draft` 阶段改写已提交记录**，确保 `rollback` 绝对安全可逆。
    - **有界可续传 `commit` / `rollback`**：
      - `row_count <= 200` 且无大量跨单校准时，单次调用即可原子完成 `draft -> committed` 或 `draft -> rolled_back`；
-     - 大批次（`row_count > 200`，最高 50,000 行）先原子迁入过渡态 `committing` / `rolling_back`（`rolling_back` 进入前通过聚合 SQL 复核零冲突，进入后立即阻断外部编辑/新分片），随后由 CLI 或 Web 持续调用幂等推进接口（每次处理 50–100 行，满足 Cloudflare Workers 10ms CPU 与 D1 100 绑定参数上限，返回 `{ status, processed_count, row_count }`），直至全部处理完毕迁入终态 `committed` / `rolled_back`；`committing` 期间若某既有目标在草稿后被人工修改或冻结，乐观锁校验自动将该 `source_record` 降级为 `disposition = 'conflict'` 进待核对而不中止整批。
+     - 大批次（`row_count > 200`，最高 50,000 行）先原子迁入过渡态 `committing` / `rolling_back`（`rolling_back` 进入前通过聚合 SQL 复核零冲突，进入后立即阻断外部编辑/新分片），随后由自动化客户端或 Web 持续调用幂等推进接口（每次处理 50–100 行，满足 Cloudflare Workers 10ms CPU 与 D1 100 绑定参数上限，返回 `{ status, processed_count, row_count }`），直至全部处理完毕迁入终态 `committed` / `rolled_back`；`committing` 期间若某既有目标在草稿后被人工修改或冻结，乐观锁校验自动将该 `source_record` 降级为 `disposition = 'conflict'` 进待核对而不中止整批。
 
 ---
 
@@ -2195,7 +2189,7 @@ stateDiagram-v2
 
 | Module | 核心职责 | Interface 概览 | 依赖分类 |
 | --- | --- | --- | --- |
-| **Auth & Tenancy Module** | 原子首启、邀请码令牌核销、第三方 OAuth（`state`/`nonce`）、OAuth 2.1（RFC 8707/9728、单向 Refresh 家族、两层 DCR 与安全清理）、PAT、全路径 CSRF 与空间写入屏障 | `resolvePrincipal`, `assertSpaceAccess`, `bootstrapAdmin`, `redeemInvite`, `handleOAuth*`, `managePat`, `manageSpace` | D1 + `ExternalOAuthPort` + `ClockPort` |
+| **Auth & Tenancy Module** | 原子首启、邀请码令牌核销、本地密码与可选 TOTP、OAuth 2.1（RFC 8707/9728、单向 Refresh 家族、两层 DCR 与安全清理）、PAT、全路径 CSRF 与空间写入屏障 | `resolvePrincipal`, `assertSpaceAccess`, `bootstrapAdmin`, `redeemInvite`, `handleOAuth*`, `managePat`, `manageSpace` | D1 + `ClockPort` |
 | **Ledger Core Module** | 字典初始化（两层账户含 `investment`、双方向二级分类、`beneficiaries`）、脱敏命令幂等、合并支付原地复用、多腿 `payment_legs` 实付锚定、冻结分摊与双下限显式调整、BigInt 比率折算、累计差值退款本金与汇差、三态孤儿退款回挂、四类 `incomes`、多维查询与收支结余汇总 | `manageDictionaries`, `recordPurchase`, `recordRefund`, `recordTransfer`, `recordIncome`, `adjustFrozenAllocation`, `queryLedger`, `getSpendingSummary`, `resolveReviewItem` | D1 + `ClockPort` |
 | **Reimbursement Module** | `reimbursement_payouts` 流水、LIFO 超额归属、`reimbursement_adjustments` 复合 FK 冲抵与防环、两口径有效扣减 | `createOrUpdateReimbursement`, `recordPayout`, `recordAdjustment`, `planRefundReimbursementImpact`, `listReimbursements` | D1 + `ClockPort` |
 | **Asset & Consumable Module** | 不可变原购入成本 + 合法退款迁移 + 关联 `incomes.asset_sale_proceeds` 处置回款；消耗品单一购入去重、单件在用事件机与退货库存校验 | `manageAsset`, `listAssetsWithMetrics`, `manageConsumable`, `logConsumableEvent` | D1 + `ClockPort` |
@@ -2212,7 +2206,6 @@ stateDiagram-v2
    - 通过单命令外部接口验证并发冲突回滚（邀请码最后名额竞争、Refresh 并发轮换与重用吊销、空间解散与写入竞态、跨聚合乐观锁冲突、孤儿退款并发回挂、多源导入人工锁冲突保护、GC 崩溃重领与重复清理）；所有多源账单测试夹具一律使用虚构脱敏合成数据。
 2. **3 个真实外部 Port（领域 Fake + 独立 Adapter 契约测试）**：
    - **`ObjectStoragePort`**：领域测试用内存 Fake；独立 **R2 Adapter 契约测试**针对真实 Cloudflare R2 验收 SigV4、`Content-Length`、`If-None-Match: *`、ETag `CopySourceIfMatch` 与浏览器 CORS。
-   - **`ExternalOAuthPort`**：领域测试用可控 Fake IdP；独立 **IdP & MCP 契约测试**验收真实 GitHub/Google 回调（含 OIDC `nonce`）与 MCP RFC 8707/9728 Discovery。
    - **`ClockPort`**：虚拟时钟严格覆盖公历非法日期拒绝、固定毫秒 UTC 比较、DST 跨日边界、令牌/票据过期与默认时区变更语义。
 3. **明确拒绝的假 Seam**：不抽 DAO/Repository 接口、不 Mock SQL、不以裸内存 SQLite 替代 D1 binding。
 
@@ -2329,12 +2322,12 @@ sequenceDiagram
 | **M0** | （无迁移） | （无新表） | 精简全部现有 MCP 工具 Schema 至 `< 1.8KB` 并固化 CI 体积门禁 |
 | **M1** | `0010_m1_bill_model_core.sql` | 6 步重建 `accounts`/`categories`/`transfers`/`idempotency_records`/`payments`/`order_items`/`refunds`；新增 `beneficiaries`、`payment_legs`、`incomes` | 启用多腿实付、零自费/可空账户、四类收入、亲属卡/受益人、理财流转、孤儿/候选退款回挂与总览/待核对适配（暂不查 `source_records`/`assets`/`consumables`） |
 | **M2** | `0011_m2_multi_source_import.sql` | 6 步重建 `import_batches`（上限 50,000 行）；新增 `source_records`、`source_record_links` | 启用 PAT 分片草稿上传、多源去重与噪声留痕、分层权威渐进补全、`bank_promo` 校准、三梯队退款匹配、人工/冻结锁冲突队列与可续传 `commit`/`rollback` |
-| **A3** | `0012_import_draft_grants.sql` | 新增 `import_draft_grants` | [按清单授权草稿上传](../cli/README.md) |
+| **A3** | `0012_import_draft_grants.sql` | 新增 `import_draft_grants` | [按清单授权草稿上传](../statements/README.md) |
 | **A4** | `0013_source_versions.sql` | 扩展 `source_records` | [来源版本和重叠账期](source-versions.md) |
 | **A6** | `0014_monthly_reports.sql` | 新增 `monthly_reports` | [月核与跨月修订](monthly.md) |
 | **T12** | `0015_t12_assets.sql` | 新增 `assets`、`asset_file_links`、`asset_upload_tickets` | 在 `record_purchase`/`record_refund` 启用资产联动；二手出售直接复用 M1 的 `incomes(income_type = 'asset_sale_proceeds')`；启用资产附件直传 |
 | **T13** | `0016_t13_consumables.sql` | 新增 `consumables`、`consumable_logs` | 在 `record_purchase`/`record_refund` 启用消耗品入库与退货库存联动，复用 M1 支出方向 `categories` |
-| **T14–T15** | （无迁移） | （无新表） | 接入 M2 交付微信加密 `.xlsx` / 支付宝 `GB18030` `.csv`（T14）及淘宝/京东/银行账单（T15）本地 CLI 解析器与脱敏合成夹具联调 |
+| **T14–T15** | `0021_import_originals.sql` | `import_file_manifests` | 接入 M2 交付微信加密 `.xlsx` / 支付宝 `GB18030` `.csv`（T14）及淘宝/京东/银行账单（T15）浏览器解析器与脱敏合成夹具联调 |
 | **T16** | （无迁移） | （无新表） | 启用覆盖全部 M1/M2/T12/T13 表的全量 JSON+CSV 导出、完整逆 FK 序空间解散 GC 与 D1/R2 备份恢复演练 |
 
 ### 8.2 后续切片依赖 DAG（Phase 2.5 → Phase 3 / Phase 4）
@@ -2346,8 +2339,8 @@ flowchart LR
     M1 --> M2["M2: 多源对账层与 50k 分片导入 (0011)"]
     M1 --> T12["T12: 固定资产与售出回款联动 (0015, #14)"]
     M1 --> T13["T13: 日用消耗品与周期推算 (0016, #15)"]
-    M2 --> T14["T14: 微信/支付宝本地 CLI 导入器 (#16)"]
-    T14 --> T15["T15: 淘宝/京东/银行 CLI 与跨源校准 (#17)"]
+    M2 --> T14["T14: 微信/支付宝浏览器导入器 (#16)"]
+    T14 --> T15["T15: 淘宝/京东/银行导入器与跨源校准 (#17)"]
     M2 --> T16["T16: 全量导出、空间解散与备份恢复 (#18)"]
     T12 --> T16
     T13 --> T16
@@ -2360,9 +2353,9 @@ flowchart LR
 1. **T1（已合并，#3）：工程脚手架、健康检查与本地 D1 Binding Seam 底座**
    - **Blocked by**：None
    - **交付行为**：搭建 Cloudflare Workers + Hono + TypeScript + 静态前端骨架与脱敏模板；落地增量迁移 runner、`system_state`、`_batch_guard` 与 `/healthz`；建立 workerd/Miniflare 本地 D1 binding + `ClockPort` Seam 测试套件并实测演示乐观锁并发冲突与整批回滚。
-2. **T2（已合并，#4）：管理员首启初始化、邀请码原子核销、第三方 OAuth 登录与 Space-first 多空间底座**
+2. **T2（已合并，#4）：管理员首启初始化、邀请码原子核销、本地密码与可选 TOTP 登录与 Space-first 多空间底座**
    - **Blocked by**：T1
-   - **交付行为**：增量迁移 T2 表；实现带 `BOOTSTRAP_SECRET` 恒定时间校验的原子首启、邀请码 `last_write_token` + 目标空间 `active` `_batch_guard` 原子核销、GitHub/Google OAuth（`state` + OIDC `nonce`）、全路径同源+Fetch Metadata+CSRF Web Session、空间写入屏障与 Web 设置页空间/成员管理。
+   - **交付行为**：增量迁移 T2 表；实现带 `BOOTSTRAP_INVITE_CODE` 恒定时间校验的原子首启、邀请码 `last_write_token` + 目标空间 `active` `_batch_guard` 原子核销、本地密码与可选 TOTP、全路径同源+Fetch Metadata+CSRF Web Session、空间写入屏障与 Web 设置页空间/成员管理。
 3. **T3（已合并，#5）：个人 PAT 鉴权与无状态 Streamable HTTP MCP 基础网关**
    - **Blocked by**：T2
    - **交付行为**：增量迁移 `personal_access_tokens`；交付 Web PAT 创建与即时吊销 UI；上线无状态 Streamable HTTP MCP 端点并跑通 `list_spaces` / `set_default_space`。
@@ -2415,14 +2408,14 @@ flowchart LR
     - **Blocked by**：M1
     - **交付行为**：增量迁移 `0016_t13_consumables.sql`（复用 M1 支出方向 `categories`，不依赖 M2 `0011` 或 T12）；实现购入即计日常支出（`uq_consumable_logs_purchase_item` 去重）、未开封库存与单件在用 `open → finish` 硬约束、退货负库存防护与 `needs_review` 提示、平均周期与预计耗尽日推算、`manage_consumable`（`< 1.8KB`）与 Web 消耗品清单页。
 
-#### Phase 4：多源本地 CLI 导入器、全量导出与备份恢复演练
+#### Phase 4：多源浏览器导入器、全量导出与备份恢复演练
 
-17. **T14（更新 #16）：微信/支付宝历史账单本地 CLI 解析与分片导入器（接入 M2）**
+17. **T14（更新 #16）：微信/支付宝历史账单浏览器解析与分片导入器（接入 M2）**
     - **Blocked by**：M2
-    - **交付行为**：交付本地 Node/TypeScript CLI 工具（严禁在 Worker 服务端解析），支持微信加密 `.xlsx` 本地解密与支付宝 `GB18030` `.csv` 转码，清洗输出规范化 JSON 分片（50–100 行/片，含确定性 `source_row_key`、噪声行识别、亲属卡/理财/收入/退款字段映射），经 PAT 断点续传对接 M2 分片草稿/预览/确认/回滚接口，并配全脱敏合成微信/支付宝夹具端到端回归测试。
-18. **T15（更新 #17）：扩展电商与银行账单本地 CLI 解析器（淘宝 / 京东 / 银行卡账单）与跨源校准联调**
+    - **交付行为**：交付浏览器解析器（严禁在 Worker 服务端解析），支持微信加密 `.xlsx` 本地解密与支付宝 `GB18030` `.csv` 转码，清洗输出规范化 JSON 分片（50–100 行/片，含确定性 `source_row_key`、噪声行识别、亲属卡/理财/收入/退款字段映射），经 Web 会话或 PAT 断点续传对接 M2 分片草稿/预览/确认/回滚接口，并配全脱敏合成微信/支付宝夹具端到端回归测试。
+18. **T15（更新 #17）：扩展电商与银行账单浏览器解析器（淘宝 / 京东 / 银行卡账单）与跨源校准联调**
     - **Blocked by**：T14
-    - **交付行为**：扩展淘宝/京东（`ecommerce` 层，原地补全合并支付与亲属卡多 SKU 明细）及主流银行账单（`bank_statement` 层，自动校准 `promo_unsplit`、`bank_promo`、外币入账与 1:N 合并扣款）本地 CLI 解析器，配套跨源渐进补全与人工锁冲突脱敏合成回归测试。
+    - **交付行为**：扩展淘宝/京东（`ecommerce` 层，原地补全合并支付与亲属卡多 SKU 明细）及主流银行账单（`bank_statement` 层，自动校准 `promo_unsplit`、`bank_promo`、外币入账与 1:N 合并扣款）浏览器解析器，配套跨源渐进补全与人工锁冲突脱敏合成回归测试。
 19. **T16（更新 #18）：全量数据导出（JSON+CSV）、空间解散 GC 与 D1/R2 备份恢复演练模板**
     - **Blocked by**：M2, T12, T13
     - **交付行为**：交付 Web 设置页一键导出空间全量 JSON+CSV（覆盖全部 M1/M2/T12/T13 新表）、空间解散（`deleting` 写入屏障 + 排空所有 `pending`/`finalizing` 与 `file_gc_jobs` + 删 D1 前 `spaces/{space_id}/` 前缀列举复扫防 CopyObject 迟到写入 + §4.6 最新完整逆 FK 序清理与 `default_space_id` 回退个人空间）、脱敏的 D1 定期 SQL 备份 + R2 原件清单同步脚本、定时工作流模板及可执行的本地恢复演练脚本。

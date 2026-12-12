@@ -1,9 +1,12 @@
-import type { ExternalOAuthPort } from "./auth/external-oauth";
 import type { ClockPort } from "./platform/clock";
 import type { ObjectStoragePort } from "./platform/object-storage";
 
 export interface LedgerEnv {
   DB: D1Database;
+  IMPORT_ORIGINALS?: {
+    put(key: string, value: ArrayBuffer): Promise<unknown>;
+    get(key: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer> } | null>;
+  };
   ASSETS?: Fetcher;
   PUBLIC_ORIGIN?: string;
   RECONCILIATION_DAY_ENABLED?: string;
@@ -12,13 +15,9 @@ export interface LedgerEnv {
   OAUTH_DCR_ENABLED?: string;
   MAX_DYNAMIC_OAUTH_CLIENTS?: string;
   OAUTH_DCR_RATE_LIMITER?: RateLimit;
+  BOOTSTRAP_INVITE_CODE?: string;
   BOOTSTRAP_SECRET?: string;
-  OAUTH_GITHUB_ENABLED?: string;
-  GITHUB_OAUTH_CLIENT_ID?: string;
-  GITHUB_OAUTH_CLIENT_SECRET?: string;
-  OAUTH_GOOGLE_ENABLED?: string;
-  GOOGLE_OAUTH_CLIENT_ID?: string;
-  GOOGLE_OAUTH_CLIENT_SECRET?: string;
+  TOTP_KEY?: string;
   R2_S3_ENDPOINT?: string;
   R2_ACCOUNT_ID?: string;
   R2_BUCKET_NAME?: string;
@@ -30,6 +29,5 @@ export interface LedgerEnv {
 
 export interface AppDeps {
   clock: ClockPort;
-  externalOAuth: ExternalOAuthPort;
   objectStorage?: ObjectStoragePort;
 }

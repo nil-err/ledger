@@ -5,6 +5,7 @@
   "name": "ledger-test",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
   "assets": {
     "directory": "./dist/client",
     "binding": "ASSETS",
@@ -17,6 +18,9 @@
       "/upload"
     ]
   },
+  "r2_buckets": [
+    { "binding": "IMPORT_ORIGINALS", "bucket_name": "ledger-imports-test" }
+  ],
   "d1_databases": [
     {
       "binding": "DB",

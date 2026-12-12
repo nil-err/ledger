@@ -2,7 +2,6 @@ import { Hono } from "hono";
 import type { AppDeps } from "./env";
 import { ImportRollbackConflict } from "./ledger/import-batches";
 import { AuthError } from "./auth/identity";
-import { ProviderOAuth } from "./auth/external-oauth";
 import { registerIdentityRoutes, type WebEnv } from "./auth/routes";
 import { registerOAuthRoutes } from "./auth/oauth-routes";
 import { registerAttachmentRoutes } from "./ledger/attachment-routes";
@@ -44,7 +43,6 @@ export function createApp(partialDeps: Partial<AppDeps> = {}): Hono<WebEnv> {
   const clock = partialDeps.clock ?? new SystemClock();
   const deps: AppDeps = {
     clock,
-    externalOAuth: partialDeps.externalOAuth ?? new ProviderOAuth(clock),
     ...(partialDeps.objectStorage ? { objectStorage: partialDeps.objectStorage } : {}),
   };
 

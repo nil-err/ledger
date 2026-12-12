@@ -20,7 +20,7 @@ Single-context layout (`GLOSSARY.md` and `docs/adr/` at repo root). See `docs/ag
 
 - **运行与存储**：Cloudflare Workers + D1（SQLite）+ R2（附件对象存储）+ Workers Static Assets（极简前端）。
 - **语言与框架**：TypeScript + Hono + 无状态 Streamable HTTP MCP。
-- **认证与准入**：管理员首启初始化 + 邀请码注册（关闭公网开放注册）；第三方 OAuth 登录（GitHub / Google，按环境变量开关）；标准 OAuth 2.1（PKCE S256 + DCR，所有易变状态落 D1，严禁使用 KV 存高频写状态）与个人可吊销 PAT。
+- **认证与准入**：管理员首启初始化 + 邀请码注册（关闭公网开放注册）；本地用户名密码登录和可选 TOTP；标准 OAuth 2.1（PKCE S256 + DCR，所有易变状态落 D1，严禁使用 KV 存高频写状态）与个人可吊销 PAT。
 - **金额与时间**：所有金额统一以整数“分（`*_cents`）”存储，严禁浮点数金额计算；每个 **Space** 独立配置 **Base Currency**（默认 `CNY`）与默认时区（默认 `Asia/Shanghai`），所有自动回填日期必须按空间时区计算而非 UTC。
 - **架构与设计文档**：开发前先通读 `GLOSSARY.md`、`docs/adr/` 与 `docs/architecture.md`。
 
@@ -38,7 +38,7 @@ Single-context layout (`GLOSSARY.md` and `docs/adr/` at repo root). See `docs/ag
 - **尊重 ADR**：遇到与 `docs/adr/` 冲突的改动必须显式说明理由并先讨论，不得静默绕过。
 - **深模块（Deep Modules）**：遵循 `codebase-design` 词汇（**Module**、**Interface**、**Seam**、**Adapter**）：
   - 优先把复杂业务规则（分摊重算、幂等勾稽、报销冲抵状态机、资产折旧与消耗品推算）收敛到小接口、深实现的模块内部，避免薄封装透传。
-  - **测试面即接口面（The interface is the test surface）**：优先在最高有效 **Seam** 上做行为测试，使用本地可替代底座（如真实本地 SQLite/D1）测试端到端业务不变量，仅对真正跨进程/外部依赖（R2 签名、第三方 OAuth、时钟）引入 **Adapter**，避免为单实现制造假抽象。
+  - **测试面即接口面（The interface is the test surface）**：优先在最高有效 **Seam** 上做行为测试，使用本地可替代底座（如真实本地 SQLite/D1）测试端到端业务不变量，仅对真正跨进程/外部依赖（R2 签名、时钟）引入 **Adapter**，避免为单实现制造假抽象。
   - **替换而非叠加（Replace, don't layer）**：模块深化后，用接口级行为测试替代绑定内部实现的碎单元测试。
 
 ## Git 提交与 PR 门禁

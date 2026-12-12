@@ -24,6 +24,7 @@ wrangler.local.*
 *.sqlite3
 *.csv
 *.xlsx
+*.zip
 *.xls
 
 # Build artifacts & dependencies

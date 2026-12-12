@@ -1,6 +1,8 @@
+import type { LedgerEnv } from "../env";
 import { bankEvidence, evidenceLink, planBankRows, newBankEntryGuard, walletCredit } from "./bank-evidence";
 import { TOKEN_PATTERN } from "../auth/crypto";
 import { classifySourceRows } from "./import-versions";
+import { importOriginalKey } from "./import-storage";
 import { spaceWriteGuard } from "../auth/spaces";
 import { AuthError, guardedBatch } from "../auth/identity";
 import { batchGuardStatement, isBatchGuardConflictError } from "../platform/d1";
@@ -21,7 +23,7 @@ const STATE_CONFLICT = new AuthError(409, "import_batch_changed");
 const MISSING = new AuthError(404, "import_batch_not_found");
 type BatchStatus = "draft" | "committing" | "committed" | "rolling_back" | "rolled_back";
 type Batch = {
-  id: string; source_platform: string; source_layer: Layer; status: BatchStatus; version: number; row_count: number;
+  id: string; filename: string; created_by_user_id: string; source_file_sha256: string | null; source_platform: string; source_layer: Layer; status: BatchStatus; version: number; row_count: number;
   processed_count: number; chunk_count: number; summary_json: string;
 };
 type ActionData = { plan: Plan; data: Record<string, unknown> };
@@ -72,7 +74,7 @@ function assertKeys(input: Record<string, unknown>, allowed: string[]) {
 export async function createImportBatch(ctx: ActorContext, args: Record<string, unknown>,
   draftPatId: string | null, keyHeader: string | undefined) {
   assertKeys(args, ["space_id", "source_platform", "source_layer", "filename", "source_file_sha256",
-    ...(draftPatId ? ["chunk_hashes"] : []), ...(draftPatId && args.source_layer === "bank_statement" ? ["origin"] : [])]);
+    "chunk_hashes", ...(args.source_layer === "bank_statement" ? ["origin"] : [])]);
   const space = await importSpace(ctx, args.space_id);
   const layer = requiredText(args.source_layer) as Layer;
   if (!LAYERS.includes(layer)) throw new AuthError(400, "invalid_source_layer");
@@ -80,12 +82,19 @@ export async function createImportBatch(ctx: ActorContext, args: Record<string, 
   if (hash !== null && !/^[0-9a-f]{64}$/.test(hash)) throw new AuthError(400, "invalid_source_file_sha256");
   const { db } = ctx;
   const id = crypto.randomUUID();
+  const hashes = args.chunk_hashes;
+  const file = !!hash || !!draftPatId || ctx.credentialNamespace === "web" || hashes !== undefined;
+  if (file && (!hash || !Array.isArray(hashes) || !hashes.length || hashes.length > MAX_ROWS ||
+      hashes.some(value => typeof value !== "string" || !TOKEN_PATTERN.test(value)))) {
+    throw new AuthError(400, "invalid_draft_manifest");
+  }
   const create = insert(db, "import_batches", {
+    ...(Array.isArray(hashes) ? { summary_json: JSON.stringify({ expected_chunks: hashes.length }) } : {}),
     id, space_id: space.id, created_by_user_id: ctx.userId, source_layer: layer,
     source_platform: requiredText(args.source_platform, 64), filename: requiredText(args.filename), source_file_sha256: hash,
     status: "draft", created_at: ctx.clock.nowIso(),
   });
-  if (!draftPatId && keyHeader === undefined) {
+  if (!file && keyHeader === undefined) {
     await guardedBatch(db, [...writeGuards(ctx, space), create], STATE_CONFLICT);
     return requireBatch(db, space.id, id);
   }
@@ -94,11 +103,6 @@ export async function createImportBatch(ctx: ActorContext, args: Record<string, 
   const requestHash = await computeRequestHash({ ...args, space_id: space.id });
   const bindGrant: D1PreparedStatement[] = [];
   if (draftPatId) {
-    const hashes = args.chunk_hashes;
-    if (!hash || !Array.isArray(hashes) || !hashes.length ||
-        hashes.some((value) => typeof value !== "string" || !TOKEN_PATTERN.test(value))) {
-      throw new AuthError(400, "invalid_draft_manifest");
-    }
     const grant = await db.prepare("SELECT request_hash FROM import_draft_grants WHERE pat_id = ? AND space_id = ?")
       .bind(draftPatId, space.id).first<{ request_hash: string }>();
     if (!grant) throw new AuthError(403, "draft_grant_forbidden");
@@ -108,6 +112,11 @@ export async function createImportBatch(ctx: ActorContext, args: Record<string, 
       [draftPatId, space.id, requestHash]),
       db.prepare("UPDATE import_draft_grants SET batch_id = ?, chunk_hashes_json = ? WHERE pat_id = ?")
         .bind(id, JSON.stringify(hashes), draftPatId));
+  }
+  if (file && !draftPatId) {
+    bindGrant.push(insert(db, "import_file_manifests", {
+      space_id: space.id, batch_id: id, chunk_hashes_json: JSON.stringify(hashes),
+    }));
   }
   const result = await executeIdempotentCommand({
     db, clock: ctx.clock, spaceId: space.id, actorUserId: ctx.userId, credentialNamespace: ctx.credentialNamespace,
@@ -120,6 +129,52 @@ export async function createImportBatch(ctx: ActorContext, args: Record<string, 
     }),
   });
   return requireBatch(db, space.id, result.resourceId);
+}
+
+async function fileDigest(bytes: ArrayBuffer) {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export async function importOriginal(ctx: ActorContext, storage: LedgerEnv["IMPORT_ORIGINALS"],
+  spaceId: string, batchId: string, upload?: { request: Request; draftPatId: string | null }) {
+  const space = await importSpace(ctx, requiredText(spaceId));
+  const batch = await requireBatch(ctx.db, space.id, batchId);
+  const summary = JSON.parse(batch.summary_json);
+  if (!summary.expected_chunks || !batch.source_file_sha256) throw new AuthError(404, "import_original_missing");
+  const key = importOriginalKey(space.id, batch.id, batch.source_file_sha256);
+  if (!storage) throw new AuthError(503, "import_storage_unavailable");
+  if (upload) {
+    const grant = await ctx.db.prepare("SELECT pat_id FROM import_draft_grants WHERE space_id = ? AND batch_id = ?")
+      .bind(space.id, batch.id).first<string>("pat_id");
+    if (grant !== upload.draftPatId || batch.created_by_user_id !== ctx.userId)
+      throw new AuthError(403, "draft_grant_forbidden");
+    if (batch.status !== "draft") throw new AuthError(409, "import_batch_not_draft");
+    if (upload.request.headers.get("Content-Type") !== "application/octet-stream")
+      throw new AuthError(415, "invalid_original_type");
+    const bytes = await upload.request.arrayBuffer();
+    if (!bytes.byteLength || bytes.byteLength > 32 * 1024 * 1024) throw new AuthError(413, "invalid_original_size");
+    if (await fileDigest(bytes) !== batch.source_file_sha256) throw new AuthError(409, "import_digest_mismatch");
+    // A lost acknowledgement can only replay identical bytes at this key.
+    await storage.put(key, bytes);
+    await guardedBatch(ctx.db, [...writeGuards(ctx, space), batchGuard(ctx.db, space.id, batch),
+      ctx.db.prepare(`UPDATE import_batches SET summary_json = json_set(summary_json,'$.original_size',?),
+        version = version + 1 WHERE space_id = ? AND id = ? AND json_extract(summary_json,'$.original_size') IS NULL`)
+        .bind(bytes.byteLength, space.id, batch.id)], STATE_CONFLICT);
+    return new Response(null, { status: 204 });
+  }
+  if (!summary.original_size) throw new AuthError(404, "import_original_missing");
+  const object = await storage.get(key);
+  if (!object) throw new AuthError(404, "import_original_missing");
+  const bytes = await object.arrayBuffer();
+  if (bytes.byteLength !== summary.original_size || await fileDigest(bytes) !== batch.source_file_sha256)
+    throw new AuthError(409, "import_digest_mismatch");
+  const suffix = /\.(zip|csv|xlsx)$/i.exec(batch.filename)?.[1]?.toLowerCase() ?? "bin";
+  return new Response(bytes, { headers: {
+    "Content-Type": "application/octet-stream", "X-Content-Type-Options": "nosniff",
+    "Content-Disposition": `attachment; filename="statement.${suffix}"`,
+    "Cache-Control": "private, no-store", "X-Content-SHA256": batch.source_file_sha256,
+  } });
 }
 
 function isRetryableWrite(error: unknown) {
@@ -135,6 +190,17 @@ export async function ingestImportChunk(ctx: ActorContext, batchId: string, args
   const index = integer(args.chunk_index, 0, draftPatId ? MAX_ROWS - 1 : Number.MAX_SAFE_INTEGER);
   const values = args.rows;
   if (!Array.isArray(values) || values.length < 1 || values.length > 100) throw new AuthError(400, "invalid_chunk_size");
+  // Never persist decryption options accidentally passed alongside a row.
+  const pending: unknown[] = [...values];
+  while (pending.length) {
+    const item = pending.pop();
+    if (!item || typeof item !== "object") continue;
+    for (const [key, value] of Object.entries(item)) {
+      if (/^(?:(?:xlsx|zip|office|file|decrypt)[_-]?)?(?:password|passphrase)$/i.test(key))
+        throw new AuthError(400, "invalid_arguments");
+      if (value && typeof value === "object") pending.push(value);
+    }
+  }
   const { db } = ctx;
   const key = batchId + ":" + index;
   const hash = await computeRequestHash(values);
@@ -146,6 +212,18 @@ export async function ingestImportChunk(ctx: ActorContext, batchId: string, args
 
   for (let attempt = 0; attempt < 3; attempt++) {
     const batch = await requireBatch(db, space.id, batchId);
+    const manifest = JSON.parse(batch.summary_json);
+    if (manifest.expected_chunks) {
+      if (batch.created_by_user_id !== ctx.userId) throw new AuthError(403, "draft_grant_forbidden");
+      if (!manifest.original_size) throw new AuthError(409, "import_original_missing");
+      if (!grant) {
+        if (index >= manifest.expected_chunks) throw new AuthError(409, "idempotency_conflict");
+        const expected = await db.prepare(`SELECT json_extract(chunk_hashes_json, '$[' || ? || ']') AS expected
+          FROM import_file_manifests WHERE space_id = ? AND batch_id = ?`)
+          .bind(String(index), space.id, batchId).first<string>("expected");
+        if (expected !== hash) throw new AuthError(409, "idempotency_conflict");
+      }
+    }
     const replay = await db.prepare(`SELECT actor_user_id, request_hash, response_json FROM idempotency_records
       WHERE space_id = ? AND scope = 'import_batch_chunk' AND idempotency_key = ?`)
       .bind(space.id, key).first<{ actor_user_id: string; request_hash: string; response_json: string }>();
@@ -162,7 +240,7 @@ export async function ingestImportChunk(ctx: ActorContext, batchId: string, args
     const categories = new Map((await db.prepare(`SELECT direction, MIN(id) AS id FROM categories
       WHERE space_id = ? AND level = 2 AND is_archived = 0 GROUP BY direction`).bind(space.id)
       .all<{ direction: string; id: string }>()).results.map((category) => [category.direction, category.id]));
-    await planBankRows(db, space.id, incoming, !!grant);
+    await planBankRows(db, space.id, incoming, !!grant || !!manifest.expected_chunks);
     const matches = incoming.map((row) => row.review ? null
       : matchPaymentQuery(db, space.id, row, row.metadata.source_event_key));
     const refundQueries = incoming.filter((row) => !row.review && row.source.direction === "refund")
@@ -341,6 +419,10 @@ async function commit(ctx: ActorContext, space: ActiveSpace, original: Batch, si
     if (batch.status === "committed") return batch;
     if (batch.status !== "draft" && batch.status !== "committing") throw new AuthError(409, "import_batch_not_committable");
     if (batch.status === "draft") {
+      const manifest = JSON.parse(batch.summary_json);
+      if (manifest.expected_chunks && !manifest.original_size) throw new AuthError(409, "import_original_missing");
+      if (manifest.expected_chunks && batch.chunk_count !== manifest.expected_chunks)
+        throw new AuthError(409, "import_chunks_missing");
       // Each accepted index is in range and unique, even for fully deduplicated chunks.
       const expected = await db.prepare(`SELECT json_array_length(chunk_hashes_json) AS n
         FROM import_draft_grants WHERE space_id = ? AND batch_id = ?`).bind(space.id, batch.id).first<number>("n");
