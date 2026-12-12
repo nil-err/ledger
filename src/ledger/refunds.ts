@@ -1,3 +1,4 @@
+import { decision, posted } from "./review-decisions";
 import { hasReconciliableFunding, paymentFundingGuard } from "./payment-legs";
 import { assertKeys, checkBillReferences, hasBillModel } from "./bill-model";
 import { AuthError, guardedBatch } from "../auth/identity";
@@ -665,6 +666,7 @@ export async function reviewOrphanRefund(
   spaceId: unknown,
   action: "link_orphan_refund" | "reject_refund_candidate" | "confirm_orphan_refund",
   input: Record<string, unknown>,
+  review?: { paymentVersion: number | null },
 ) {
   assertKeys(input, action === "link_orphan_refund"
     ? ["refund_id", "order_item_id", "idempotency_key", "expected_version"]
@@ -692,17 +694,31 @@ export async function reviewOrphanRefund(
           const row = await readRefund();
           const orderItemId = suppliedTarget ?? row.candidate_order_item_id;
           if (!orderItemId) throw new AuthError(400, "invalid_order_item_id");
-          return planMatchedRefund(ctx, space, {
+          const plan = await planMatchedRefund(ctx, space, {
             orderItemId, refundAmount: BigInt(row.amount_cents), suppliedBase: BigInt(row.base_amount_cents),
             fxRatio: null, suppliedDate: row.refunded_on, externalRefundNo: row.external_refund_no,
             note: null, explicitCurrency: row.currency, idempotencyKey: null, metadata: row,
           }, attemptToken, conflict, true, row);
+          if (review) {
+            const result = plan.result;
+            if (row.reconcile_status !== "needs_review" || result.payment_version !== review.paymentVersion! + 1) throw conflict;
+            plan.statements.unshift(batchGuardStatement(db, `EXISTS (SELECT 1 FROM refunds r WHERE r.space_id=? AND r.id=? AND ${posted("r")})
+              AND EXISTS (SELECT 1 FROM order_items i JOIN orders o ON o.space_id=i.space_id AND o.id=i.order_id
+                JOIN payments p ON p.space_id=o.space_id AND p.id=o.payment_id
+                WHERE i.space_id=? AND i.id=? AND ${posted("i")} AND ${posted("o")} AND ${posted("p")})`,
+              [space.id, refundId, space.id, orderItemId]));
+            plan.statements.push(decision(ctx,space.id,"link",refundId,{
+              version:row.version+1, item:orderItemId, candidate:row.candidate_order_item_id,
+              payment:result.payment_id, paymentVersion:result.payment_version, amount:row.amount_cents, currency:row.currency,
+            }));
+          }
+          return plan;
         };
         if (key) {
           const command = await executeIdempotentCommand<RefundResult>({
             db, clock, spaceId: space.id, scope: "link_unmatched_refund", idempotencyKey: key,
             actorUserId: userId, credentialNamespace: ctx.credentialNamespace,
-            canonicalPayload: { refundId, orderItemId: suppliedTarget, expected },
+            canonicalPayload: { refundId, orderItemId: suppliedTarget, expected, ...(review ? { review } : {}) },
             async verifyAccess() { await resolveActiveSpace(db, userId, space.id); },
             async prepareCommit({ insertIdempotencyStatement, pruneExpiredIdempotencyStatement }) {
               const plan = await prepare();
@@ -723,6 +739,12 @@ export async function reviewOrphanRefund(
       const now = clock.nowIso();
       await guardedBatch(db, [
         ctx.credentialGuard(), spaceWriteGuard(db, space.id, userId),
+        ...(review ? [
+          batchGuardStatement(db,`EXISTS (SELECT 1 FROM refunds r WHERE r.space_id=? AND r.id=? AND ${posted("r")})`,[space.id,refundId]),
+          decision(ctx,space.id,status==="needs_review" ? "reject" : "orphan",refundId,{
+            version:row.version+1,candidate:row.candidate_order_item_id,amount:row.amount_cents,currency:row.currency,
+          }),
+        ] : []),
         db.prepare(`UPDATE refunds SET match_status = 'unmatched', candidate_order_item_id = NULL,
           reconcile_status = ?, version = version + 1, last_write_token = ?, updated_at = ?, manually_edited_at = ?
           WHERE space_id = ? AND id = ? AND version = ?`).bind(status, attemptToken, now, now, space.id, refundId, row.version),

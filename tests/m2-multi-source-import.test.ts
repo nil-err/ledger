@@ -265,7 +265,7 @@ it.each([
   expect(await a.db.prepare("SELECT COUNT(*) FROM payment_legs WHERE leg_type = 'bank_promo'").first("COUNT(*)")).toBe(0);
 });
 
-it("uses only eligible same-second payments for a combined bank debit without a reference", async () => {
+it("holds eligible same-second payments for review when a combined bank debit has no reference", async () => {
   const a = await setup();
   await a.ingest("demo-channel", [
     pay("demo-a", 100, { funding_account_id: a.fund }),
@@ -275,27 +275,31 @@ it("uses only eligible same-second payments for a combined bank debit without a 
     pay("demo-settled", 240, { funding_account_id: a.fund }),
   ]);
   await a.ingest("demo-bank", [pay("demo-settled-receipt", 240, { external_trade_no: "demo-settled" })], "bank_statement");
-  await a.ingest("demo-bank", [pay("demo-combined", 240, { funding_account_id: a.fund })], "bank_statement");
+  const bank = await a.ingest("demo-bank", [pay("demo-combined", 240, { funding_account_id: a.fund })], "bank_statement");
+  expect(await a.db.prepare(`SELECT p.external_payment_no FROM source_record_links l
+    JOIN payments p ON p.id=l.payment_id JOIN source_records s ON s.id=l.source_record_id
+    WHERE s.import_batch_id=? AND l.link_role='conflict_target' ORDER BY 1`).bind(bank).raw())
+    .toEqual([["demo-a"], ["demo-b"]]);
   const payments = await a.db.prepare("SELECT external_payment_no, amount_cents FROM payments ORDER BY external_payment_no").all();
   expect(payments.results).toEqual([
-    { external_payment_no: "demo-a", amount_cents: 80 },
-    { external_payment_no: "demo-b", amount_cents: 160 },
+    { external_payment_no: "demo-a", amount_cents: 100 },
+    { external_payment_no: "demo-b", amount_cents: 200 },
     { external_payment_no: "demo-other-currency", amount_cents: 240 },
     { external_payment_no: "demo-other-second", amount_cents: 240 },
     { external_payment_no: "demo-settled", amount_cents: 240 },
   ]);
   const promos = await a.db.prepare("SELECT amount_cents FROM payment_legs WHERE leg_type = 'bank_promo' ORDER BY amount_cents").all();
-  expect(promos.results).toEqual([{ amount_cents: 20 }, { amount_cents: 40 }]);
+  expect(promos.results).toEqual([]);
 });
 
 it.each([
-  { debit: 80, channelAmounts: [100], promos: [false], matched: false },
-  { debit: 100, channelAmounts: [100, 200], promos: [false, false], matched: true },
-  { debit: 80, channelAmounts: [100, 200], promos: [true, false], matched: true },
-  { debit: 100, channelAmounts: [100, 100], promos: [false, false], matched: false },
-  { debit: 300, channelAmounts: [100, 200], promos: [false, false], matched: false },
-  { debit: 80, channelAmounts: [100, 200], promos: [true, true], matched: false },
-])("requires a unique full amount or unsplit promo for a date-only debit of $debit against $channelAmounts", async (scenario) => {
+  { debit: 80, channelAmounts: [100], promos: [false], held: false },
+  { debit: 100, channelAmounts: [100, 200], promos: [false, false], held: true },
+  { debit: 80, channelAmounts: [100, 200], promos: [true, false], held: true },
+  { debit: 100, channelAmounts: [100, 100], promos: [false, false], held: true },
+  { debit: 300, channelAmounts: [100, 200], promos: [false, false], held: false },
+  { debit: 80, channelAmounts: [100, 200], promos: [true, true], held: true },
+])("reviews every plausible amount or unsplit promo for a date-only debit of $debit against $channelAmounts", async (scenario) => {
   const a = await setup();
   await a.ingest("demo-channel", scenario.channelAmounts.map((amount, i) =>
     pay("demo-pay-" + i, amount, { funding_account_id: a.fund, promo_unsplit: scenario.promos[i] })));
@@ -303,9 +307,9 @@ it.each([
     pay("demo-bank-purchase", scenario.debit, { funding_account_id: a.fund, occurred_at: null }),
   ], "bank_statement");
   expect(await a.db.prepare("SELECT conflict_count, enriched_count FROM import_batches WHERE id = ?").bind(bank).first())
-    .toEqual({ conflict_count: 0, enriched_count: Number(scenario.matched) });
+    .toEqual({ conflict_count: Number(scenario.held), enriched_count: 0 });
   expect(await a.db.prepare("SELECT COUNT(*) AS n FROM payments").first("n"))
-    .toBe(scenario.channelAmounts.length + Number(!scenario.matched));
+    .toBe(scenario.channelAmounts.length + Number(!scenario.held));
 });
 
 it("rolls back after a confirmed attachment is deleted and clears its used ticket", async () => {
@@ -386,4 +390,631 @@ it("commits later rows after a cross-platform duplicate of a posted refund", asy
   });
   expect(await a.db.prepare("SELECT SUM(amount_cents) AS cents FROM refunds WHERE reconcile_status != 'draft_import'").first("cents"))
     .toBe(28);
+});
+
+it("retains status revisions, rejects regressions and keeps locked accounting unchanged", async () => {
+  const a = await setup();
+  const platform = "demo-overlap";
+  const original = pay("demo-purchase", 20000, { funding_account_id: a.fund, source_account_id: "demo-wallet",
+    source_updated_at: "2026-01-02T00:00:00Z", occurred_on: "2026-01-02", raw_status: "支付成功" });
+  const first = await a.ingest(platform, [original]);
+  await a.db.prepare("UPDATE payments SET manually_edited_at = ?, reconcile_note = '手工备注'").bind(second).run();
+  const before = await a.db.prepare("SELECT * FROM payments").all();
+  const changed = { ...original, raw_status: "已退款", source_updated_at: "2026-02-03T00:00:00Z" };
+  const batch = await a.create(platform);
+  expect(await a.chunk(batch, [{ ...original, source_row_key: "demo-new-position" }, changed, changed]))
+    .toMatchObject({ accepted_count: 1, deduped_count: 2 });
+  const records = await a.call("manage_import_batch", { action: "list_records", batch_id: batch });
+  expect(records).toMatchObject({ total_count: 1, source_records: [{
+    source_account_id: "demo-wallet", source_row_key: "demo-purchase", disposition: "conflict",
+    revision: { before: { batch_id: first, raw_status: "支付成功" }, after: { raw_status: "已退款" }, late: false },
+  }] });
+  await a.db.prepare("UPDATE order_items SET allocation_frozen = 1").run();
+  const items = await a.db.prepare("SELECT * FROM order_items").all();
+  await a.finish(batch);
+  const revision = await a.db.prepare("SELECT id, version FROM source_records WHERE import_batch_id = ?")
+    .bind(batch).first<{ id: string; version: number }>();
+  expect(await a.check(a.request("POST", `/api/spaces/${a.space}/review-queue/resolve`, {
+    action: "resolve_source_conflict", source_record_id: revision!.id, expected_version: revision!.version,
+    resolution: "apply_incoming", reason: "示例复核" }, a.session), 409))
+    .toMatchObject({ error: "source_conflict_not_applicable" });
+  const next = await a.create(platform);
+  expect(await a.chunk(next, [changed, { ...original, raw_status: "处理中", source_updated_at: "2026-01-15T00:00:00Z" },
+    { ...changed, amount_cents: 19000 }])).toMatchObject({ accepted_count: 2, deduped_count: 1 });
+  await a.finish(next);
+  expect((await a.db.prepare("SELECT disposition_reason FROM source_records WHERE disposition = 'conflict' ORDER BY rowid")
+    .all()).results.map((r) => r.disposition_reason)).toEqual(["source_status_changed", "late_source_version", "source_amount_conflict"]);
+  expect((await a.db.prepare("SELECT * FROM payments").all()).results).toEqual(before.results);
+  expect((await a.db.prepare("SELECT * FROM order_items").all()).results).toEqual(items.results);
+  expect(await a.db.prepare("SELECT COUNT(*) FROM refunds").first("COUNT(*)")).toBe(0);
+  expect(await a.call("resolve_review_item", { action: "list", type: "source_conflicts" })).toMatchObject({ total_count: 3 });
+});
+
+it("counts only independent refund events and stages no second refund on revision", async () => {
+  const a = await setup();
+  const platform = "demo-wallet";
+  const charge = pay("demo-charge", 20000, { funding_account_id: a.fund, raw_status: "已退款" });
+  const returned = refund("demo-charge", 5000, { original_external_order_no: "demo-charge", raw_status: "退款成功" });
+  await a.ingest(platform, [charge]);
+  expect(await a.db.prepare("SELECT COUNT(*) AS n FROM refunds").first("n")).toBe(0);
+  await a.ingest(platform, [returned]);
+  const batch = await a.create(platform);
+  expect(await a.chunk(batch, [charge, returned, { ...returned, raw_status: "退款处理中" }]))
+    .toMatchObject({ accepted_count: 1, deduped_count: 2 });
+  await a.finish(batch);
+  expect((await a.db.prepare("SELECT amount_cents, match_status FROM refunds").all()).results)
+    .toEqual([{ amount_cents: 5000, match_status: "matched" }]);
+  expect(await a.db.prepare("SELECT allocated_payment_cents, allocation_frozen FROM order_items").first())
+    .toEqual({ allocated_payment_cents: 20000, allocation_frozen: 1 });
+});
+
+it("separates equal payments despite reused locators and quarantines missing transaction numbers", async () => {
+  const a = await setup();
+  const platform = "demo-equal";
+  const row = pay("demo-one", 25, { funding_account_id: a.fund });
+  const other = { ...row, external_trade_no: "demo-two", merchant_order_no: "demo-two" };
+  await a.ingest(platform, [row, other, { ...row, external_trade_no: null },
+    { ...row, direction: "refund", external_trade_no: null }]);
+  expect((await a.db.prepare("SELECT external_payment_no FROM payments ORDER BY external_payment_no").all()).results)
+    .toEqual([{ external_payment_no: "demo-one" }, { external_payment_no: "demo-two" }]);
+  expect(await a.db.prepare("SELECT COUNT(*) AS n FROM source_records WHERE disposition_reason = 'missing_source_identifier'")
+    .first("n")).toBe(2);
+  expect(await a.db.prepare("SELECT COUNT(*) AS n FROM refunds").first("n")).toBe(0);
+  const space_id = (await a.check<{ id: string }>(a.request("POST", "/api/spaces", { name: "示例家庭" }, a.session), 201)).id;
+  const batch = await a.check<{ id: string }>(a.request("POST", a.path, { space_id, source_platform: platform,
+    source_layer: "payer_channel", filename: "synthetic.csv" }, a.pat), 201);
+  const separate = pay("demo-one", 25);
+  expect(await a.check(a.request("POST", a.path + "/" + batch.id + "/chunks",
+    { space_id, rows: [separate], chunk_index: 0 }, a.pat))).toMatchObject({ accepted_count: 1 });
+  expect(await a.db.prepare("SELECT COUNT(*) AS n FROM payments WHERE space_id = ?").bind(space_id).first("n")).toBe(1);
+});
+
+it("does not lose a payment to an overlapping reversible draft", async () => {
+  const a = await setup();
+  const row = pay("demo-draft");
+  const original = await a.create("demo-overlap");
+  await a.chunk(original, [row]);
+  const next = await a.create("demo-overlap");
+  await a.chunk(next, [row], 0, 409);
+  await a.finish(original, "rollback");
+  expect(await a.chunk(next, [row])).toMatchObject({ accepted_count: 1 });
+  await a.finish(next);
+  expect(await a.db.prepare("SELECT COUNT(*) AS n FROM payments").first("n")).toBe(1);
+});
+
+it("keeps equal identifiers in separate source accounts out of the automatic Payment matcher", async () => {
+  const a = await setup();
+  const row = pay("demo-shared", 42, { source_account_id: "demo-a", funding_account_id: a.fund });
+  const other = { ...row, source_account_id: "demo-b" };
+  await a.ingest("demo-wallet", [row]);
+  const batch = await a.ingest("demo-wallet", [other]);
+  expect(await a.call("manage_import_batch", { action: "list_records", batch_id: batch }))
+    .toMatchObject({ source_records: [{ source_account_id: "demo-b", disposition_reason: "source_account_conflict",
+      targets: [], revision: null }] });
+  expect(await a.chunk(await a.create("demo-wallet"), [other, row])).toMatchObject({ deduped_count: 2 });
+});
+
+it.each(["demo-a", "demo-b"])("keeps distinct payer events when a merchant number equals the next trade number (%s)", async (account) => {
+  const a = await setup();
+  const platform = "demo-wallet";
+  const first = pay("tx1", 100, { source_account_id: "demo-a", merchant_order_no: "tx2", funding_account_id: a.fund });
+  const second = pay("tx2", 100, { source_account_id: account, merchant_order_no: "m2", funding_account_id: a.fund });
+  await a.ingest(platform, [first]);
+  await a.ingest(platform, [second]);
+  expect((await a.db.prepare(`SELECT s.external_trade_no, p.external_payment_no, p.amount_cents
+    FROM source_records s JOIN source_record_links l ON l.space_id = s.space_id AND l.source_record_id = s.id
+    JOIN payments p ON p.space_id = l.space_id AND p.id = l.payment_id
+    WHERE s.source_platform = ? AND l.link_role = 'primary' ORDER BY s.external_trade_no`).bind(platform).all()).results)
+    .toEqual(["tx1", "tx2"].map((id) => ({ external_trade_no: id, external_payment_no: id, amount_cents: 100 })));
+  expect(await a.chunk(await a.create(platform), [second, { ...second, raw_status: "已退款" }]))
+    .toMatchObject({ deduped_count: 1, accepted_count: 1 });
+  expect(await a.db.prepare("SELECT COUNT(*) AS n FROM payments").first("n")).toBe(2);
+});
+
+async function planned(a: Awaited<ReturnType<typeof setup>>, batch: string) {
+  return a.db.prepare("SELECT json_extract(summary_json, '$.planned_refund_match_count') AS n FROM import_batches WHERE id = ?")
+    .bind(batch).first("n");
+}
+
+it.each(["single", "chunks", "steps", "batches"])("projects the same original across %s in both row orders", async (mode) => {
+  const a = await setup();
+  for (const reverse of [false, true]) {
+    const key = reverse ? "late" : "early";
+    const rows = [pay(key, 100, { funding_account_id: a.fund }),
+      refund("credit-" + key, 25, { original_external_order_no: key, destination_account_id: a.fund })];
+    if (reverse) rows.reverse();
+    let batch = await a.create("demo");
+    if (mode === "chunks" || mode === "batches") {
+      await a.chunk(batch, [rows[0]!]);
+      if (mode === "batches") {
+        await a.finish(batch);
+        if (reverse) expect(await a.db.prepare("SELECT match_status FROM refunds WHERE external_refund_no = 'credit-late'")
+          .first("match_status")).toBe("unmatched");
+        batch = await a.create("demo");
+      }
+      await a.chunk(batch, [rows[1]!], mode === "chunks" ? 1 : 0);
+    } else await a.chunk(batch, rows);
+    expect.soft(await planned(a, batch)).toBe(reverse ? 0 : 1);
+    if (mode === "steps") await a.step(batch, "commit", 1);
+    await a.finish(batch);
+    const result = await a.db.prepare(`SELECT r.id, r.version, r.match_status, i.allocation_frozen, p.external_payment_no
+      FROM refunds r JOIN order_items i ON i.id = COALESCE(r.order_item_id,r.candidate_order_item_id)
+      JOIN orders o ON o.id = i.order_id JOIN payments p ON p.id = o.payment_id WHERE r.external_refund_no = ?`)
+      .bind("credit-" + key).first();
+    expect(result).toMatchObject({ match_status: reverse ? "candidate" : "matched", allocation_frozen: Number(!reverse),
+      external_payment_no: key });
+    if (reverse) await a.call("resolve_review_item", { action: "link_orphan_refund", refund_id: result!.id,
+      expected_version: result!.version, idempotency_key: "demo-link" });
+  }
+  expect(await a.db.prepare("SELECT COUNT(*), SUM(principal_base_cents) FROM refunds WHERE match_status='matched'").raw())
+    .toEqual([[2, 50]]);
+  expect(await a.db.prepare("SELECT SUM(allocation_frozen) FROM order_items").raw()).toEqual([[2]]);
+});
+
+it("reserves earlier partial refunds across chunks without freezing ambiguous normalized originals", async () => {
+  const a = await setup();
+  await a.ingest("demo", [pay("limit")]);
+  const batch = await a.create("demo");
+  await a.chunk(batch, [refund("one", 70, { original_external_order_no: "limit" })]);
+  await a.chunk(batch, [refund("two", 31, { original_external_order_no: "limit" }),
+    refund("late", 20, { original_external_order_no: "late" }), pay("late_1"), pay("late_2"),
+    pay("mid_1"), refund("middle", 20, { original_external_order_no: "mid" }), pay("mid_2")], 1);
+  expect.soft(await planned(a, batch)).toBe(1);
+  await a.finish(batch);
+  expect(await a.db.prepare("SELECT external_refund_no, match_status FROM refunds ORDER BY 1").raw())
+    .toEqual([["late", "unmatched"], ["middle", "unmatched"], ["one", "matched"], ["two", "unmatched"]]);
+  expect(await a.db.prepare("SELECT SUM(allocation_frozen) FROM order_items").raw()).toEqual([[1]]);
+});
+
+it("does not freeze or propose another payment channel's exact number in either order", async () => {
+  const a = await setup();
+  async function channel(name: string) {
+    return (await a.check<{ account: { id: string } }>(a.request("POST", `/api/spaces/${a.space}/accounts`,
+      { name, account_kind: "payment_channel" }, a.session), 201)).account.id;
+  }
+  const first = await channel("示例渠道甲");
+  const second = await channel("示例渠道乙");
+  await a.ingest("demo-a", [pay("early", 100, { channel_account_id: first })]);
+  const batch = await a.ingest("demo-b", ["early", "late"].map(key =>
+    refund("credit-" + key, 25, { original_external_order_no: key, channel_account_id: second })));
+  await a.ingest("demo-a", [pay("late", 100, { channel_account_id: first })]);
+  expect.soft(await planned(a, batch)).toBe(0);
+  expect(await a.db.prepare("SELECT match_status, candidate_order_item_id FROM refunds").raw())
+    .toEqual([["unmatched", null], ["unmatched", null]]);
+  expect(await a.db.prepare("SELECT SUM(allocation_frozen) FROM order_items").raw()).toEqual([[0]]);
+});
+
+it.each(["reference", "timestamp", "date"])("leaves a single bank debit against mixed funding for review by %s", async mode => {
+  const a = await setup();
+  const legs = [a.fund, a.fund2].map((funding_account_id, index) => ({
+    leg_type: "funding_account", funding_account_id, amount_cents: [60, 40][index],
+  }));
+  await a.ingest("demo-wallet", [pay("mixed", 100, { payment_legs: legs }), pay("unknown", 90, { occurred_on: "2026-05-01" })]);
+  const batch = await a.create("demo-bank", "bank_statement");
+  await a.chunk(batch, [pay("single", 60, { funding_account_id: a.fund, occurred_at: mode === "date" ? null : second,
+    merchant_order_no: mode === "reference" ? "mixed" : null })]);
+  expect.soft(await a.db.prepare("SELECT conflict_count FROM import_batches WHERE id=?").bind(batch).first("conflict_count")).toBe(1);
+  await a.finish(batch);
+  expect(await a.db.prepare(`SELECT external_payment_no, p.amount_cents, p.base_amount_cents, p.funding_account_id,
+    p.reconcile_status, SUM(l.amount_cents), SUM(l.base_amount_cents) FROM payments p LEFT JOIN payment_legs l
+    ON l.payment_id=p.id GROUP BY p.id ORDER BY 1`).raw()).toEqual([
+    ["mixed", 100, 100, null, "reconciled", 100, 100], ["unknown", 90, 90, null, "needs_review", null, null],
+  ]);
+  expect(await a.db.prepare("SELECT funding_account_id,amount_cents FROM payment_legs ORDER BY amount_cents DESC").raw())
+    .toEqual([[a.fund, 60], [a.fund2, 40]]);
+  expect(await a.db.prepare("SELECT disposition FROM source_records WHERE source_row_key='single'").first("disposition")).toBe("conflict");
+});
+
+it("withdraws an earlier preview when a later chunk introduces an ambiguous key", async () => {
+  const a = await setup();
+  const batch = await a.create("demo");
+  await a.chunk(batch, [pay("prefix_1", 100, { merchant_order_no: "distinct" }),
+    refund("before", 80, { original_external_order_no: "prefix" })]);
+  expect(await planned(a, batch)).toBe(1);
+  await a.chunk(batch, [pay("prefix_２"), refund("after", 60, { original_external_order_no: "distinct" })], 1);
+  expect(await planned(a, batch)).toBe(1);
+  expect(await a.db.prepare(`SELECT source_row_key, json_extract(planned_action_json,'$.plan.refund_match.status')
+    FROM source_records WHERE direction='refund' ORDER BY 1`).raw()).toEqual([["after", "matched"], ["before", null]]);
+  await a.finish(batch);
+  expect(await a.db.prepare("SELECT external_refund_no, match_status FROM refunds ORDER BY 1").raw())
+    .toEqual([["after", "matched"], ["before", "unmatched"]]);
+});
+
+it("revokes an automatic historical candidate on collision and respects a confirmed orphan", async () => {
+  const a = await setup();
+  await a.ingest("demo", [refund("open", 10, { original_external_order_no: "group" }),
+    refund("confirmed", 20, { original_external_order_no: "group" })]);
+  const orphan = await a.db.prepare("SELECT id, version FROM refunds WHERE external_refund_no='confirmed'").first();
+  await a.call("resolve_review_item", { action: "confirm_orphan_refund", refund_id: orphan!.id, expected_version: orphan!.version });
+  await a.ingest("demo", [pay("group_1")]);
+  const states = () => a.db.prepare("SELECT match_status, reconcile_status FROM refunds ORDER BY external_refund_no").raw();
+  expect(await states()).toEqual([["unmatched", "reconciled"], ["candidate", "needs_review"]]);
+  await a.ingest("demo", [pay("ｇroup_2")]);
+  expect(await states()).toEqual([["unmatched", "reconciled"], ["unmatched", "needs_review"]]);
+});
+
+it("checks leading zeros, multi-item orders, currency, dates and the inclusive 180-day hint window", async () => {
+  const a = await setup();
+  const batch = await a.create("demo");
+  await a.chunk(batch, [
+    pay("00123"), pay("split", 100, { items: [{ gross_order_cents: 20 }, { gross_order_cents: 80 }] }),
+    pay("edge", 100, { raw_status: "退款", occurred_on: "2025-12-12", counterparty_name: "甲" }),
+    pay("old", 100, { raw_status: "退款", occurred_on: "2025-12-11", counterparty_name: "乙" }),
+    refund("a", 25, { original_external_order_no: "123" }),
+    refund("b", 25, { original_external_order_no: "00123", currency: "USD", base_amount_cents: 175 }),
+    refund("c", 25, { original_external_order_no: "00123", occurred_on: "2026-05-31" }),
+    refund("d", 20, { original_external_order_no: "split" }),
+    refund("e", 25, { merchant_order_no: null, counterparty_name: "甲" }),
+    refund("f", 25, { merchant_order_no: null, counterparty_name: "乙" }),
+    refund("g", 25, { original_external_order_no: "００１２３" }),
+  ]);
+  expect(await planned(a, batch)).toBe(1);
+  const expected = [["unmatched"], ["unmatched"], ["unmatched"], ["candidate"], ["candidate"], ["unmatched"], ["matched"]];
+  expect(await a.db.prepare(`SELECT COALESCE(json_extract(planned_action_json,'$.plan.refund_match.status'),'unmatched')
+    FROM source_records WHERE direction='refund' ORDER BY source_row_key`).raw()).toEqual(expected);
+  await a.finish(batch);
+  expect(await a.db.prepare("SELECT match_status FROM refunds ORDER BY external_refund_no").raw()).toEqual(expected);
+  expect(await a.db.prepare("SELECT SUM(allocation_frozen) FROM order_items").raw()).toEqual([[1]]);
+});
+
+it("does not trim a second numeric suffix from a CLI-derived original and attach to a shorter key", async () => {
+  const a = await setup();
+  const batch = await a.ingest("demo", [
+    pay("demo"), refund("demo_1_2", 25, { original_external_order_no: "demo_1" }),
+    refund("later_1_2", 25, { original_external_order_no: "later_1" }), pay("later"),
+  ]);
+  expect(await planned(a, batch)).toBe(0);
+  expect(await a.db.prepare("SELECT match_status, candidate_order_item_id FROM refunds").raw())
+    .toEqual([["unmatched", null], ["unmatched", null]]);
+  expect(await a.db.prepare("SELECT SUM(allocation_frozen) FROM order_items").raw()).toEqual([[0]]);
+});
+
+it("does not calibrate a different funding account or combine different accounts under one bank reference", async () => {
+  const a = await setup();
+  await a.ingest("demo-wallet", [
+    pay("first", 100, { funding_account_id: a.fund, bank_ref_no: "combined" }),
+    pay("second", 100, { funding_account_id: a.fund2, bank_ref_no: "combined" }),
+  ]);
+  await a.ingest("demo-bank", [
+    pay("other", 80, { funding_account_id: a.fund2, merchant_order_no: "first" }),
+    pay("combined-debit", 180, { bank_ref_no: "combined" }),
+  ], "bank_statement");
+  expect(await a.db.prepare("SELECT disposition FROM source_records WHERE source_layer='bank_statement'").raw())
+    .toEqual([["conflict"], ["conflict"]]);
+  expect(await a.db.prepare("SELECT amount_cents FROM payment_legs").raw()).toEqual([[100], [100]]);
+});
+
+it("conserves own funds across a cross-month refund and credit repayment without recording another expense", async () => {
+  const a = await setup();
+  const { account: card } = await a.check<{ account: { id: string } }>(a.request("POST", `/api/spaces/${a.space}/accounts`,
+    { name: "示例信用卡", account_kind: "funding_account", funding_subtype: "credit_card", billing_day: 5, due_day: 23 },
+    a.session), 201);
+  await a.ingest("demo-wallet", [pay("january", 20000, { occurred_on: "2026-01-15", occurred_at: null,
+    funding_account_id: card.id, raw_status: "部分退款" })]);
+  const credits = [
+    refund("february", 5000, { original_external_order_no: "january", destination_account_id: card.id,
+      occurred_on: "2026-02-01", occurred_at: null }),
+    pay("repay", 15000, { direction: "transfer", transfer_type: "credit_repayment", from_account_id: a.fund,
+      to_account_id: card.id, occurred_on: "2026-02-02", occurred_at: null }),
+  ];
+  await a.ingest("demo-wallet", credits);
+  await a.ingest("demo-wallet", credits);
+  expect(await a.db.prepare(`SELECT (SELECT SUM(amount_cents) FROM payment_legs WHERE funding_account_id = ?1)
+    - (SELECT SUM(amount_cents) FROM refunds WHERE destination_account_id = ?1)
+    - (SELECT SUM(amount_cents) FROM transfers WHERE to_account_id = ?1 AND from_account_id = ?2),
+    (SELECT SUM(amount_cents) FROM transfers WHERE from_account_id = ?2)`).bind(card.id, a.fund).raw()).toEqual([[0, 15000]]);
+  for (const [month, amount] of [["01", 15000], ["02", 0]]) {
+    expect(await a.call("get_spending_summary", { date_from: `2026-${month}-01`, date_to: `2026-${month}-28` }))
+      .toMatchObject({ total_net_expense_base_cents: amount });
+  }
+});
+
+it("does not freeze an original that appeared in another batch after preview", async () => {
+  const a = await setup();
+  const batch = await a.create("demo");
+  await a.chunk(batch, [refund("credit", 30, { original_external_order_no: "late" })]);
+  expect(await planned(a, batch)).toBe(0);
+  await a.ingest("demo-other", [pay("late")]);
+  await a.finish(batch);
+  expect(await a.db.prepare("SELECT match_status, reconcile_status, order_item_id FROM refunds").raw())
+    .toEqual([["candidate", "needs_review", null]]);
+  expect(await a.db.prepare("SELECT allocation_frozen FROM order_items").raw()).toEqual([[0]]);
+});
+
+it("keeps B's refund away from A's posted purchase when B's same number is under review", async () => {
+  const a = await setup();
+  const original = pay("shared", 100, { funding_account_id: a.fund, source_account_id: "wallet-a", raw_status: "部分退款" });
+  await a.ingest("demo", [original]);
+  await a.ingest("demo", [{ ...original, source_row_key: "other", source_account_id: "wallet-b" }]);
+  expect(await a.db.prepare("SELECT disposition, disposition_reason FROM source_records WHERE source_row_key='other'").raw())
+    .toEqual([["conflict", "source_account_conflict"]]);
+  const batch = await a.create("demo");
+  await a.chunk(batch, [
+    refund("credit-b", 25, { source_account_id: "wallet-b", original_external_order_no: "shared" }),
+    refund("hint-b", 25, { source_account_id: "wallet-b", original_external_order_no: "missing" }),
+  ]);
+  expect.soft(await planned(a, batch)).toBe(0);
+  await a.finish(batch);
+  expect(await a.db.prepare("SELECT match_status,reconcile_status,order_item_id,candidate_order_item_id FROM refunds").raw())
+    .toEqual(Array(2).fill(["unmatched", "needs_review", null, null]));
+  expect(await a.db.prepare("SELECT allocation_frozen FROM order_items").raw()).toEqual([[0]]);
+  const valid = await a.ingest("demo", [refund("credit-a", 25, { source_account_id: "wallet-a", original_external_order_no: "shared" })]);
+  expect(await planned(a, valid)).toBe(1);
+  expect(await a.db.prepare("SELECT match_status FROM refunds WHERE external_refund_no='credit-a'").first("match_status"))
+    .toBe("matched");
+});
+
+it("honors the original source account for projected purchases and historical candidates", async () => {
+  const a = await setup();
+  const batch = await a.create("demo");
+  const payment = (key: string) => pay(key, 100, { source_account_id: "wallet-a" });
+  const credit = (key: string, account = "wallet-b") => refund("credit-" + key, 20,
+    { source_account_id: account, original_external_order_no: key });
+  const other = (key: string) => ({ ...payment(key), source_account_id: "wallet-b" });
+  await a.chunk(batch, [payment("early"), other("early"), credit("early"), credit("late"), payment("late"), other("late"),
+    credit("same", "wallet-a"), payment("same"), payment("chunk")]);
+  await a.chunk(batch, [other("chunk"), credit("chunk")], 1);
+  expect(await a.db.prepare("SELECT COUNT(*) FROM source_records WHERE disposition_reason='source_account_conflict'").raw())
+    .toEqual([[3]]);
+  expect.soft(await planned(a, batch)).toBe(0);
+  await a.finish(batch);
+  expect(await a.db.prepare("SELECT original_external_order_no,match_status FROM refunds ORDER BY 1").raw())
+    .toEqual([["chunk", "unmatched"], ["early", "unmatched"], ["late", "unmatched"], ["same", "candidate"]]);
+  expect(await a.db.prepare("SELECT SUM(allocation_frozen) FROM order_items").raw()).toEqual([[0]]);
+});
+
+it.each([
+  { mode: "other", conflict: true },
+  { mode: "mixed", conflict: true },
+  { mode: "contradictory", conflict: true },
+  { mode: "partial", conflict: true },
+  { mode: "same", conflict: false },
+  { mode: "same-window", conflict: true },
+])("uses explicit bank funding evidence for $mode in both preview and commit", async ({ mode, conflict }) => {
+  const a = await setup();
+  await a.ingest("wallet", [pay("original", 100, { funding_account_id: a.fund })]);
+  const leg = (funding_account_id: string, amount_cents: number) => ({ leg_type: "funding_account", funding_account_id, amount_cents });
+  const payment_legs = mode === "mixed" ? [leg(a.fund, 40), leg(a.fund2, 40)] :
+    [leg(mode === "other" || mode === "contradictory" ? a.fund2 : a.fund, mode === "partial" ? 60 : 80)];
+  const batch = await a.create("bank", "bank_statement");
+  await a.chunk(batch, [pay("debit", 80, {
+    merchant_order_no: mode === "same-window" ? null : "original", payment_legs,
+    ...(mode === "contradictory" ? { funding_account_id: a.fund } : {}),
+  })]);
+  expect.soft(await a.db.prepare(`SELECT conflict_count, json_extract(summary_json,'$.planned_enrichment_count')
+    FROM import_batches WHERE id = ?`).bind(batch).raw()).toEqual([[Number(conflict), Number(!conflict)]]);
+  await a.finish(batch);
+  expect.soft(await a.db.prepare("SELECT disposition, disposition_reason FROM source_records WHERE source_row_key='debit'").raw())
+    .toEqual(conflict ? [["conflict", mode === "same-window" ? "ambiguous_payment_match" : "incompatible_funding_legs"]]
+      : [["enriched", null]]);
+  expect(await a.db.prepare("SELECT amount_cents, platform_discount_cents, funding_account_id FROM payments").raw())
+    .toEqual([[conflict ? 100 : 80, conflict ? 0 : 20, a.fund]]);
+  expect(await a.db.prepare("SELECT leg_type, amount_cents, funding_account_id FROM payment_legs ORDER BY leg_type").raw())
+    .toEqual(conflict ? [["funding_account", 100, a.fund]] : [["bank_promo", 20, null], ["funding_account", 80, a.fund]]);
+});
+
+it.each([
+  { mode: "same-second", conflict: true },
+  { mode: "date-only", conflict: true },
+  { mode: "second-account-only", conflict: true },
+  { mode: "different-time", conflict: false },
+  { mode: "different-merchant", conflict: false },
+  { mode: "different-amount", conflict: false },
+  { mode: "disjoint-accounts", conflict: false },
+])("checks split bank overlap for $mode before posting and on replay", async ({ mode, conflict }) => {
+  const a = await setup();
+  const leg = (funding_account_id: string, amount_cents: number) => ({ leg_type: "funding_account", funding_account_id, amount_cents });
+  const wallet = mode === "second-account-only" ? { funding_account_id: a.fund2 } :
+    { payment_legs: [leg(a.fund, 40), leg(a.fund2, 40)] };
+  await a.ingest("wallet", [pay("orig", 80, wallet)]);
+  const snapshot = () => Promise.all(["payments", "payment_legs", "orders", "order_items"]
+    .map(table => a.db.prepare("SELECT * FROM " + table + " ORDER BY id").raw()));
+  const before = await snapshot();
+  const accounts = [a.fund, a.fund2];
+  if (mode === "disjoint-accounts") {
+    for (const i of [0, 1]) {
+      const { account } = await a.check<{ account: { id: string } }>(a.request("POST", `/api/spaces/${a.space}/accounts`,
+        { name: "独立账户" + i, account_kind: "funding_account", funding_subtype: "cash" }, a.session), 201);
+      accounts[i] = account.id;
+    }
+  }
+  const amount = mode === "different-amount" ? 90 : 80;
+  const rows = [pay("debit", amount, {
+    merchant_order_no: null, counterparty_name: mode === "different-merchant" ? "另一商户" : "示例 商户",
+    occurred_at: mode === "date-only" ? null : mode === "different-time" ? day + "T12:00:00Z" : second,
+    payment_legs: [leg(accounts[0]!, 40), leg(accounts[1]!, amount - 40)],
+  })];
+  const batch = await a.create("bank", "bank_statement");
+  await a.chunk(batch, rows);
+  expect.soft(await a.db.prepare(`SELECT conflict_count, json_extract(summary_json,'$.planned_enrichment_count')
+    FROM import_batches WHERE id = ?`).bind(batch).raw()).toEqual([[Number(conflict), 0]]);
+  if (conflict) expect.soft(await snapshot()).toEqual(before);
+  await a.finish(batch);
+  const expected = { total_net_expense_base_cents: conflict ? 80 : 80 + amount };
+  const summary = () => a.call("get_spending_summary", { date_from: day, date_to: day });
+  expect(await summary()).toMatchObject(expected);
+  if (conflict) {
+    expect(await a.db.prepare(`SELECT l.link_role, p.external_payment_no FROM source_records s
+      JOIN source_record_links l ON l.source_record_id = s.id JOIN payments p ON p.id = l.payment_id
+      WHERE s.source_row_key = 'debit'`).raw()).toEqual([["conflict_target", "orig"]]);
+  }
+  await a.ingest("bank", rows, "bank_statement");
+  expect.soft(await a.db.prepare("SELECT source_row_key, disposition FROM source_records ORDER BY 1").raw())
+    .toEqual([["debit", conflict ? "conflict" : "linked"], ["orig", "linked"]]);
+  expect(await summary()).toMatchObject(expected);
+  if (conflict) expect(await snapshot()).toEqual(before);
+  else expect(await a.db.prepare("SELECT COUNT(*) FROM payments").raw()).toEqual([[2]]);
+});
+
+it.each([
+  { count: 33, merchant: "last", reason: "ambiguous_payment_match", net: 2640 },
+  { count: 33, merchant: "new", reason: null, net: 2720 },
+  { count: 34, merchant: "last", reason: "payment_candidates_truncated", net: 2720 },
+  { count: 34, merchant: "first", reason: "payment_candidates_truncated", net: 2720 },
+  { count: 34, merchant: "new", reason: "payment_candidates_truncated", net: 2720 },
+])("distinguishes a complete split candidate window from truncation ($count, $merchant)", async ({ count, merchant, reason, net }) => {
+  const a = await setup();
+  const payment_legs = [a.fund, a.fund2].map(funding_account_id => ({ leg_type: "funding_account", funding_account_id, amount_cents: 40 }));
+  await a.ingest("wallet", Array.from({ length: count }, (_, i) => pay("orig" + i, 80,
+    { counterparty_name: "示例商户" + i, payment_legs })));
+  // The query breaks ties by payment ID, not by insertion order.
+  const merchants = await a.db.prepare("SELECT merchant_name FROM orders ORDER BY payment_id").raw<string>();
+  const counterparty_name = merchant === "new" ? "独立商户" : merchants[merchant === "last" ? count - 1 : 0]![0];
+  const rows = [pay("debit", 80, { merchant_order_no: null, occurred_at: null, counterparty_name, payment_legs })];
+  const batch = await a.create("bank", "bank_statement");
+  const original = () => Promise.all(["payments", "payment_legs", "orders", "order_items"]
+    .map(table => a.db.prepare("SELECT * FROM " + table + " ORDER BY id").raw()));
+  const before = await original();
+  const summary = () => a.call("get_spending_summary", { date_from: day, date_to: day });
+  await a.chunk(batch, rows);
+  expect.soft(await a.db.prepare("SELECT conflict_count, enriched_count FROM import_batches WHERE id=?").bind(batch).raw())
+    .toEqual([[Number(!!reason), 0]]);
+  await a.finish(batch);
+  expect.soft(await summary()).toMatchObject({ total_net_expense_base_cents: net });
+  await a.ingest("bank", rows, "bank_statement");
+  expect.soft(await summary()).toMatchObject({ total_net_expense_base_cents: net });
+  expect.soft(await a.db.prepare("SELECT source_platform, disposition, disposition_reason, COUNT(*) FROM source_records GROUP BY 1,2,3 ORDER BY 1").raw())
+    .toEqual([["bank", reason ? "conflict" : "linked", reason, 1], ["wallet", "linked", null, count]]);
+  if (count === 34) expect.soft(await a.db.prepare(`SELECT COUNT(*) FROM source_record_links l JOIN source_records s
+    ON s.id = l.source_record_id WHERE s.source_platform = 'bank'`).raw()).toEqual([[0]]);
+  if (reason) expect(await original()).toEqual(before);
+});
+
+it("confirms consecutive months separately from live reports and preserves both versions after a late refund", async () => {
+  const a = await setup();
+  const base = `/api/spaces/${a.space}`;
+  async function add(funding_subtype: string) {
+    const result = await a.check<{ account: { id: string } }>(a.request("POST", base + "/accounts",
+      { name: funding_subtype, account_kind: "funding_account", funding_subtype }, a.session), 201);
+    return result.account.id;
+  }
+  const card = await add("credit_card");
+  const debit = await add("debit_card");
+  const jan = base + "/monthly/2026-01", feb = base + "/monthly/2026-02";
+  const post = (url: string, body: object, status = 200) =>
+    a.check(a.request("POST", url, body, a.session), status);
+  const get = (url: string) => a.check(a.request("GET", url, undefined, a.session));
+  const source = { source_account_id: "demo-a", occurred_at: null };
+  const charge = pay("jan-charge", 20000, { ...source, funding_account_id: card, occurred_on: "2026-01-15" });
+  const ignored = pay("closed", 50, { ...source, direction: "neutral", occurred_on: "2026-01-03" });
+  const control = { source_platform: "demo", source_layer: "payer_channel", source_account_id: "demo-a",
+    currency: "CNY", reference: "demo-export-01", count: 2, amount_cents: 20050 };
+  const bank = { account_id: card, currency: "CNY", reference: "demo-bank-01",
+    opening_cents: 0, debit_cents: 20000, credit_cents: 0, closing_cents: 20000 };
+  const first = { sources: [control], statements: [bank,
+    { ...bank, account_id: debit, opening_cents: 15000, closing_cents: 15000, debit_cents: 0 }] };
+  await a.ingest("demo", [charge, ignored]);
+  expect(await a.chunk(await a.create("demo"), [charge, ignored])).toMatchObject({ deduped_count: 2, row_count: 0 });
+  expect(await post(jan + "/preview", { sources: first.sources })).toMatchObject({ after: {
+    wallet_covered: true, bank_balanced: false, pending: false, sources: [{ processed: 1, excluded: 1, pending: 0 }] } });
+  const original = await post(jan + "/preview", first);
+  expect(original).toMatchObject({ before: null, after: { bank_balanced: true, total_net_expense_base_cents: 20000 } });
+  expect(await post(jan + "/confirm", { ...first, preview_hash: original.preview_hash })).toMatchObject({ version: 1 });
+  const credits = [
+    refund("feb-refund", 5000, { ...source, original_external_order_no: "jan-charge", destination_account_id: card,
+      occurred_on: "2026-02-01" }),
+    pay("feb-repay", 15000, { ...source, direction: "transfer", transfer_type: "credit_repayment",
+      from_account_id: debit, to_account_id: card, occurred_on: "2026-02-02" }),
+  ];
+  const stale = await post(jan + "/preview", first);
+  const batch = await a.create("demo");
+  await a.chunk(batch, credits);
+  expect(await a.step(batch, "commit", 1)).toMatchObject({ status: "committing" });
+  await post(feb + "/preview", {}, 409);
+  await a.finish(batch);
+  expect(await a.step(batch)).toMatchObject({ status: "committed" });
+  expect(await a.chunk(await a.create("demo"), credits)).toMatchObject({ deduped_count: 2 });
+  await post(jan + "/confirm", { ...first, preview_hash: stale.preview_hash }, 409);
+  const febCard = { ...bank, reference: "demo-bank-02", opening_cents: 20000,
+    debit_cents: 0, credit_cents: 20000, closing_cents: 0 };
+  const febDebit = { ...bank, account_id: debit, reference: "demo-debit-02", opening_cents: 15000,
+    debit_cents: 15000, closing_cents: 0 };
+  const second = { sources: [{ ...control, reference: "demo-export-02", amount_cents: 20000 }],
+    statements: [febCard, febDebit] };
+  for (const mismatch of [{ closing_cents: 1 }, { debit_cents: 1, credit_cents: 20001 }]) {
+    expect(await post(feb + "/preview", { ...second, statements: [{ ...febCard, ...mismatch }, febDebit] }))
+      .toMatchObject({ after: { bank_balanced: false } });
+  }
+  const next = await post(feb + "/preview", second);
+  expect(next).toMatchObject({ after: { bank_balanced: true, wallet_covered: true, total_net_expense_base_cents: 0,
+    balances: expect.arrayContaining([expect.objectContaining({ id: card, movement_cents: -20000 }),
+      expect.objectContaining({ id: debit, movement_cents: -15000 })]) } });
+  await post(feb + "/confirm", { ...second, preview_hash: next.preview_hash });
+  const revision = await post(jan + "/preview", first);
+  expect(revision).toMatchObject({ expense_delta_base_cents: -5000, before: { version: 1, report: original.after },
+    after: { total_net_expense_base_cents: 15000, refunds: [{ match_status: "matched", refunded_on: "2026-02-01" }] } });
+  expect(await get(jan)).toMatchObject({ versions: [{ version: 1 }] });
+  await post(jan + "/confirm", { ...first, preview_hash: revision.preview_hash });
+  expect(await get(jan)).toMatchObject({ versions: [{ version: 2 }, { version: 1 }] });
+  expect(await get(jan + "?version=1")).toMatchObject({ report: original.after });
+  expect(await get(jan + "?version=2")).toMatchObject({ report: revision.after });
+  expect((await a.request("POST", "/api/web/logout", undefined, a.session)).status).toBe(204);
+  await post(jan + "/confirm", { ...first, preview_hash: revision.preview_hash }, 401);
+  expect((await a.request("GET", jan, undefined, a.session)).status).toBe(401);
+});
+
+it("separates unresolved source versions and missing funds from export coverage", async () => {
+  const a = await setup();
+  const row = pay("no-funds", 90, { source_account_id: "demo" });
+  await a.ingest("demo", [row, { ...row, raw_status: "新状态" }]);
+  const url = `/api/spaces/${a.space}/monthly/2026-06/preview`;
+  const source = { source_account_id: "demo", source_platform: "demo", source_layer: "payer_channel",
+    currency: "CNY", reference: "demo-export", amount_cents: 90, count: 1 };
+  const preview = (value: object) => a.check(a.request("POST", url, { sources: [value] }, a.session));
+  expect(await preview(source)).toMatchObject({ after: { wallet_covered: true, pending: true, bank_balanced: false,
+    sources: [{ pending: 2, revisions: 1, count: 1, amount_cents: 90 }],
+    unassigned: [{ account_id: null, debit_cents: 90 }] } });
+  expect(await preview({ ...source, amount_cents: 100 })).toMatchObject({ after: {
+    wallet_covered: false, sources: [{ difference_cents: 10 }] } });
+});
+
+it.each([
+  { mode: "single-leg", count: 1, debit: 50, reason: "ambiguous_payment_match" },
+  { mode: "full", count: 33, debit: 3200, reason: null },
+  { mode: "truncated", count: 34, debit: 3200, reason: "payment_candidates_truncated" },
+  { mode: "late", count: 34, debit: 3200, reason: "payment_candidates_truncated" },
+])("bank evidence boundary $mode keeps preview, posting, replay and monthly reconciliation consistent",
+async ({ mode, count, debit, reason }) => {
+  const a = await setup();
+  const base = `/api/spaces/${a.space}`;
+  const { account } = await a.check<{ account: { id: string } }>(a.request("POST", base + "/accounts",
+    { name: "示例储蓄卡", account_kind: "funding_account", funding_subtype: "debit_card" }, a.session), 201);
+  const purchases = Array.from({ length: count }, (_, i) => pay("purchase-" + i, 100, {
+    funding_account_id: account.id, merchant_order_no: "shared-order", counterparty_name: "商户甲",
+  }));
+  await a.ingest("wallet", mode === "late" ? purchases.slice(0, 33) : purchases);
+  const rows = [pay("receipt", debit, mode === "single-leg" ? {
+    merchant_order_no: null, counterparty_name: "商户乙",
+    payment_legs: [{ leg_type: "funding_account", amount_cents: debit, funding_account_id: account.id }],
+  } : { merchant_order_no: "shared-order" })];
+  const batch = await a.create("bank", "bank_statement");
+  const snapshot = () => Promise.all(["payments", "payment_legs", "orders", "order_items"].map(table =>
+    a.db.prepare("SELECT * FROM " + table + " ORDER BY id").raw()));
+  const before = await snapshot();
+  await a.chunk(batch, rows);
+  const held = !!reason && mode !== "late";
+  expect.soft(await a.db.prepare(`SELECT conflict_count,json_extract(summary_json,'$.planned_enrichment_count')
+    FROM import_batches WHERE id=?`).bind(batch).raw()).toEqual([[Number(held), Number(!held)]]);
+  expect(await snapshot()).toEqual(before);
+  if (mode === "late") await a.ingest("wallet", purchases.slice(33));
+  const original = await snapshot();
+  await a.finish(batch);
+  const expected = reason ? count * 100 : debit;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt) await a.ingest("bank", rows, "bank_statement");
+    expect.soft(await a.db.prepare(`SELECT disposition, disposition_reason FROM source_records
+      WHERE source_layer='bank_statement'`).raw()).toEqual([[reason ? "conflict" : "enriched", reason]]);
+    const links = await a.db.prepare(`SELECT l.link_role FROM source_record_links l JOIN source_records s
+      ON s.id=l.source_record_id WHERE s.source_layer='bank_statement'`).raw();
+    expect.soft(links).toEqual(Array(reason === "payment_candidates_truncated" ? 0 : count)
+      .fill([reason ? "conflict_target" : "settlement_calibration"]));
+    expect.soft(await a.db.prepare("SELECT COALESCE(SUM(amount_cents),0) FROM payment_legs WHERE leg_type='bank_promo'")
+      .raw()).toEqual([[count * 100 - expected]]);
+    const statement = { account_id: account.id, reference: "demo-statement", currency: "CNY", opening_cents: 4000,
+      debit_cents: debit, credit_cents: 0, closing_cents: 4000 - debit };
+    const preview = await a.check(a.request("POST", base + "/monthly/2026-06/preview", { statements: [statement] }, a.session));
+    expect.soft(preview).toMatchObject({ after: { bank_balanced: !reason, pending: !!reason,
+      total_net_expense_base_cents: expected, balances: [{ debit_cents: expected, difference_cents: expected - debit }] } });
+    if (reason) expect.soft(await snapshot()).toEqual(original);
+  }
 });

@@ -1,6 +1,7 @@
+import { classifySourceRows } from "../src/ledger/import-versions";
 import { reset } from "cloudflare:test";
 import { afterEach, expect, it } from "vitest";
-import { insert } from "../src/ledger/import-rows";
+import { insert, normalizeRow } from "../src/ledger/import-rows";
 import { applyMigrations } from "../src/platform/d1";
 import { createTestSeam } from "./helpers/seam";
 
@@ -34,7 +35,7 @@ async function checkForeignKeys(db: D1Database) {
 afterEach(async () => { await reset(); });
 
 it("applies 0001–0011 on an empty database and enforces imported-row and link constraints", async () => {
-  const { db, migrationResult } = await createTestSeam();
+  const { db, migrationResult } = await createTestSeam({ upToPrefix: "0011" });
   expect(migrationResult?.applied).toHaveLength(11);
   await seed(db);
   await insert(db, "import_batches", { ...batchRow, status: "committing", row_count: 50000, source_file_sha256: "a".repeat(64) }).run();
@@ -73,7 +74,7 @@ it("upgrades 0010 with each of the seven inbound foreign keys populated", async 
   const children = ["idempotency_records", "transfers", "payments", "orders", "order_items", "refunds", "incomes"];
   const read = (table: string) => db.prepare(`SELECT * FROM ${table}`).all().then((res) => res.results);
   const before = await Promise.all(children.map(read));
-  expect((await applyMigrations(db, migrations)).applied).toEqual(["0011_m2_multi_source_import.sql"]);
+  expect((await applyMigrations(db, migrations, { upToPrefix: "0011" })).applied).toEqual(["0011_m2_multi_source_import.sql"]);
   expect(await Promise.all(children.map(read))).toEqual(before);
   expect((await db.prepare(`SELECT id, source_layer, source_file_sha256, summary_json, processed_count
     FROM import_batches ORDER BY id`).all()).results).toEqual(["batch", "draft", "rolled"].map((id) => ({
@@ -81,4 +82,22 @@ it("upgrades 0010 with each of the seven inbound foreign keys populated", async 
   })));
   await checkForeignKeys(db);
   await expect(db.prepare("UPDATE incomes SET import_batch_id = 'missing'").run()).rejects.toThrow(/FOREIGN KEY/);
+});
+
+it.each(["0011", "0012"])("upgrades populated %s Source Records to 0013 and recognizes a relocated replay", async (prefix) => {
+  const { db, migrations } = await createTestSeam({ upToPrefix: prefix });
+  await seed(db);
+  await insert(db, "import_batches", { ...batchRow, status: "committed" }).run();
+  const data = { source_row_key: "old", direction: "expense", external_trade_no: "demo-trade", amount_cents: 100 };
+  const saved = { ...owned, ...audit, ...data, source_platform: "demo", source_layer: "payer_channel",
+    currency: "CNY", occurred_on: day, raw_payload_json: JSON.stringify(data), planned_action_json: JSON.stringify({ data }) };
+  await insert(db, "source_records", { ...saved, id: "demo-source" }).run();
+  const selected = prefix === "0012" ? migrations : migrations.filter((m) => !m.name.startsWith("0012_"));
+  expect((await applyMigrations(db, selected, { upToPrefix: "0013" })).applied).toEqual(["0013_source_versions.sql"]);
+  const row = normalizeRow({ ...data, source_row_key: "new" }, { id: "next", source_platform: "demo",
+    source_layer: "payer_channel" }, { id: "demo", kind: "household", name: "示例空间", role: "owner",
+      base_currency_locked: false, base_currency: "CNY", timezone: "Asia/Shanghai" }, now);
+  expect(await classifySourceRows(db, "demo", "demo", [row])).toEqual([]);
+  expect(await db.prepare("SELECT raw_payload_json FROM source_records").first("raw_payload_json")).toBe(saved.raw_payload_json);
+  await checkForeignKeys(db);
 });

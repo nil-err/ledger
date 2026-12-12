@@ -1,0 +1,128 @@
+import { AuthError } from "../auth/identity";
+import { batchGuardStatement } from "../platform/d1";
+import { type Plan, type DraftRow, type SourceRow, type Target, link, optionalText, requiredText } from "./import-rows";
+
+export function walletCredit(row: SourceRow) {
+  return (row.source_layer === "payer_channel" || row.source_layer === "consumer_channel") &&
+    (row.direction === "income" || row.direction === "refund");
+}
+
+function bankCandidates(space: string, row: SourceRow, data: Record<string, unknown>) {
+  const transfer = row.direction === "transfer";
+  const refund = row.direction === "refund";
+  const type = transfer ? "transfer" : refund ? "refund" : "income";
+  const account = transfer ? data.from_account_id : data.destination_account_id;
+  const identity = transfer ? "0" : refund ? "t.external_refund_no = ?2" : "t.external_income_no = ?2";
+  const date = transfer ? "transferred_on" : refund ? "refunded_on" : "received_on";
+  const route = transfer ? "t.from_account_id=?3 AND t.to_account_id=?4 AND t.transfer_type='credit_repayment'"
+    : "t.destination_account_id=?3";
+  if (walletCredit(row)) {
+    // Only the explicit shared number on a bank observation can prove identity.
+    // A bank's local refund reference and a wallet's trade number are unrelated.
+    const number = refund ? optionalText(data.external_refund_no) ?? row.external_trade_no : row.external_trade_no;
+    const sql = `SELECT t.id, t.version, t.manually_edited_at, t.destination_account_id=?3 AS route,
+        t.amount_cents=?4 AND t.currency=?5 AND t.${date}=?6 AS same,
+        MAX(s.external_trade_no=?2) AS exact_match
+      FROM source_records s JOIN source_record_links l ON l.space_id=s.space_id AND l.source_record_id=s.id
+      JOIN ${type}s t ON t.space_id=l.space_id AND t.id=l.${type}_id
+      WHERE s.space_id=?1 AND s.source_layer='bank_statement' AND s.disposition='linked'
+        AND l.link_role='primary' AND t.reconcile_status!='draft_import'
+        AND (s.external_trade_no=?2 OR (same AND (route OR ?3 IS NULL OR t.destination_account_id IS NULL)))
+      GROUP BY t.id
+      ORDER BY exact_match DESC LIMIT 2`;
+    return { type, sql, bindings: [space, number, account ?? null, row.amount_cents, row.currency, row.occurred_on] } as const;
+  }
+  const sql = `SELECT t.id, t.version, t.manually_edited_at, (${route}) AS route,
+    t.amount_cents=?5 AND t.currency=?6 AND t.${date}=?7 AS same,
+    (${identity} OR EXISTS (SELECT 1 FROM source_record_links l JOIN source_records s
+      ON s.space_id=l.space_id AND s.id=l.source_record_id
+      WHERE l.space_id=t.space_id AND l.${type}_id=t.id AND l.link_role!='conflict_target'
+      AND s.external_trade_no=?2 AND json_extract(s.planned_action_json,'$.data.bank_csv') IS NOT 'counterpart')) AS exact_match
+    FROM ${type}s t WHERE t.space_id=?1 ${transfer ? "" : "AND t.reconcile_status!='draft_import'"}
+    AND (exact_match OR (route AND same AND NOT EXISTS (
+      SELECT 1 FROM source_record_links l JOIN source_records s ON s.space_id=l.space_id AND s.id=l.source_record_id
+      WHERE l.space_id=t.space_id AND l.${type}_id=t.id AND l.link_role='primary'
+        AND s.source_layer='bank_statement' AND s.source_platform=?8
+        AND json_extract(s.source_event_key,'$[1]')=?9 AND s.bank_ref_no!=?10))) ORDER BY exact_match DESC LIMIT 2`;
+  const bindings = [space, row.external_trade_no, account ?? null, data.to_account_id ?? null,
+      row.amount_cents, row.currency, row.occurred_on, row.source_platform, data.source_account_id, row.bank_ref_no];
+  return { type, sql, bindings } as const;
+}
+
+export function newBankEntryGuard(db: D1Database, space: string, row: SourceRow, data: Record<string, unknown>) {
+  const { sql, bindings } = bankCandidates(space, row, data);
+  return batchGuardStatement(db, `NOT EXISTS (${sql})`, bindings);
+}
+
+// A local target is a hint. Only a unique posted transaction in this Space can
+// back a bank observation. The credit side never creates a second Transfer.
+export async function bankEvidence(db: D1Database, space: string, row: SourceRow, data: Record<string, unknown>): Promise<Plan | null> {
+  if (!walletCredit(row) && (row.source_layer !== "bank_statement" || !data.bank_csv || row.direction === "expense")) return null;
+  const counterpart = data.bank_csv === "counterpart";
+  const required = counterpart || data.bank_csv === "linked";
+  const { type, sql, bindings } = bankCandidates(space, row, data);
+  const candidates = await db.prepare(sql).bind(...bindings)
+    .all<{ id: string; version: number; manually_edited_at: string | null; route: number; same: number; exact_match: number }>();
+  const [first, second] = candidates.results;
+  if (!first && !required) return null;
+  if (first?.exact_match && !second?.exact_match && !first.manually_edited_at && first.route && first.same &&
+      (data.bank_csv !== "linked" || data.evidence_target === first.id)) {
+    return { kind: "linked", targets: [{ type, id: first.id }], versions: { [first.id]: first.version } };
+  }
+  return { kind: "revision", targets: [], lock: "bank_evidence_conflict" };
+}
+
+export function evidenceLink(db: D1Database, space: string, row: SourceRow, target: Target, version: number, now: string,
+  data: Record<string, unknown>) {
+  if (walletCredit(row)) {
+    const { sql, bindings } = bankCandidates(space, row, data);
+    return [
+      batchGuardStatement(db, `(SELECT COUNT(*)=1 AND MAX(id=?7 AND version=?8 AND route AND same AND manually_edited_at IS NULL)
+        FROM (${sql}) WHERE exact_match)`, [...bindings, target.id, version]),
+      link(db, space, row.id, target, "primary", now),
+    ];
+  }
+  return [
+    batchGuardStatement(db, `EXISTS (SELECT 1 FROM ${target.type}s WHERE space_id=? AND id=? AND version=?)`,
+      [space, target.id, version]),
+    link(db, space, row.id, target, "primary", now),
+  ];
+}
+
+export async function planBankRows(db: D1Database, space: string, incoming: (DraftRow & { review?: Plan })[], restricted: boolean) {
+  const bankRows = incoming.filter(row => row.data.bank_csv);
+  if (bankRows.length) await validateBankRows(db, space, bankRows, restricted);
+  for (const row of incoming) {
+    if (row.review || (!row.data.bank_csv && !walletCredit(row.source))) continue;
+    if (row.data.bank_csv === "counterpart" && row.source.direction === "transfer") {
+      row.review = { kind: "linked", targets: [] };
+    } else {
+      const evidence = await bankEvidence(db, space, row.source, row.data);
+      if (evidence) row.review = evidence;
+    }
+  }
+}
+
+async function validateBankRows(db: D1Database, space: string, incoming: DraftRow[], restricted: boolean) {
+  const accounts = new Map((await db.prepare(`SELECT id,funding_subtype FROM accounts
+    WHERE space_id=? AND account_kind='funding_account' AND is_archived=0 AND currency='CNY'`)
+    .bind(space).all<{ id: string; funding_subtype: string }>()).results.map(a => [a.id, a.funding_subtype]));
+  for (const { data, source } of incoming) {
+    if (!restricted || source.source_layer !== "bank_statement") throw new AuthError(403, "draft_grant_forbidden");
+    requiredText(data.source_account_id);
+    if (!source.bank_ref_no ||
+        !["credit_card", "deposit"].includes(requiredText(data.bank_kind)) ||
+        !["new", "linked", "counterpart"].includes(requiredText(data.bank_csv)) ||
+        (data.bank_csv === "counterpart" && source.direction !== "transfer")) {
+      throw new AuthError(400, "invalid_bank_evidence");
+    }
+    const kind = data.bank_kind === "credit_card" ? "credit_card" : "debit_card";
+    if (source.currency !== "CNY" || (source.direction === "transfer"
+      ? accounts.get(requiredText(data.from_account_id)) !== "debit_card" ||
+        accounts.get(requiredText(data.to_account_id)) !== "credit_card" || data.transfer_type !== "credit_repayment"
+      : accounts.get(requiredText(data.funding_account_id)) !== kind ||
+        (source.direction !== "expense" && data.destination_account_id !== data.funding_account_id))) {
+      throw new AuthError(400, "invalid_bank_account");
+    }
+  }
+}

@@ -1,6 +1,6 @@
 # Ledger 技术架构蓝图
 
-本文档沉淀 `nil-err/ledger` 经多轮需求访谈、两轮独立架构评审及真实多平台账单数据模型增强（Q1–Q12）后的完整技术蓝图，涵盖系统架构、认证与浏览器安全边界、D1 原子并发与迁移安全契约、完整 `STRICT` SQLite Schema（含已上线基线 `0001..0009` 与增量演进 `0010`/`0011`/`0012`/`0013`）、核心状态机与计算口径、深模块边界与测试 Seam、15 个 MCP 深工具契约（全量 `< 1.8KB` 精简 Schema）、极简 Web 看板职责及含 Phase 2.5（M0–M2）的 19 个垂直切片交付路线图。
+本文档沉淀 `nil-err/ledger` 经多轮需求访谈、两轮独立架构评审及真实多平台账单数据模型增强（Q1–Q12）后的完整技术蓝图，涵盖系统架构、认证与浏览器安全边界、D1 原子并发与迁移安全契约、完整 `STRICT` SQLite Schema（含已上线基线 `0001..0009` 与增量演进 `0010..0016`）、核心状态机与计算口径、深模块边界与测试 Seam、15 个 MCP 深工具契约（全量 `< 1.8KB` 精简 Schema）、极简 Web 看板职责及含 Phase 2.5（M0–M2）的 19 个垂直切片交付路线图。
 
 > 阅读前置：领域术语以仓库根目录 [GLOSSARY.md](../GLOSSARY.md) 为唯一权威词汇表；不可逆架构取舍与 ADR 演进关系详见 [docs/adr/](adr/)（其中 [ADR-0004](adr/0004-multi-source-statements-and-payment-legs.md) 与 [ADR-0005](adr/0005-incomes-beneficiaries-and-unmatched-refunds.md) 显式扩展/修正了 [ADR-0002](adr/0002-order-items-as-single-accounting-source.md)）。
 
@@ -138,7 +138,8 @@ flowchart TB
 | 凭证类型 | 签发/吊销机制 | 允许访问路径 | 明确禁止 / 门禁规则 |
 | --- | --- | --- | --- |
 | **OAuth 2.1 JWT** | 无状态签名 JWT（15m），强校验 `iss` / `aud = MCP_RESOURCE_URI` / `scope` / `tv` | 仅 `/mcp`（按 `ledger:read` / `ledger:write` 放行） | 禁止访问 `/api/web/*`、`/api/admin/*`、`/api/files/*`、`/api/imports/*`；禁止管理 PAT、邀请码、成员与解散空间 |
-| **PAT** | D1 存 SHA-256 哈希，Web 即时吊销（实时查 `revoked_at IS NULL`） | `/mcp`、`/api/files/presign`、`/api/files/:id/confirm`、`/api/files/:id/download-url`、`/api/imports/*`、`/api/export` | 受 `scopes_json` 约束；禁止访问 `/api/web/*` 与 `/api/admin/*`（一律 403）；禁止管理 PAT、变更 `owner`、生成邀请码或解散空间 |
+| **草稿 PAT** | Web 会话逐批签发，D1 实时校验 PAT、授权和成员关系 | 仅 `POST /api/imports/batches` 和 `POST /api/imports/batches/:id/chunks` | 独占 `imports:draft`，禁止读取、提交、回滚、MCP 和附件操作，详见 §4.9 |
+| **普通 PAT** | D1 存 SHA-256 哈希，Web 即时吊销（实时查 `revoked_at IS NULL`） | `/mcp`、`/api/files/presign`、`/api/files/:id/confirm`、`/api/files/:id/download-url`、`/api/imports/*`、`/api/export` | 受 `scopes_json` 约束；禁止访问 `/api/web/*` 与 `/api/admin/*`（一律 403）；禁止管理 PAT、变更 `owner`、生成邀请码或解散空间 |
 | **Web Session** | 第三方 OAuth 登录签发，D1 `web_sessions` 存哈希，立即吊销 | `/api/web/*`、`/oauth/authorize` 同意页、`/upload` 票据上传、`/api/admin/*`（额外要求 `users.is_admin = 1`） | 所有写操作强制通过同源 + Fetch Metadata + CSRF 校验；空间管理与解散额外校验 `space_members.role = 'owner'` 与 `users.token_version` |
 
 ### 2.4 浏览器与传输侧安全边界
@@ -163,11 +164,11 @@ flowchart TB
 
 ---
 
-## 3. 完整 D1 SQLite `STRICT` Schema 蓝图（已上线基线 `0001..0009` + 增量演进 `0010..0013`）
+## 3. 完整 D1 SQLite `STRICT` Schema 蓝图（已上线基线 `0001..0009` + 增量演进 `0010..0016`）
 
 > 说明：
 > 1. **已合并迁移不可变铁律**：仓库 `migrations/0001..0009`（对应 T1–T11）已合入 `main` 并部署上线，**严禁修改任何已合并的 `0001..0009` 文件**；§3.1–§3.4 为基线设计快照（以 `migrations/0001..0009` 实际 SQL 为线上基线真相）。
-> 2. **向前增量演进**：真实多平台账单模型增强通过 `0010_m1_bill_model_core.sql`（§3.5，M1）与 `0011_m2_multi_source_import.sql`（§3.6，M2）向前迁移；Phase 3 固定资产与消耗品表位于 §3.7（`0012` / `0013`，直接复用 M1 的 `categories.direction` 与 `incomes.asset_sale_proceeds`，不依赖 `0011`）。
+> 2. **向前增量演进**：真实多平台账单模型增强通过 `0010_m1_bill_model_core.sql`（§3.5，M1）与 `0011_m2_multi_source_import.sql`（§3.6，M2）向前迁移；Phase 3 固定资产与消耗品表位于 §3.7（`0015` / `0016`，直接复用 M1 的 `categories.direction` 与 `incomes.asset_sale_proceeds`，不依赖 `0011`）。
 > 3. 全表启用 `STRICT`、`PRAGMA foreign_keys = ON`，空间内引用一律使用复合外键 `(space_id, ref_id)`，财务历史表一律 `ON DELETE RESTRICT`。涉及改 `CHECK` / `NOT NULL` / 复合 FK 的重建严格遵循 §4.7 的 D1 6 步安全重建协议。
 
 ### 3.1 底座、身份、OAuth 2.1 与多空间表（T1–T4）
@@ -1788,10 +1789,10 @@ CREATE INDEX idx_src_links_transfer ON source_record_links(space_id, transfer_id
 CREATE INDEX idx_src_links_income ON source_record_links(space_id, income_id) WHERE income_id IS NOT NULL;
 ```
 
-### 3.7 固定资产、资产附件关联与日用消耗品表（T12–T13：`0012` / `0013`）
+### 3.7 固定资产、资产附件关联与日用消耗品表（T12–T13：`0015` / `0016`）
 
 ```sql
--- [Migration: T12 / 0012] 固定资产（复用 M1 支出分类与 incomes.asset_sale_proceeds）与资产附件专用关联表
+-- [Migration: T12 / 0015] 固定资产（复用 M1 支出分类与 incomes.asset_sale_proceeds）与资产附件专用关联表
 CREATE TABLE assets (
   id TEXT PRIMARY KEY,
   space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE RESTRICT,
@@ -1865,7 +1866,7 @@ CREATE TABLE asset_upload_tickets (
   FOREIGN KEY (space_id, asset_id) REFERENCES assets(space_id, id) ON DELETE RESTRICT
 ) STRICT;
 
--- [Migration: T13 / 0013] 日用消耗品与库存事件日志
+-- [Migration: T13 / 0016] 日用消耗品与库存事件日志
 CREATE TABLE consumables (
   id TEXT PRIMARY KEY,
   space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE RESTRICT,
@@ -2176,6 +2177,10 @@ stateDiagram-v2
 3. **50,000 行本地 CLI 解析、分片上传与可续传 `commit` / `rollback` 状态机（Q11）**：
    - **本地 CLI 预处理**：微信加密 `.xlsx` 解密与支付宝 `GB18030` `.csv` 解码全部在本地 CLI 执行，输出规范化 JSON 分片（每片 50–100 行，单行带确定性 `source_row_key`），通过 PAT 调用 `/api/imports/batches` 建批次与 `/api/imports/batches/:id/chunks` 逐片上传（支持断点续传；单批累计 `row_count <= 50,000`）。
    - 建批次传 `source_platform`、`source_layer`、`filename`，可带 `space_id` 和文件 SHA-256。分片传 `chunk_index` 与 `rows`，每片接受 1–100 行，JSON 上限 512 KiB。规范化行包含 `source_row_key`、`direction`、整数 `amount_cents`，可附 `occurred_on` / `occurred_at`、币种、原单号、商户单号、银行参考号与 `raw_payload`。导入端点仅接受 PAT。Web 会话通过空间路由预览、提交和撤销。
+   - **逐批批准的自动化上传（A3）**。客户端预览后固定创建请求体，包含显式 `space_id`、`source_platform`、`source_layer`、`filename`、文件原始字节的 64 位小写十六进制 `source_file_sha256` 和非空数组 `chunk_hashes`。第 i 项是序号 i 的 `rows` 数组摘要，序号从 0 开始。数组摘要与整个创建请求的 `request_hash` 都使用 `computeRequestHash`，递归按 JS 默认排序排列对象键、保留数组顺序、按 JSON.stringify 序列化标量、无额外空白，对 UTF-8 文本取 SHA-256，编码为无填充 base64url。文件留在本地，服务端只校验批准的摘要和实际上传行的一致性。
+   - 用户确认后由 Web 会话带 CSRF 调用 `POST /api/tokens`，提交 `name`、`scopes: ["imports:draft"]`、`space_id` 和 `request_hash`，可指定过期时间。D1 的 `import_draft_grants` 将授权与 PAT 关联，每次请求仍检查有效成员关系。变更空间、文件或解析结果须重新批准。通过 `DELETE /api/tokens/:tokenId` 撤权。
+   - 草稿 PAT 创建时必传 `Idempotency-Key`（1–128 字符，不含逗号），普通 PAT 可选。每个空间内的 `import_batch_draft` 键校验用户、凭证类型、草稿 PAT ID 与请求摘要。创建批次、登记键、绑定分片清单同批写入。同键重放返回原批次当前状态（201），内容冲突或同一授权另起新键返回 409。创建记录只缓存 ID，随空间保留，回滚后重放不会重建草稿。
+   - 上传时必须使用原草稿 PAT 并显式传 `space_id`。序号越界或摘要不匹配拒绝写入。所有提交入口在草稿转入提交前按清单长度检查已接收的不同序号数，缺片返回 `409 import_chunks_missing`。提交和回滚仍须独立授权。兼容旧客户端的普通 PAT 批次没有分片清单，无法判断末片缺失。
    - **双重幂等防重**：分片级由 `idempotency_records(scope = 'import_batch_chunk', idempotency_key = '<batch_id>:<chunk_index>')` 防重放，行级由 `source_records UNIQUE(space_id, source_platform, source_row_key)` 跨分片、跨重叠账期自动去重（仅净新增行计入本批 `row_count`）。
    - **草稿零污染历史原则**：分片写入 `draft` 阶段，仅将**本批全新实体**物化为 `reconcile_status = 'draft_import'`（对全部正式报表不可见）；所有涉及修改既有已提交记录的操作（亲属卡明细补全、银行立减校准、既有孤儿退款回挂、Tier-1 退款挂接既有已提交明细）仅写入 `source_records.planned_action_json` 供整批预览统计，**绝不在 `draft` 阶段改写已提交记录**，确保 `rollback` 绝对安全可逆。
    - **有界可续传 `commit` / `rollback`**：
@@ -2311,9 +2316,11 @@ sequenceDiagram
 > **分期迁移与验收铁律**：
 > 1. 已合并的 `migrations/0001..0009`（T1–T11）冻结不可修改；每张后续 Ticket 只能创建和访问其**累计迁移前缀**内已存在的表（早期 handler 禁止查询尚未迁移的表）；
 > 2. 每张含迁移的 Ticket 必须在真实本地 `workerd` D1 binding 上同时跑通「空库全量迁移写入」与「非空库升级零 FK 报错（§4.7）」。
-> 3. **并行分支迁移编号约定**：推荐顺序为 `0010`（M1）→ `0011`（M2）→ `0012`（T12）→ `0013`（T13）。由于 T12 与 T13 均仅依赖 `0010`（M1）、零依赖 `0011`（M2），若 T12 或 T13 先于 M2 合并，按实际合并顺序领取下一个连续迁移编号即可。
+> 3. **并行分支迁移编号约定**：推荐顺序为 `0010`（M1）→ `0011`（M2）→ `0012..0014`（草稿授权、来源版本和月核）→ `0015`（T12）→ `0016`（T13）。后续按实际合并顺序领取下一个连续迁移编号。
 
 ### 8.1 分期迁移归属与跨期联动启用矩阵
+
+> 空间清理需先处理月报版本与草稿授权，再处理批次、PAT 或空间。
 
 | Ticket | 迁移文件 | 增量新增 / 重建表 | 跨期可选联动启用时点 |
 | --- | --- | --- | --- |
@@ -2322,8 +2329,11 @@ sequenceDiagram
 | **M0** | （无迁移） | （无新表） | 精简全部现有 MCP 工具 Schema 至 `< 1.8KB` 并固化 CI 体积门禁 |
 | **M1** | `0010_m1_bill_model_core.sql` | 6 步重建 `accounts`/`categories`/`transfers`/`idempotency_records`/`payments`/`order_items`/`refunds`；新增 `beneficiaries`、`payment_legs`、`incomes` | 启用多腿实付、零自费/可空账户、四类收入、亲属卡/受益人、理财流转、孤儿/候选退款回挂与总览/待核对适配（暂不查 `source_records`/`assets`/`consumables`） |
 | **M2** | `0011_m2_multi_source_import.sql` | 6 步重建 `import_batches`（上限 50,000 行）；新增 `source_records`、`source_record_links` | 启用 PAT 分片草稿上传、多源去重与噪声留痕、分层权威渐进补全、`bank_promo` 校准、三梯队退款匹配、人工/冻结锁冲突队列与可续传 `commit`/`rollback` |
-| **T12** | `0012_t12_assets.sql` | 新增 `assets`、`asset_file_links`、`asset_upload_tickets` | 在 `record_purchase`/`record_refund` 启用资产联动；二手出售直接复用 M1 的 `incomes(income_type = 'asset_sale_proceeds')`；启用资产附件直传 |
-| **T13** | `0013_t13_consumables.sql` | 新增 `consumables`、`consumable_logs` | 在 `record_purchase`/`record_refund` 启用消耗品入库与退货库存联动，复用 M1 支出方向 `categories` |
+| **A3** | `0012_import_draft_grants.sql` | 新增 `import_draft_grants` | [按清单授权草稿上传](../cli/README.md) |
+| **A4** | `0013_source_versions.sql` | 扩展 `source_records` | [来源版本和重叠账期](source-versions.md) |
+| **A6** | `0014_monthly_reports.sql` | 新增 `monthly_reports` | [月核与跨月修订](monthly.md) |
+| **T12** | `0015_t12_assets.sql` | 新增 `assets`、`asset_file_links`、`asset_upload_tickets` | 在 `record_purchase`/`record_refund` 启用资产联动；二手出售直接复用 M1 的 `incomes(income_type = 'asset_sale_proceeds')`；启用资产附件直传 |
+| **T13** | `0016_t13_consumables.sql` | 新增 `consumables`、`consumable_logs` | 在 `record_purchase`/`record_refund` 启用消耗品入库与退货库存联动，复用 M1 支出方向 `categories` |
 | **T14–T15** | （无迁移） | （无新表） | 接入 M2 交付微信加密 `.xlsx` / 支付宝 `GB18030` `.csv`（T14）及淘宝/京东/银行账单（T15）本地 CLI 解析器与脱敏合成夹具联调 |
 | **T16** | （无迁移） | （无新表） | 启用覆盖全部 M1/M2/T12/T13 表的全量 JSON+CSV 导出、完整逆 FK 序空间解散 GC 与 D1/R2 备份恢复演练 |
 
@@ -2334,8 +2344,8 @@ flowchart LR
     T11["T11 已合并 (#13)"] --> M0["M0: MCP Schema < 1.8KB 精简"]
     M0 --> M1["M1: 核心账务模型增强 (0010)"]
     M1 --> M2["M2: 多源对账层与 50k 分片导入 (0011)"]
-    M1 --> T12["T12: 固定资产与售出回款联动 (0012, #14)"]
-    M1 --> T13["T13: 日用消耗品与周期推算 (0013, #15)"]
+    M1 --> T12["T12: 固定资产与售出回款联动 (0015, #14)"]
+    M1 --> T13["T13: 日用消耗品与周期推算 (0016, #15)"]
     M2 --> T14["T14: 微信/支付宝本地 CLI 导入器 (#16)"]
     T14 --> T15["T15: 淘宝/京东/银行 CLI 与跨源校准 (#17)"]
     M2 --> T16["T16: 全量导出、空间解散与备份恢复 (#18)"]
@@ -2400,10 +2410,10 @@ flowchart LR
 
 15. **T12（更新 #14）：固定资产建档、退货/处置、保修、日均持有成本、售出回款联动与资产附件**
     - **Blocked by**：T10（已合并）, M1
-    - **交付行为**：增量迁移 `0012_t12_assets.sql`（`assets`、`asset_file_links`、`asset_upload_tickets`，不依赖 M2 `0011`）；实现不可变原购入成本 + `refunded_base_cents` 派生净成本、合法退款状态迁移、出售/报废/退货必填 `disposed_on`、二手售出直接复用 M1 的 `incomes(income_type = 'asset_sale_proceeds')`（硬件复合 FK `disposal_income_id`）、日均持有成本、与 `record_purchase`/`record_refund` 单批联动、资产保修凭证附件直传、`manage_asset`（`< 1.8KB`）与 Web 资产清单页。
+    - **交付行为**：增量迁移 `0015_t12_assets.sql`（`assets`、`asset_file_links`、`asset_upload_tickets`，不依赖 M2 `0011`）；实现不可变原购入成本 + `refunded_base_cents` 派生净成本、合法退款状态迁移、出售/报废/退货必填 `disposed_on`、二手售出直接复用 M1 的 `incomes(income_type = 'asset_sale_proceeds')`（硬件复合 FK `disposal_income_id`）、日均持有成本、与 `record_purchase`/`record_refund` 单批联动、资产保修凭证附件直传、`manage_asset`（`< 1.8KB`）与 Web 资产清单页。
 16. **T13（更新 #15）：日用消耗品库存、开封/用完日志、购入去重与耗尽周期推算**
     - **Blocked by**：M1
-    - **交付行为**：增量迁移 `0013_t13_consumables.sql`（复用 M1 支出方向 `categories`，不依赖 M2 `0011` 或 T12）；实现购入即计日常支出（`uq_consumable_logs_purchase_item` 去重）、未开封库存与单件在用 `open → finish` 硬约束、退货负库存防护与 `needs_review` 提示、平均周期与预计耗尽日推算、`manage_consumable`（`< 1.8KB`）与 Web 消耗品清单页。
+    - **交付行为**：增量迁移 `0016_t13_consumables.sql`（复用 M1 支出方向 `categories`，不依赖 M2 `0011` 或 T12）；实现购入即计日常支出（`uq_consumable_logs_purchase_item` 去重）、未开封库存与单件在用 `open → finish` 硬约束、退货负库存防护与 `needs_review` 提示、平均周期与预计耗尽日推算、`manage_consumable`（`< 1.8KB`）与 Web 消耗品清单页。
 
 #### Phase 4：多源本地 CLI 导入器、全量导出与备份恢复演练
 

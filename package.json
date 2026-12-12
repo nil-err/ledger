@@ -8,6 +8,9 @@
     "node": ">=24.0.0"
   },
   "scripts": {
+    "demo": "node scripts/check-install.mjs && vite build && vitest run --config cli/vitest.config.ts cli/first-run.test.ts --disableConsoleIntercept",
+    "bill": "node cli/import.ts",
+    "test:bill": "tsc -p cli && vitest run --config cli/vitest.config.ts",
     "dev": "wrangler dev",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit",
     "build:web": "vite build",
@@ -23,6 +26,12 @@
     "@cloudflare/vitest-plugin": "^1.10.3",
     "@cloudflare/workers-types": "^5.20261203.1",
     "@types/node": "^24.0.0",
+    "csv-parse": "^7.0.3",
+    "fflate": "^0.8.4",
+    "iconv-lite": "^0.7.3",
+    "miniflare": "5.20261201.0-beta",
+    "officecrypto-tool": "^0.0.19",
+    "saxes": "^6.0.0",
     "typescript": "^5.9.3",
     "vite": "^7.3.1",
     "vitest": "^5.1.2",

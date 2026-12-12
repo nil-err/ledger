@@ -367,8 +367,21 @@ export function accountsPanel(
 
       info.append(node("strong", acct.name), node("span", metaParts.join(" · "), "muted detail"));
 
+      const id = textInput("account_id", acct.id);
+      id.readOnly = true;
+      id.size = 38;
+      info.append(field("账户 ID", id));
       const controls = node("div", undefined, "actions");
       controls.append(
+        actionButton("复制账户 ID", deps, async () => {
+          try {
+            await navigator.clipboard.writeText(acct.id);
+            deps.inform("账户 ID 已复制。");
+          } catch {
+            id.select();
+            deps.inform("已选中账户 ID，请手动复制。");
+          }
+        }),
         actionButton(acct.is_archived ? "恢复" : "归档", deps, async () => {
           await deps.api(`${base}/${acct.id}`, "PATCH", { is_archived: !acct.is_archived });
           await deps.reload(acct.is_archived ? "账户已恢复。" : "账户已归档（历史引用已保留）。");

@@ -205,7 +205,9 @@ export async function executeIdempotentCommand<TResult>(
     return evaluateStoredRecord<TResult>(existing, actorUserId, credentialNamespace, requestHash);
   }
 
-  const expiresAt = new Date(nowMs + IDEMPOTENCY_TTL_MS).toISOString();
+  // A lost create response must never open another batch, even after rollback.
+  const expiresAt = scope === "import_batch_draft" ? "9999-12-31T23:59:59.999Z"
+    : new Date(nowMs + IDEMPOTENCY_TTL_MS).toISOString();
 
   const pruneExpiredIdempotencyStatement = db
     .prepare(

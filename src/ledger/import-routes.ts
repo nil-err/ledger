@@ -1,7 +1,7 @@
 import type { Hono } from "hono";
 import { AuthError, LIVE_WEB_SESSION } from "../auth/identity";
 import { patOnlyMiddleware } from "../auth/pat-middleware";
-import { patWriteGuard } from "../auth/pat";
+import { DRAFT_SCOPE, patWriteGuard } from "../auth/pat";
 import { input, type WebContext, type WebEnv } from "../auth/routes";
 import type { AppDeps } from "../env";
 import { batchGuardStatement } from "../platform/d1";
@@ -10,7 +10,7 @@ import { createImportBatch, ingestImportChunk, manageImportBatch } from "./impor
 
 export function registerImportRoutes(app: Hono<WebEnv>, { clock }: AppDeps) {
   const patPath = "/api/imports/batches";
-  app.use("/api/imports/*", patOnlyMiddleware(clock));
+  const upload = patOnlyMiddleware(clock, true);
 
   function actor(c: WebContext, pat: boolean): ActorContext {
     if (pat) {
@@ -32,17 +32,32 @@ export function registerImportRoutes(app: Hono<WebEnv>, { clock }: AppDeps) {
       ...(disposition === undefined ? {} : { disposition }),
     };
   }
-  app.post(patPath, async (c) => c.json(await createImportBatch(actor(c, true), await input(c)), 201));
-  app.post(patPath + "/:batchId/chunks", async (c) => {
+  async function uploadInput(c: WebContext) {
     const body = await input(c);
     const spaceId = c.req.query("space_id");
-    if (spaceId !== undefined && body.space_id !== undefined && spaceId !== body.space_id) {
+    if ((c.req.queries("space_id")?.length ?? 0) > 1 ||
+        (spaceId !== undefined && body.space_id !== undefined && spaceId !== body.space_id)) {
       throw new AuthError(400, "invalid_space_id");
     }
-    return c.json(await ingestImportChunk(actor(c, true), c.req.param("batchId")!, {
-      ...body, space_id: spaceId ?? body.space_id,
-    }));
+    const principal = c.get("patPrincipal")!;
+    const draftPatId = principal.scopes.includes(DRAFT_SCOPE) ? principal.credentialId : null;
+    if (draftPatId && typeof (spaceId ?? body.space_id) !== "string") throw new AuthError(400, "invalid_space_id");
+    return { args: { ...body, space_id: spaceId ?? body.space_id } as Record<string, unknown>, draftPatId };
+  }
+  app.post(patPath, upload, async (c) => {
+    const { args, draftPatId } = await uploadInput(c);
+    if (draftPatId && args.source_layer === "bank_statement" &&
+        (!c.env.PUBLIC_ORIGIN || args.origin !== c.env.PUBLIC_ORIGIN || args.origin !== new URL(c.req.url).origin)) {
+      throw new AuthError(403, "invalid_origin");
+    }
+    return c.json(await createImportBatch(actor(c, true), args, draftPatId, c.req.header("Idempotency-Key")), 201);
   });
+  app.post(patPath + "/:batchId/chunks", upload, async (c) => {
+    const { args, draftPatId } = await uploadInput(c);
+    return c.json(await ingestImportChunk(actor(c, true), c.req.param("batchId")!, args, draftPatId));
+  });
+  // Only the two upload handlers above accept draft-only credentials.
+  app.use("/api/imports/*", patOnlyMiddleware(clock));
   for (const [path, pat] of [[patPath, true], ["/api/spaces/:spaceId/import-batches", false]] as const) {
     const spaceId = (c: WebContext) => pat ? c.req.query("space_id") : c.req.param("spaceId");
     app.get(path, async (c) => c.json(await manageImportBatch(actor(c, pat), {

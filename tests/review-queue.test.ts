@@ -1592,3 +1592,321 @@ describe("T11 review queue closure (MCP resolve_review_item + Web review queue A
     expect(after.total_count).toBe(0);
   });
 });
+
+describe("Web pending transaction center", () => {
+  afterEach(async () => {
+    await reset();
+  });
+
+  async function fixture() {
+    const app = await setup();
+    const { personal, admin, post, get, fundingAccountId, channelAccountId, foodCatId } = app;
+    const base = personal + "/review-queue";
+    async function purchase(key: string, extra: object = {}) {
+      return expectJson<PurchaseResponse>(
+        await post(
+          personal + "/purchases",
+          {
+            idempotency_key: key,
+            merchant_name: "Demo Cafe",
+            category_id: foodCatId,
+            channel_account_id: channelAccountId,
+            amount_cents: 100,
+            ...extra,
+          },
+          admin,
+        ),
+        201,
+      );
+    }
+    const confirm = (body: object) => post(base + "/confirm", body, admin);
+    const history = async () =>
+      expectJson<{ rules: { id: string }[]; events: { id: number; action: string }[] }>(
+        await get(base + "/history", admin),
+        200,
+      );
+    const fund = (...targets: PurchaseResponse[]) => ({
+      action: "fund",
+      account_id: fundingAccountId,
+      remember: true,
+      rows: targets.map((t) => ({ id: t.payment.id, version: t.payment.version })),
+    });
+    return { ...app, base, purchase, confirm, history, fund };
+  }
+
+  it("preserves confirmed months across funding and a cross-month refund correction", async () => {
+    const a = await fixture();
+    const order = await a.purchase("monthly-review", { paid_on: "2026-05-08" });
+    const base = a.personal + "/monthly/2026-";
+    type Preview = { preview_hash: string; expense_delta_base_cents: number; after: unknown };
+    const preview = async (month: string) =>
+      expectJson<Preview>(await a.post(base + month + "/preview", {}, a.admin), 200);
+    const save = (month: string, p: Preview) =>
+      a.post(base + month + "/confirm", { preview_hash: p.preview_hash }, a.admin);
+    const first = await preview("05");
+    expect(first.after).toMatchObject({ pending: true, unassigned: [{ debit_cents: 100 }] });
+    await expectJson(await save("05", first), 200);
+    const stale = await preview("05");
+    await expectJson(await a.confirm(a.fund(order)), 200);
+    await expectJson(await save("05", stale), 409);
+    const funded = await preview("05");
+    expect(funded).toMatchObject({ expense_delta_base_cents: 0, after: {
+      pending: false, bank_balanced: false, unassigned: [], balances: [{ id: a.fundingAccountId, debit_cents: 100 }],
+    } });
+    await expectJson(await save("05", funded), 200);
+    const { refund } = await expectJson<RefundResponse>(await a.post(a.personal + "/refunds", {
+      idempotency_key: "next-month", amount_cents: 40, refunded_on: "2026-06-02",
+      destination_account_id: a.fundingAccountId,
+    }, a.admin), 201);
+    const june = await preview("06");
+    await expectJson(await save("06", june), 200);
+    await expectJson(await a.confirm({ action: "link_orphan_refund", refund_id: refund.id,
+      expected_version: 1, expected_payment_version: 2, order_item_id: order.items[0]!.id }), 200);
+    const linked = await preview("05");
+    expect(linked.expense_delta_base_cents).toBe(-40);
+    expect(await preview("06")).toMatchObject({ expense_delta_base_cents: 40,
+      after: { balances: [{ credit_cents: 40 }], refunds: [{ match_status: "matched" }] } });
+    await expectJson(await save("05", linked), 200);
+    const event = (await a.history()).events.find(e => e.action === "link")!;
+    await expectJson(await a.confirm({ action: "unlink", event_id: event.id }), 200);
+    const corrected = await preview("05");
+    expect(corrected.expense_delta_base_cents).toBe(40);
+    const versions = async () => (await expectJson<{ versions: unknown[] }>(await a.get(base + "05", a.admin), 200)).versions;
+    expect(await versions()).toHaveLength(3);
+    await expectJson(await save("05", corrected), 200);
+    expect(await versions()).toHaveLength(4);
+    for (const [index, snapshot] of [first, funded, linked, corrected].entries()) {
+      const old = await expectJson<{ report: unknown }>(await a.get(base + "05?version=" + (index + 1), a.admin), 200);
+      expect(old.report).toEqual(snapshot.after);
+    }
+  });
+
+  it("binds suggestions to explicit confirmation and corrects a single payment without rewriting the rule", async () => {
+    const a = await fixture();
+    const first = await a.purchase("demo-a", { platform_discount_cents: 10, subtotal_cents: 110 });
+    const second = await a.purchase("demo-b");
+    const body = a.fund(first, second);
+    expect(await a.history()).toMatchObject({ rules: [], events: [] });
+    await expectJson(await a.confirm(body), 200);
+    await expectJson(await a.confirm(body), 409);
+    const history = await a.history();
+    expect(history.rules).toMatchObject([
+      { channel_id: a.channelAccountId, account_id: a.fundingAccountId, currency: "CNY" },
+    ]);
+    expect(history.events).toHaveLength(3);
+    const next = await a.purchase("demo-c");
+    expect(next.payment.funding_account_id).toBeNull();
+    await expectJson(await a.confirm(a.fund(next)), 409);
+    const other = await a.createAccount(
+      a.personal,
+      { name: "Demo cash", account_kind: "funding_account", funding_subtype: "cash" },
+      a.admin,
+    );
+    const change = {
+      action: "correct",
+      event_id: history.events.find((e) => e.action === "fund")!.id,
+      account_id: other,
+    };
+    await expectJson(await a.confirm(change), 200);
+    await expectJson(await a.confirm(change), 409);
+    expect(
+      await a.db
+        .prepare("SELECT SUM(amount_cents) AS n FROM payment_legs WHERE funding_account_id=?")
+        .bind(other)
+        .first("n"),
+    ).toBe(100);
+    expect(
+      await a.db
+        .prepare("SELECT SUM(amount_cents) AS n FROM payment_legs WHERE leg_type!='funding_account'")
+        .first("n"),
+    ).toBe(10);
+    expect((await a.history()).rules).toEqual(history.rules);
+    await expectJson(await a.confirm({ action: "forget", rule_id: history.rules[0]!.id }), 200);
+    expect((await a.history()).rules).toEqual([]);
+    expect((await a.db.prepare("PRAGMA foreign_key_check").all()).results).toEqual([]);
+  });
+
+  it("rolls back every row and its history on protected, stale or draft payment", async () => {
+    const a = await fixture();
+    const first = await a.purchase("demo-first");
+    const second = await a.purchase("demo-second");
+    const body = a.fund(first, second);
+    await expectJson(await a.confirm(a.fund(first, first)), 400);
+    await expectJson(await a.confirm({ ...body, space_id: "other" }), 400);
+    await expectJson(await a.confirm({ ...body, account_id: a.channelAccountId }), 409);
+    await expectJson(await a.confirm({ ...body, rows: [body.rows[0], { id: second.payment.id, version: 2 }] }), 409);
+    for (const set of [
+      "allocation_frozen=1",
+      "allocation_frozen=0,manually_edited_at='2026-01-01T00:00:00Z'",
+      "manually_edited_at=NULL,reconcile_status='draft_import'",
+    ]) {
+      await a.db
+        .prepare("UPDATE order_items SET " + set + " WHERE id=?")
+        .bind(second.items[0]!.id)
+        .run();
+      await expectJson(await a.confirm(body), 409);
+    }
+    expect(await a.history()).toMatchObject({ rules: [], events: [] });
+    expect(await a.db.prepare("SELECT COUNT(*) AS n FROM payment_legs").first("n")).toBe(0);
+    expect(await a.db.prepare("SELECT SUM(version) AS n FROM payments").first("n")).toBe(2);
+  });
+
+  it("rejects bearer credentials, missing CSRF and cross-space reads and writes", async () => {
+    const a = await fixture();
+    const body = a.fund(await a.purchase("demo-denied"));
+    await expectJson(await a.post(a.base + "/confirm", body, a.admin, { "X-CSRF-Token": null }), 403);
+    await expectJson(await a.post(a.base + "/confirm", body, undefined, { Authorization: "Bearer " + a.patRw }), 403);
+    const invite = await expectJson<{ code: string }>(
+      await a.post("/api/admin/invites", { max_uses: 1, expires_at: "2026-07-01T00:00:00.000Z" }, a.admin),
+      201,
+    );
+    const outsider = await a.login("demo-outsider", invite.code);
+    for (const suffix of ["?sources=1", "/history", "/target?order_item_id=demo"]) {
+      expect([403, 404]).toContain((await a.get(a.base + suffix, outsider)).status);
+    }
+    expect([403, 404]).toContain((await a.post(a.base + "/confirm", body, outsider)).status);
+    const other = await a.createAccount(
+      "/api/spaces/" + outsider.spaceId,
+      { name: "Other cash", account_kind: "funding_account", funding_subtype: "cash" },
+      outsider,
+    );
+    await expectJson(await a.confirm({ ...body, account_id: other }), 409);
+    expect((await a.history()).events).toEqual([]);
+  });
+
+  it("does not treat partly committed imports as ready or clear another review reason", async () => {
+    const a = await fixture();
+    const order = await a.purchase("demo-import");
+    const item = order.items[0]!.id;
+    const body = a.fund(order);
+    await a.db.batch([
+      a.db
+        .prepare(
+          `INSERT INTO import_batches (id,space_id,created_by_user_id,source_platform,filename,status,created_at)
+        VALUES ('pending',?,?,'demo','demo.csv','committing',?)`,
+        )
+        .bind(a.admin.spaceId, a.admin.userId, a.clock.nowIso()),
+      a.db.prepare("UPDATE payments SET import_batch_id='pending' WHERE id=?").bind(order.payment.id),
+    ]);
+    await expectJson(await a.confirm(body), 409);
+    await expectJson(await a.get(a.base + "/target?order_item_id=" + item, a.admin), 404);
+    await a.db.batch([
+      a.db.prepare("UPDATE import_batches SET status='committed' WHERE id='pending'"),
+      a.db.prepare("UPDATE order_items SET reconcile_status='needs_review' WHERE id=?").bind(item),
+    ]);
+    await expectJson(await a.confirm(body), 409);
+    expect((await a.history()).events).toEqual([]);
+    await a.db.prepare("UPDATE order_items SET reconcile_status='reconciled' WHERE id=?").bind(item).run();
+    await expectJson(await a.confirm(body), 200);
+  });
+
+  it("rejects a candidate without freezing it and blocks unlink after a later refund", async () => {
+    const a = await fixture();
+    const order = await a.purchase("demo-original", { funding_account_id: a.fundingAccountId });
+    const item = order.items[0]!.id;
+    const { refund } = await expectJson<RefundResponse>(
+      await a.post(
+        a.personal + "/refunds",
+        {
+          idempotency_key: "demo-orphan",
+          candidate_order_item_id: item,
+          amount_cents: 40,
+        },
+        a.admin,
+      ),
+      201,
+    );
+    await expectJson(
+      await a.confirm({ action: "reject_refund_candidate", refund_id: refund.id, expected_version: 1 }),
+      200,
+    );
+    expect(
+      await a.db.prepare("SELECT allocation_frozen FROM order_items WHERE id=?").bind(item).first("allocation_frozen"),
+    ).toBe(0);
+    await expectJson(
+      await a.confirm({
+        action: "link_orphan_refund",
+        refund_id: refund.id,
+        expected_version: 2,
+        order_item_id: item,
+        expected_payment_version: 1,
+      }),
+      200,
+    );
+    const { events } = await a.history();
+    expect(events.map((e) => e.action)).toEqual(["link", "reject"]);
+    await expectJson(
+      await a.post(
+        a.personal + "/refunds",
+        {
+          idempotency_key: "demo-later",
+          order_item_id: item,
+          amount_cents: 20,
+        },
+        a.admin,
+      ),
+      201,
+    );
+    await expectJson(await a.confirm({ action: "unlink", event_id: events[0]!.id }), 409);
+    expect(
+      await a.db.prepare("SELECT SUM(amount_cents) AS n FROM refunds WHERE order_item_id=?").bind(item).first("n"),
+    ).toBe(60);
+    expect((await a.history()).events).toEqual(events);
+  });
+
+  it("previews the target, checks both versions, links once and reopens without unfreezing", async () => {
+    const a = await fixture();
+    const order = await a.purchase("demo-linked", { funding_account_id: a.fundingAccountId });
+    const item = order.items[0]!.id;
+    const { refund } = await expectJson<RefundResponse>(
+      await a.post(
+        a.personal + "/refunds",
+        {
+          idempotency_key: "demo-candidate",
+          candidate_order_item_id: item,
+          amount_cents: 40,
+        },
+        a.admin,
+      ),
+      201,
+    );
+    expect(await expectJson(await a.get(a.base + "/target?order_item_id=" + item, a.admin), 200)).toMatchObject({
+      id: item,
+      remaining_cents: 100,
+      payment_version: 1,
+    });
+    const body = {
+      action: "link_orphan_refund",
+      refund_id: refund.id,
+      order_item_id: item,
+      expected_version: 1,
+      expected_payment_version: 1,
+      idempotency_key: "demo-link",
+    };
+    await expectJson(await a.confirm({ ...body, expected_payment_version: 2 }), 409);
+    await expectJson(await a.confirm({ ...body, expected_version: 2 }), 409);
+    expect((await a.history()).events).toEqual([]);
+    await expectJson(await a.confirm(body), 200);
+    expect(await expectJson(await a.confirm(body), 200)).toMatchObject({ idempotent_replay: true });
+    const { events } = await a.history();
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ action: "link", details: { item, candidate: item } });
+    const undo = { action: "unlink", event_id: events[0]!.id };
+    await expectJson(await a.confirm(undo), 200);
+    await expectJson(await a.confirm(undo), 409);
+    expect(
+      await a.db.prepare("SELECT allocation_frozen FROM order_items WHERE id=?").bind(item).first("allocation_frozen"),
+    ).toBe(1);
+    expect(await expectJson(await a.get(a.base, a.admin), 200)).toMatchObject({
+      refunds: [{ id: refund.id, match_status: "unmatched", version: 3 }],
+    });
+    await expectJson(
+      await a.confirm({ action: "confirm_orphan_refund", refund_id: refund.id, expected_version: 3 }),
+      200,
+    );
+    await expectJson(await a.confirm({ action: "reopen", event_id: (await a.history()).events[0]!.id }), 200);
+    expect(await expectJson(await a.get(a.base, a.admin), 200)).toMatchObject({
+      refunds: [{ id: refund.id, version: 5 }],
+    });
+  });
+});

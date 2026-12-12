@@ -6,6 +6,7 @@ type Batch = {
   conflict_count: number; needs_review_count: number; summary_json: string;
 };
 export type ImportConflict = {
+  source_account_id: string | null;
   id: string; version: number; batch_status: string | null; counterparty_name: string | null; source_platform: string;
   source_row_key: string; occurred_on: string; currency: string; amount_cents: number;
   disposition_reason: string | null;
@@ -19,6 +20,7 @@ const dispositionLabels = {
   pending: "待处理", linked: "已关联", enriched: "已补全", ignored: "已忽略", conflict: "冲突",
 };
 export const IMPORT_ERRORS: Record<string, string> = {
+  import_batch_not_found: "当前空间未找到此批次，请核对空间和批次 ID。",
   import_rollback_conflict: "以下关联或人工编辑阻止撤销。",
   adjust_frozen_allocation_required: "冻结金额须经审计调整。请核对拟应用的原币、实付和本位币分摊。",
   payment_version_changed: "支付记录已变化，请刷新后核对。",
@@ -67,7 +69,23 @@ export async function buildImportsPage(api: LedgerApi, spaces: { id: string; nam
   detail.hidden = true;
   const notices = el("div");
   notices.setAttribute("role", "status");
-  page.append(head, notices, list, detail);
+  const lookup = el("form", undefined, "toolbar");
+  const input = el("input");
+  input.setAttribute("aria-label", "批次 ID");
+  input.placeholder = "粘贴 CLI 返回的批次 ID";
+  input.required = true;
+  input.size = 38;
+  input.addEventListener("input", () => {
+    if (!busy && active && input.value.trim() !== active.id) detail.hidden = true;
+  });
+  const find = el("button", "查看批次");
+  find.type = "submit";
+  lookup.append(input, find);
+  lookup.addEventListener("submit", event => {
+    event.preventDefault();
+    run(() => openBatch(input.value.trim()));
+  });
+  page.append(head, lookup, notices, detail, list);
   let active: Batch | null = null;
   let busy = false;
   let listOffset = 0;
@@ -87,24 +105,36 @@ export async function buildImportsPage(api: LedgerApi, spaces: { id: string; nam
   function run(task: () => Promise<void>) {
     if (busy) return;
     busy = true;
+    input.disabled = find.disabled = true;
     notices.replaceChildren();
     page.setAttribute("aria-busy", "true");
     void task().catch(report).finally(() => {
       busy = false;
+      input.disabled = find.disabled = false;
       page.setAttribute("aria-busy", "false");
     });
+  }
+  async function openBatch(id: string) {
+    active = null;
+    detail.hidden = true;
+    detail.replaceChildren();
+    if (!/^[\w-]{1,128}$/.test(id)) throw new Error("请填写完整的批次 ID。");
+    const batch = await api<Batch>(base + "/" + encodeURIComponent(id));
+    if (batch.id !== id) throw new Error("批次 ID 不匹配，请重新核对。");
+    active = batch;
+    input.value = batch.id;
+    recordOffset = 0;
+    disposition = "";
+    await preview();
+    detail.scrollIntoView({ block: "nearest" });
   }
   async function batches() {
     const data = await api<{ batches: Batch[] }>(base + `?limit=25&offset=${listOffset}`);
     list.replaceChildren(el("h3", "导入批次"));
     for (const batch of data.batches) {
       const row = el("div", undefined, "ledger-row");
-      row.append(button(batch.filename, () => run(async () => {
-        active = await api<Batch>(base + "/" + encodeURIComponent(batch.id));
-        recordOffset = 0;
-        disposition = "";
-        await preview();
-      })), el("p", `${batch.source_platform} · ${statusLabels[batch.status]} · ${stats(batch)}`, "muted"));
+      row.append(button(batch.filename, () => run(() => openBatch(batch.id))),
+        el("p", "批次 ID · " + batch.id), el("p", `${batch.source_platform} · ${statusLabels[batch.status]} · ${stats(batch)}`, "muted"));
       list.append(row);
     }
     if (!data.batches.length) list.append(el("p", "这一页暂无导入批次。", "muted"));
@@ -160,7 +190,7 @@ export async function buildImportsPage(api: LedgerApi, spaces: { id: string; nam
     }
     if (!result.source_records.length) entries.append(el("li", "暂无符合筛选的账单行。"));
     detail.hidden = false;
-    detail.replaceChildren(el("h3", batch.filename), summary, controls, filter, entries);
+    detail.replaceChildren(el("h3", batch.filename), el("p", "批次 ID · " + batch.id), summary, controls, filter, entries);
     if (recordOffset) detail.append(button("上一页", () => run(async () => { recordOffset -= 25; await preview(); })));
     if (recordOffset + 25 < result.total_count) {
       detail.append(button("下一页", () => run(async () => { recordOffset += 25; await preview(); })));
