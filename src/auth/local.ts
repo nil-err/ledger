@@ -1,9 +1,16 @@
 import { pbkdf2 } from "node:crypto";
 import type { LedgerEnv } from "../env";
 import type { ClockPort } from "../platform/clock";
-import { batchGuardStatement } from "../platform/d1";
-import { base64Url, decodeBase64Url, hashToken, randomToken, secretsMatch, TOKEN_PATTERN } from "./crypto";
-import { AuthError, guardedBatch, Identity, LIVE_WEB_SESSION, type WebSession } from "./identity";
+import type { LedgerDb } from "../platform/sqlite";
+import {
+  base64Url,
+  decodeBase64Url,
+  hashTokenSync,
+  randomToken,
+  secretsMatchSync,
+  TOKEN_PATTERN,
+} from "./crypto";
+import { assertLiveWebSession, AuthError, Identity, type WebSession } from "./identity";
 
 interface Credentials {
   username: string;
@@ -30,14 +37,16 @@ function derive(password: unknown, salt: string): Promise<string> {
     throw new AuthError(400, "invalid_password");
   }
   return new Promise((resolve, reject) => {
-    pbkdf2(password, salt, 600_000, 32, "sha256", (err, bytes) => err ? reject(err) : resolve(base64Url(bytes)));
+    pbkdf2(password, salt, 600_000, 32, "sha256", (err, bytes) =>
+      err ? reject(err) : resolve(base64Url(bytes)),
+    );
   });
 }
 
 function base32(seed: Uint8Array) {
   let bits = "";
   for (const byte of seed) bits += byte.toString(2).padStart(8, "0");
-  return bits.replace(/.{5}/g, chunk => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[parseInt(chunk, 2)]!);
+  return bits.replace(/.{5}/g, (chunk) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[parseInt(chunk, 2)]!);
 }
 
 async function encryptionKey(env: LedgerEnv) {
@@ -52,9 +61,11 @@ async function encryptionKey(env: LedgerEnv) {
 async function checkCode(env: LedgerEnv, row: Credentials, code: unknown, now: number) {
   if (typeof code !== "string" || !/^\d{6}$/.test(code) || !row.encrypted_seed) throw invalid();
   const packed = decodeBase64Url(row.encrypted_seed);
-  const seed = await crypto.subtle.decrypt({
-    name: "AES-GCM", iv: packed.slice(0, 12), additionalData: encoder.encode(row.user_id),
-  }, await encryptionKey(env), packed.slice(12));
+  const seed = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: packed.slice(0, 12), additionalData: encoder.encode(row.user_id) },
+    await encryptionKey(env),
+    packed.slice(12),
+  );
   const key = await crypto.subtle.importKey("raw", seed, { name: "HMAC", hash: "SHA-1" }, false, ["sign"]);
   const counter = new DataView(new ArrayBuffer(8));
   const current = Math.floor(now / 30000);
@@ -62,7 +73,7 @@ async function checkCode(env: LedgerEnv, row: Credentials, code: unknown, now: n
     counter.setBigUint64(0, BigInt(step));
     const mac = new DataView(await crypto.subtle.sign("HMAC", key, counter.buffer));
     const value = (mac.getUint32(mac.getUint8(19) & 15) & 0x7fffffff) % 1000000;
-    if (await secretsMatch(String(value).padStart(6, "0"), code)) {
+    if (secretsMatchSync(String(value).padStart(6, "0"), code)) {
       if (row.last_step !== null && row.last_step >= step) throw invalid();
       return step;
     }
@@ -71,43 +82,70 @@ async function checkCode(env: LedgerEnv, row: Credentials, code: unknown, now: n
 }
 
 export class LocalAuth {
-  private db: D1Database;
-  constructor(private env: LedgerEnv, private clock: ClockPort) { this.db = env.DB; }
+  private readonly db: LedgerDb;
+  constructor(private readonly env: LedgerEnv, private readonly clock: ClockPort) {
+    this.db = env.DB;
+  }
 
   // Reserve attempts before the expensive KDF. Never trust proxy-supplied IPs.
-  private async throttle(name: string) {
+  private throttle(name: string): void {
     const now = this.clock.nowMs();
-    await this.db.prepare("DELETE FROM login_limits WHERE expires <= ?").bind(now).run();
-    for (const [bucket, max] of [["*", 60], [await hashToken(name), 10]] as const) {
-      const result = await this.db.prepare(`INSERT INTO login_limits VALUES (?, ?, 1)
-        ON CONFLICT(bucket) DO UPDATE SET attempts=attempts+1 WHERE attempts < ? RETURNING attempts`)
-        .bind(bucket, now + 60000, max).first();
-      if (!result) throw new AuthError(429, "try_later");
-    }
+    const userBucket = hashTokenSync(name);
+    this.db.tx(() => {
+      this.db.run("DELETE FROM login_limits WHERE expires <= ?", now);
+      for (const [bucket, max] of [["*", 60], [userBucket, 10]] as const) {
+        const row = this.db.get(
+          `INSERT INTO login_limits VALUES (?, ?, 1)
+           ON CONFLICT(bucket) DO UPDATE SET attempts = attempts + 1 WHERE attempts < ? RETURNING attempts`,
+          bucket,
+          now + 60_000,
+          max,
+        );
+        if (!row) throw new AuthError(429, "try_later");
+      }
+    });
   }
 
-  private guard(row: Credentials) {
-    return batchGuardStatement(this.db, "EXISTS (SELECT 1 FROM local_credentials WHERE user_id=? AND revision=?)",
-      [row.user_id, row.revision]);
+  // Back off the username bucket (and release 1 slot from global bucket) upon successful auth (L-06).
+  private resetThrottleOnSuccessInTx(name: string): void {
+    const userBucket = hashTokenSync(name);
+    this.db.run("DELETE FROM login_limits WHERE bucket = ?", userBucket);
+    this.db.run("UPDATE login_limits SET attempts = MAX(0, attempts - 1) WHERE bucket = '*'", );
   }
 
-  private disable(id: string) {
-    return [
-      this.db.prepare(`UPDATE local_credentials SET encrypted_seed=NULL, recovery_hash=NULL,
-        last_step=NULL, revision=revision+1 WHERE user_id=?`).bind(id),
-      this.db.prepare("UPDATE web_sessions SET revoked_at=? WHERE user_id=?").bind(this.clock.nowIso(), id),
-    ];
+  private assertRevision(row: Credentials): void {
+    const ok = this.db.get(
+      "SELECT 1 FROM local_credentials WHERE user_id = ? AND revision = ?",
+      row.user_id,
+      row.revision,
+    );
+    if (!ok) throw invalid();
   }
 
-  async login(body: Body, bootstrap: boolean, previous: string | undefined) {
+  private disableTotpInTx(userId: string): void {
+    this.db.run(
+      `UPDATE local_credentials
+       SET encrypted_seed = NULL, recovery_hash = NULL, last_step = NULL, revision = revision + 1
+       WHERE user_id = ?`,
+      userId,
+    );
+    this.db.run("UPDATE web_sessions SET revoked_at = ? WHERE user_id = ?", this.clock.nowIso(), userId);
+  }
+
+  async login(body: Body, bootstrap: boolean, previous: string | undefined): Promise<string> {
     const auth = new Identity(this.db, this.clock);
-    const initialized = await auth.initialized();
+    const initialized = auth.initialized();
     if (bootstrap) {
       if (initialized) throw new AuthError(409, "bootstrap_closed");
       const code = bootstrapInviteCode(this.env);
       if (!code || code.trim().length < 32 || typeof body.invite_code !== "string" ||
-          !await secretsMatch(code, body.invite_code)) throw new AuthError(403, "invalid_bootstrap_invite_code");
-    } else if (!initialized) throw new AuthError(403, "bootstrap_required");
+          !secretsMatchSync(code, body.invite_code)) {
+        throw new AuthError(403, "invalid_bootstrap_invite_code");
+      }
+    } else if (!initialized) {
+      throw new AuthError(403, "bootstrap_required");
+    }
+
     if (typeof body.username !== "string" || !/^[a-zA-Z0-9._-]{3,64}$/.test(body.username)) {
       throw new AuthError(400, "invalid_username");
     }
@@ -116,65 +154,200 @@ export class LocalAuth {
     if (invite !== null && (typeof invite !== "string" || !TOKEN_PATTERN.test(invite))) {
       throw new AuthError(400, "invalid_invite_code");
     }
-    await this.throttle(name);
-    const row = await this.db.prepare("SELECT * FROM local_credentials WHERE username=?").bind(name).first<Credentials>();
+
+    this.throttle(name);
+
+    const row = this.db.get<Credentials>("SELECT * FROM local_credentials WHERE username = ?", name);
     const salt = row?.salt ?? randomToken();
     const hash = await derive(body.password, salt);
-    const checks: D1PreparedStatement[] = [];
+
+    let totpMode: { kind: "none" } | { kind: "disable" } | { kind: "step"; step: number } = { kind: "none" };
     if (row) {
       if (bootstrap) throw new AuthError(409, "bootstrap_closed");
-      if (!await secretsMatch(row.password_hash, hash)) throw invalid();
-      checks.push(this.guard(row));
+      if (!secretsMatchSync(row.password_hash, hash)) throw invalid();
       if (row.last_step !== null) {
         if (typeof body.code === "string" && TOKEN_PATTERN.test(body.code) && row.recovery_hash &&
-            await secretsMatch(await hashToken(body.code), row.recovery_hash)) {
-          checks.push(...this.disable(row.user_id));
+            secretsMatchSync(hashTokenSync(body.code), row.recovery_hash)) {
+          totpMode = { kind: "disable" };
         } else {
           const step = await checkCode(this.env, row, body.code, this.clock.nowMs());
-          checks.push(this.db.prepare("UPDATE local_credentials SET last_step=?, revision=revision+1 WHERE user_id=?")
-            .bind(step, row.user_id));
+          totpMode = { kind: "step", step };
         }
-      } else if (body.code) throw invalid();
-    } else if (!bootstrap && !invite) throw invalid();
-    return auth.completeLogin(name, row?.user_id ?? null, salt, hash, bootstrap,
-      invite ? await hashToken(invite) : null, previous, checks);
+      } else if (body.code) {
+        throw invalid();
+      }
+    } else if (!bootstrap && !invite) {
+      throw invalid();
+    }
+
+    return this.db.tx(() => {
+      const token = auth.completeLoginInTx({
+        username: name,
+        existingUserId: row?.user_id ?? null,
+        salt,
+        passwordHash: hash,
+        bootstrap,
+        inviteHash: invite ? hashTokenSync(invite) : null,
+        previousToken: previous,
+        beforeSession: () => {
+          if (!row) return;
+          this.assertRevision(row);
+          if (totpMode.kind === "disable") {
+            this.disableTotpInTx(row.user_id);
+          } else if (totpMode.kind === "step") {
+            this.db.run(
+              "UPDATE local_credentials SET last_step = ?, revision = revision + 1 WHERE user_id = ?",
+              totpMode.step,
+              row.user_id,
+            );
+          }
+        },
+      });
+      this.resetThrottleOnSuccessInTx(name);
+      return token;
+    });
   }
 
-  async configure(session: WebSession, action: string, body: Body) {
+  /**
+   * Changes the local password (requiring current password + TOTP code if enabled),
+   * increments `users.token_version` to revoke all existing Web sessions & OAuth tokens,
+   * and issues a fresh Web session for the caller in one atomic transaction (L-06).
+   */
+  async changePassword(
+    session: WebSession,
+    body: Body,
+  ): Promise<{ token: string; csrfToken: string }> {
+    const allowedKeys = new Set(["current_password", "new_password", "code"]);
+    if (Object.keys(body).some((k) => !allowedKeys.has(k))) {
+      throw new AuthError(400, "invalid_arguments");
+    }
     const id = session.user.id;
-    const row = await this.db.prepare("SELECT * FROM local_credentials WHERE user_id=?").bind(id).first<Credentials>();
+    const row = this.db.get<Credentials>("SELECT * FROM local_credentials WHERE user_id = ?", id);
     if (!row) throw invalid();
-    await this.throttle(row.username);
-    if (action !== "confirm" && !await secretsMatch(await derive(body.password, row.salt), row.password_hash)) throw invalid();
-    const checks = [this.guard(row), batchGuardStatement(this.db,
-      `EXISTS (SELECT 1 ${LIVE_WEB_SESSION} AND ws.id=?)`, [this.clock.nowIso(), session.id])];
+
+    this.throttle(row.username);
+
+    const currentHash = await derive(body.current_password, row.salt);
+    if (!secretsMatchSync(currentHash, row.password_hash)) {
+      throw invalid();
+    }
+
+    let nextStep: number | null = null;
+    if (row.last_step !== null) {
+      nextStep = await checkCode(this.env, row, body.code, this.clock.nowMs());
+    } else if (body.code !== undefined && body.code !== null && body.code !== "") {
+      throw invalid();
+    }
+
+    const newSalt = randomToken();
+    const newHash = await derive(body.new_password, newSalt);
+    const identity = new Identity(this.db, this.clock);
+
+    return this.db.tx(() => {
+      assertLiveWebSession(this.db, this.clock, session.id, id, { failure: invalid() });
+      this.assertRevision(row);
+
+      if (nextStep !== null) {
+        this.db.run(
+          `UPDATE local_credentials
+           SET salt = ?, password_hash = ?, last_step = ?, revision = revision + 1
+           WHERE user_id = ?`,
+          newSalt,
+          newHash,
+          nextStep,
+          id,
+        );
+      } else {
+        this.db.run(
+          `UPDATE local_credentials
+           SET salt = ?, password_hash = ?, revision = revision + 1
+           WHERE user_id = ?`,
+          newSalt,
+          newHash,
+          id,
+        );
+      }
+
+      identity.revokeAllTokensInTx(id, "password_changed");
+      const issued = identity.issueSessionInTx(id);
+      this.resetThrottleOnSuccessInTx(row.username);
+      return issued;
+    });
+  }
+
+  async configure(session: WebSession, action: string, body: Body): Promise<{ payload: Record<string, unknown>; token?: string }> {
+    const id = session.user.id;
+    const row = this.db.get<Credentials>("SELECT * FROM local_credentials WHERE user_id = ?", id);
+    if (!row) throw invalid();
+
+    this.throttle(row.username);
+    if (action !== "confirm" && !secretsMatchSync(await derive(body.password, row.salt), row.password_hash)) {
+      throw invalid();
+    }
+
     if (action === "start" && row.last_step === null) {
       const seed = crypto.getRandomValues(new Uint8Array(20));
       const iv = crypto.getRandomValues(new Uint8Array(12));
-      const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: encoder.encode(id) },
-        await encryptionKey(this.env), seed);
+      const cipher = await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv, additionalData: encoder.encode(id) },
+        await encryptionKey(this.env),
+        seed,
+      );
       const recovery = randomToken();
-      checks.push(this.db.prepare(`UPDATE local_credentials SET encrypted_seed=?, recovery_hash=?,
-        pending_until=?, pending_session=?, revision=revision+1 WHERE user_id=?`)
-        .bind(base64Url(new Uint8Array([...iv, ...new Uint8Array(cipher)])), await hashToken(recovery),
-          this.clock.nowMs() + 600000, session.id, id));
-      await guardedBatch(this.db, checks, invalid());
+      const packed = base64Url(new Uint8Array([...iv, ...new Uint8Array(cipher)]));
+      const recoveryHash = hashTokenSync(recovery);
+
+      this.db.tx(() => {
+        assertLiveWebSession(this.db, this.clock, session.id, id, { failure: invalid() });
+        this.assertRevision(row);
+        this.db.run(
+          `UPDATE local_credentials
+           SET encrypted_seed = ?, recovery_hash = ?, pending_until = ?, pending_session = ?, revision = revision + 1
+           WHERE user_id = ?`,
+          packed,
+          recoveryHash,
+          this.clock.nowMs() + 600_000,
+          session.id,
+          id,
+        );
+        this.resetThrottleOnSuccessInTx(row.username);
+      });
       return { payload: { uri: `otpauth://totp/Ledger:${row.username}?secret=${base32(seed)}&issuer=Ledger`, recovery } };
     }
+
     const now = this.clock.nowMs();
     const step = await checkCode(this.env, row, body.code, now);
-    let token: string | undefined;
+
     if (action === "confirm" && row.last_step === null && row.pending_session === session.id &&
         row.pending_until && row.pending_until > now) {
-      checks.push(this.db.prepare(`UPDATE local_credentials SET last_step=?, pending_until=NULL,
-        pending_session=NULL, revision=revision+1 WHERE user_id=?`).bind(step, id),
-        this.db.prepare("UPDATE web_sessions SET revoked_at=? WHERE user_id=?")
-          .bind(this.clock.nowIso(), id));
-      token = await new Identity(this.db, this.clock).appendSession(checks, id);
-    } else if (action === "disable" && row.last_step !== null) {
-      checks.push(...this.disable(id));
-    } else throw invalid();
-    await guardedBatch(this.db, checks, invalid());
-    return { payload: { ok: true }, token };
+      const identity = new Identity(this.db, this.clock);
+      const token = this.db.tx(() => {
+        assertLiveWebSession(this.db, this.clock, session.id, id, { failure: invalid() });
+        this.assertRevision(row);
+        this.db.run(
+          `UPDATE local_credentials
+           SET last_step = ?, pending_until = NULL, pending_session = NULL, revision = revision + 1
+           WHERE user_id = ?`,
+          step,
+          id,
+        );
+        this.db.run("UPDATE web_sessions SET revoked_at = ? WHERE user_id = ?", this.clock.nowIso(), id);
+        this.resetThrottleOnSuccessInTx(row.username);
+        return identity.issueSessionInTx(id).token;
+      });
+      return { payload: { ok: true }, token };
+    }
+
+    if (action === "disable" && row.last_step !== null) {
+      this.db.tx(() => {
+        assertLiveWebSession(this.db, this.clock, session.id, id, { failure: invalid() });
+        this.assertRevision(row);
+        this.disableTotpInTx(id);
+        this.resetThrottleOnSuccessInTx(row.username);
+      });
+      return { payload: { ok: true } };
+    }
+
+    throw invalid();
   }
 }

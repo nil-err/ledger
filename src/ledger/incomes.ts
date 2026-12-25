@@ -1,8 +1,8 @@
-import { AuthError, guardedBatch } from "../auth/identity";
-import { spaceWriteGuard } from "../auth/spaces";
+import { AuthError } from "../auth/identity";
+import { assertSpaceWrite } from "../auth/spaces";
 import { formatDateInTimeZone, isValidCalendarDate, normalizeUtcTimestamp } from "../platform/clock";
-import { batchGuardStatement, OptimisticLockConflictError, runWithOptimisticLockRetry } from "../platform/d1";
-import { assertKeys, checkBillReferences, hasBillModel, optionalText, readEnum, readText } from "./bill-model";
+import { sqliteErrorMessage, type SqlParam } from "../platform/sqlite";
+import { assertBillReferences, assertKeys, optionalText, readEnum, readText } from "./bill-model";
 import { parseCurrency, resolveActiveSpace, type ActiveSpace, type ActorContext } from "./dictionaries";
 import { executeIdempotentCommand, parseIdempotencyKey } from "./idempotency";
 import { resolveReceiptFx } from "./purchase-amounts";
@@ -70,9 +70,15 @@ function readDate(value: unknown, field: string) {
 
 function readReceivedAt(value: unknown, fallback: Date) {
   if (value === undefined) return normalizeUtcTimestamp(fallback);
-  if (typeof value !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/.test(value)
-    || !isValidCalendarDate(value.slice(0, 10)) || Number(value.slice(11, 13)) > 23
-    || !Number.isFinite(Date.parse(value))) throw new AuthError(400, "invalid_received_at");
+  if (
+    typeof value !== "string" ||
+    !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/.test(value) ||
+    !isValidCalendarDate(value.slice(0, 10)) ||
+    Number(value.slice(11, 13)) > 23 ||
+    !Number.isFinite(Date.parse(value))
+  ) {
+    throw new AuthError(400, "invalid_received_at");
+  }
   return normalizeUtcTimestamp(new Date(value));
 }
 
@@ -92,19 +98,28 @@ type RecordedIncome = ReturnType<typeof resolveReceiptFx> & {
   version: number;
 };
 
-export async function recordIncome(ctx: ActorContext, input: Record<string, unknown>) {
+export function recordIncome(ctx: ActorContext, input: Record<string, unknown>) {
   assertKeys(input, ["space_id", ...Object.keys(incomeRecordProperties)]);
   const { db, clock, userId } = ctx;
   const { space_id, idempotency_key, ...canonicalPayload } = input;
-  const space = await resolveActiveSpace(db, userId, space_id);
-  if (!await hasBillModel(db)) throw new AuthError(400, "incomes_unavailable");
+  const space = resolveActiveSpace(db, userId, space_id);
   const key = parseIdempotencyKey(idempotency_key);
+
   try {
-    const result = await executeIdempotentCommand<{ space_id: string; income: RecordedIncome }>({
-      db, clock, spaceId: space.id, scope: "record_income", idempotencyKey: key,
-      actorUserId: userId, credentialNamespace: ctx.credentialNamespace, canonicalPayload,
-      async verifyAccess() { await resolveActiveSpace(db, userId, space.id); },
-      async prepareCommit({ insertIdempotencyStatement, pruneExpiredIdempotencyStatement }) {
+    const result = executeIdempotentCommand<{ space_id: string; income: RecordedIncome }>({
+      db,
+      clock,
+      spaceId: space.id,
+      scope: "record_income",
+      idempotencyKey: key,
+      actorUserId: userId,
+      credentialNamespace: ctx.credentialNamespace,
+      canonicalPayload,
+      verifyAccess: () => {
+        ctx.assertCredential();
+        assertSpaceWrite(db, space.id, userId);
+      },
+      run: () => {
         const incomeType = readEnum(input.income_type, INCOME_TYPES, "income_type");
         const categoryId = readText(input.category_id, "category_id");
         const channelId = optionalText(input.channel_account_id, "channel_account_id");
@@ -113,11 +128,15 @@ export async function recordIncome(ctx: ActorContext, input: Record<string, unkn
         const itemId = optionalText(input.linked_order_item_id, "linked_order_item_id");
         const recipientId = optionalText(input.recipient_user_id, "recipient_user_id") ?? userId;
         if (itemId && incomeType !== "shared_recovery") throw new AuthError(400, "invalid_linked_order_item_id");
-        const referenceGuards = await checkBillReferences(db, space.id, {
-          categoryId, direction: "income", channelId, fundingId, beneficiaryId, itemId,
-        }, "active");
-        if (!await db.prepare("SELECT 1 FROM space_members WHERE space_id = ? AND user_id = ?")
-          .bind(space.id, recipientId).first()) throw new AuthError(400, "invalid_recipient_user_id");
+        assertBillReferences(
+          db,
+          space.id,
+          { categoryId, direction: "income", channelId, fundingId, beneficiaryId, itemId },
+          "active",
+        );
+        if (!db.get("SELECT 1 FROM space_members WHERE space_id = ? AND user_id = ?", space.id, recipientId)) {
+          throw new AuthError(400, "invalid_recipient_user_id");
+        }
 
         const now = clock.now();
         const nowIso = normalizeUtcTimestamp(now);
@@ -141,36 +160,37 @@ export async function recordIncome(ctx: ActorContext, input: Record<string, unkn
           reconcile_status: fundingId ? "reconciled" : "needs_review",
           version: 1,
         };
-        const result = { space_id: space.id, income };
-        return {
-          resourceId: id,
-          result,
-          guardFailure: new AuthError(409, "income_write_conflict"),
-          statements: [
-            ctx.credentialGuard(),
-            spaceWriteGuard(db, space.id, userId),
-            ...referenceGuards,
-            batchGuardStatement(db, `EXISTS (SELECT 1 FROM spaces WHERE id = ? AND base_currency = ? AND timezone = ?)
-              AND EXISTS (SELECT 1 FROM space_members WHERE space_id = ? AND user_id = ?)`,
-            [space.id, space.base_currency, space.timezone, space.id, recipientId]),
-            pruneExpiredIdempotencyStatement,
-            insertIdempotencyStatement(id, result),
-            db.prepare(`INSERT INTO incomes (space_id, ${Object.keys(income).join(", ")}, counterparty_name, title,
-                       external_income_no, note, reconcile_note, idempotency_key, last_write_token, created_by_user_id, created_at, updated_at)
-                       VALUES (?, ${Object.keys(income).map(() => "?").join(", ")}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-              .bind(space.id, ...Object.values(income), readText(input.counterparty_name, "counterparty_name", 200),
-                readText(input.title, "title", 200), optionalText(input.external_income_no, "external_income_no"),
-                optionalText(input.note, "note", 500), optionalText(input.reconcile_note, "reconcile_note", 500),
-                key, crypto.randomUUID(), userId, nowIso, nowIso),
-            db.prepare("UPDATE spaces SET base_currency_locked = 1, updated_at = ? WHERE id = ? AND base_currency_locked = 0")
-              .bind(nowIso, space.id),
-          ],
-        };
+
+        db.run(
+          `INSERT INTO incomes (
+             space_id, ${Object.keys(income).join(", ")}, counterparty_name, title,
+             external_income_no, note, reconcile_note, idempotency_key, created_by_user_id, created_at, updated_at
+           ) VALUES (?, ${Object.keys(income).map(() => "?").join(", ")}, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          space.id,
+          ...(Object.values(income) as SqlParam[]),
+          readText(input.counterparty_name, "counterparty_name", 200),
+          readText(input.title, "title", 200),
+          optionalText(input.external_income_no, "external_income_no"),
+          optionalText(input.note, "note", 500),
+          optionalText(input.reconcile_note, "reconcile_note", 500),
+          key,
+          userId,
+          nowIso,
+          nowIso,
+        );
+        db.run(
+          "UPDATE spaces SET base_currency_locked = 1, updated_at = ? WHERE id = ? AND base_currency_locked = 0",
+          nowIso,
+          space.id,
+        );
+        return { resourceId: id, result: { space_id: space.id, income } };
       },
     });
     return { ...result.result, idempotent_replay: result.replayed };
   } catch (error) {
-    if (String(error).includes("uq_incomes_external_no")) throw new AuthError(409, "external_income_already_recorded");
+    if (sqliteErrorMessage(error).includes("uq_incomes_external_no")) {
+      throw new AuthError(409, "external_income_already_recorded");
+    }
     throw error;
   }
 }
@@ -199,8 +219,8 @@ export const INCOME_SELECT = `SELECT i.id, i.space_id, i.income_type, i.category
 
 export function incomeWhere(space: ActiveSpace, input: Record<string, unknown>) {
   const terms = ["i.space_id = ?", "i.reconcile_status != 'draft_import'"];
-  const bindings: unknown[] = [space.id];
-  function where(term: string, value: unknown) {
+  const bindings: SqlParam[] = [space.id];
+  function where(term: string, value: SqlParam | null) {
     if (value === null) return;
     terms.push(term);
     bindings.push(value);
@@ -218,7 +238,9 @@ export function incomeWhere(space: ActiveSpace, input: Record<string, unknown>) 
     terms.push("(i.category_id = ? OR c.parent_id = ?)");
     bindings.push(category, category);
   }
-  if (input.income_type !== undefined) where("i.income_type = ?", readEnum(input.income_type, INCOME_TYPES, "income_type"));
+  if (input.income_type !== undefined) {
+    where("i.income_type = ?", readEnum(input.income_type, INCOME_TYPES, "income_type"));
+  }
   return { sql: terms.join(" AND "), bindings };
 }
 
@@ -230,71 +252,108 @@ export function readPageInt(value: unknown, field: string, min: number, max: num
   return value;
 }
 
-export async function listIncomes(ctx: ActorContext, input: Record<string, unknown>) {
+export function listIncomes(ctx: ActorContext, input: Record<string, unknown>) {
   assertKeys(input, ["space_id", ...Object.keys(incomeListProperties)]);
-  const space = await resolveActiveSpace(ctx.db, ctx.userId, input.space_id);
+  const space = resolveActiveSpace(ctx.db, ctx.userId, input.space_id);
   if (input.exclude_needs_review !== undefined && typeof input.exclude_needs_review !== "boolean") {
     throw new AuthError(400, "invalid_exclude_needs_review");
   }
   const limit = readPageInt(input.limit, "limit", 1, 200, 50);
   const offset = readPageInt(input.offset, "offset", 0, Number.MAX_SAFE_INTEGER, 0);
   const where = incomeWhere(space, input);
-  const rows = await hasBillModel(ctx.db)
-    ? (await ctx.db.prepare(`${INCOME_SELECT} WHERE ${where.sql}
-         ${input.exclude_needs_review ? "AND i.reconcile_status = 'reconciled'" : ""}
-         ORDER BY i.received_on DESC, i.id DESC LIMIT ? OFFSET ?`)
-      .bind(...where.bindings, limit + 1, offset).all<IncomeRow>()).results
-    : [];
-  return { space_id: space.id, base_currency: space.base_currency, incomes: rows.slice(0, limit),
-    limit, offset, has_more: rows.length > limit };
+  const rows = ctx.db.all<IncomeRow>(
+    `${INCOME_SELECT} WHERE ${where.sql}
+     ${input.exclude_needs_review ? "AND i.reconcile_status = 'reconciled'" : ""}
+     ORDER BY i.received_on DESC, i.id DESC LIMIT ? OFFSET ?`,
+    ...where.bindings,
+    limit + 1,
+    offset,
+  );
+  return {
+    space_id: space.id,
+    base_currency: space.base_currency,
+    incomes: rows.slice(0, limit),
+    limit,
+    offset,
+    has_more: rows.length > limit,
+  };
 }
 
-export async function completeIncomeAccount(
-  ctx: ActorContext, requestSpace: unknown, input: Record<string, unknown>,
+export function completeIncomeAccount(
+  ctx: ActorContext,
+  requestSpace: unknown,
+  input: Record<string, unknown>,
 ) {
   assertKeys(input, ["income_id", "destination_account_id", "category_id", "beneficiary_id", "reconcile_note", "expected_version"]);
   const id = readText(input.income_id, "income_id");
   const fundingId = readText(input.destination_account_id, "destination_account_id");
   const expectedVersion = readPageInt(input.expected_version, "expected_version", 1, Number.MAX_SAFE_INTEGER, 0);
   const { db, userId } = ctx;
-  const space = await resolveActiveSpace(db, userId, requestSpace);
-  if (!await hasBillModel(db)) throw new AuthError(404, "income_not_found");
+  const space = resolveActiveSpace(db, userId, requestSpace);
   const conflict = new AuthError(409, "income_write_conflict");
-  try {
-    const { value } = await runWithOptimisticLockRetry(async ({ attemptToken }) => {
-      const row = await db.prepare(`SELECT category_id, beneficiary_id, channel_account_id, linked_order_item_id,
-        reconcile_note, reconcile_status, version FROM incomes WHERE space_id = ? AND id = ?`)
-        .bind(space.id, id).first<Pick<IncomeRow, "category_id" | "beneficiary_id" | "reconcile_status" | "version"> & {
-          channel_account_id: string | null;
-          linked_order_item_id: string | null;
-          reconcile_note: string | null;
-        }>();
-      if (!row) throw new AuthError(404, "income_not_found");
-      if ((expectedVersion && row.version !== expectedVersion) || row.reconcile_status !== "needs_review") throw conflict;
-      const categoryId = input.category_id === undefined ? row.category_id : readText(input.category_id, "category_id");
-      const beneficiaryId = input.beneficiary_id === undefined ? row.beneficiary_id : optionalText(input.beneficiary_id, "beneficiary_id");
-      const note = input.reconcile_note === undefined ? row.reconcile_note : optionalText(input.reconcile_note, "reconcile_note", 500);
-      const referenceGuards = await checkBillReferences(db, space.id, {
-        categoryId, direction: "income", beneficiaryId, fundingId, channelId: row.channel_account_id, itemId: row.linked_order_item_id,
-      }, "active");
-      const now = ctx.clock.nowIso();
-      await guardedBatch(db, [
-        ctx.credentialGuard(), spaceWriteGuard(db, space.id, userId),
-        ...referenceGuards,
-        db.prepare(`UPDATE incomes SET destination_account_id = ?, category_id = ?, beneficiary_id = ?, reconcile_note = ?,
-          reconcile_status = 'reconciled', version = version + 1, last_write_token = ?, manually_edited_at = ?, updated_at = ?
-          WHERE space_id = ? AND id = ? AND version = ? AND reconcile_status = 'needs_review'`)
-          .bind(fundingId, categoryId, beneficiaryId, note, attemptToken, now, now, space.id, id, row.version),
-        batchGuardStatement(db, "EXISTS (SELECT 1 FROM incomes WHERE space_id = ? AND id = ? AND last_write_token = ?)",
-          [space.id, id, attemptToken]),
-      ], conflict);
-      return { action: "complete_income_account" as const, space_id: space.id,
-        income: { id, destination_account_id: fundingId, category_id: categoryId, beneficiary_id: beneficiaryId,
-          reconcile_status: "reconciled" as const, version: row.version + 1 } };
-    }, { isConflictError: (error) => error === conflict });
-    return value;
-  } catch (error) {
-    if (error instanceof OptimisticLockConflictError) throw conflict;
-    throw error;
-  }
+
+  return db.tx(() => {
+    ctx.assertCredential();
+    assertSpaceWrite(db, space.id, userId, null, null, conflict);
+
+    const row = db.get<
+      Pick<IncomeRow, "category_id" | "beneficiary_id" | "reconcile_status" | "version"> & {
+        channel_account_id: string | null;
+        linked_order_item_id: string | null;
+        reconcile_note: string | null;
+      }
+    >(
+      `SELECT category_id, beneficiary_id, channel_account_id, linked_order_item_id,
+              reconcile_note, reconcile_status, version
+       FROM incomes WHERE space_id = ? AND id = ?`,
+      space.id,
+      id,
+    );
+    if (!row) throw new AuthError(404, "income_not_found");
+    if ((expectedVersion && row.version !== expectedVersion) || row.reconcile_status !== "needs_review") {
+      throw conflict;
+    }
+
+    const categoryId = input.category_id === undefined ? row.category_id : readText(input.category_id, "category_id");
+    const beneficiaryId = input.beneficiary_id === undefined ? row.beneficiary_id : optionalText(input.beneficiary_id, "beneficiary_id");
+    const note = input.reconcile_note === undefined ? row.reconcile_note : optionalText(input.reconcile_note, "reconcile_note", 500);
+
+    assertBillReferences(
+      db,
+      space.id,
+      { categoryId, direction: "income", beneficiaryId, fundingId, channelId: row.channel_account_id, itemId: row.linked_order_item_id },
+      "active",
+    );
+
+    const now = ctx.clock.nowIso();
+    const updated = db.run(
+      `UPDATE incomes
+       SET destination_account_id = ?, category_id = ?, beneficiary_id = ?, reconcile_note = ?,
+           reconcile_status = 'reconciled', version = version + 1, manually_edited_at = ?, updated_at = ?
+       WHERE space_id = ? AND id = ? AND version = ? AND reconcile_status = 'needs_review'`,
+      fundingId,
+      categoryId,
+      beneficiaryId,
+      note,
+      now,
+      now,
+      space.id,
+      id,
+      row.version,
+    );
+    if (updated.changes !== 1) throw conflict;
+
+    return {
+      action: "complete_income_account" as const,
+      space_id: space.id,
+      income: {
+        id,
+        destination_account_id: fundingId,
+        category_id: categoryId,
+        beneficiary_id: beneficiaryId,
+        reconcile_status: "reconciled" as const,
+        version: row.version + 1,
+      },
+    };
+  });
 }

@@ -1,19 +1,60 @@
 import { parse } from "csv-parse/browser/esm/sync";
-import { archive, ImportError, maxInput } from "./archive.ts";
-import { decryptWorkbook } from "./office.ts";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { SaxesParser } from "saxes";
+import { archive, ImportError, maxInput } from "./archive.ts";
+import { decryptWorkbook } from "./office.ts";
 
 export type Platform = "wechat" | "alipay";
 export type RecordLine = { line: number; fields: Record<string, string> };
+export type StatementReadResult = {
+  records: RecordLine[];
+  truncatedFooterLines: number;
+};
+
 export const headers = {
   wechat: "交易时间 交易类型 交易对方 商品 收/支 金额(元) 支付方式 当前状态 交易单号 商户单号 备注",
   alipay: "交易时间 交易分类 交易对方 对方账号 商品说明 收/支 金额 收/付款方式 交易状态 交易订单号 商家订单号 备注",
 };
 
 export { ImportError };
+
 function check(ok: unknown): asserts ok {
   if (!ok) throw new ImportError("账单结构异常，请核对导出版本、表头与列数");
+}
+
+/**
+ * L-07: Unified CSV text decoder for Alipay CSV and Bank CSV.
+ * Prefers strict UTF-8 (stripping UTF-8 BOM), automatically falling back to GB18030.
+ */
+export function decodeCsvText(bytes: Uint8Array): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
+  } catch {
+    return new TextDecoder("gb18030", { fatal: true, ignoreBOM: false }).decode(bytes);
+  }
+}
+
+const DASH_SEPARATOR_RE = /^[-－—─━]{3,}$/;
+const ALIPAY_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}$/;
+const ALIPAY_FOOTER_PREFIX_RE = /^(?:共\s*\d+|特别提示|提示[:：]|注[:：]|备注说明|合计|汇总|导出时间|账单说明|说明[:：]|以上)/;
+
+function isAlipayFooterRow(row: string[], names: string[]): boolean {
+  const nonEmpty = row.map((cell) => cell.trim()).filter(Boolean);
+  if (nonEmpty.length === 0) return false;
+  const first = nonEmpty[0]!;
+  if (DASH_SEPARATOR_RE.test(first)) return true;
+
+  const timeIdx = names.indexOf("交易时间");
+  const amountIdx = names.indexOf("金额");
+  const timeVal = timeIdx >= 0 ? (row[timeIdx]?.trim() ?? "") : "";
+  const amountVal = amountIdx >= 0 ? (row[amountIdx]?.trim() ?? "") : "";
+
+  if (!ALIPAY_TIMESTAMP_RE.test(timeVal)) {
+    if (ALIPAY_FOOTER_PREFIX_RE.test(first)) return true;
+    if (nonEmpty.length === 1 && !amountVal) return true;
+    if (!timeVal && !amountVal) return true;
+  }
+  return false;
 }
 
 // Read OOXML text directly so long identifiers and decimal amounts never pass through Number.
@@ -26,12 +67,12 @@ function workbook(buffer: Uint8Array) {
   if (files["xl/sharedStrings.xml"]) {
     const parser = new SaxesParser();
     let value = "", text = false;
-    parser.on("opentag", tag => {
+    parser.on("opentag", (tag) => {
       if (tag.name === "si") value = "";
       text = tag.name === "t";
     });
-    parser.on("text", part => { if (text) value += part; });
-    parser.on("closetag", tag => {
+    parser.on("text", (part) => { if (text) value += part; });
+    parser.on("closetag", (tag) => {
       text = false;
       if (tag.name === "si") {
         check(shared.length < 1_000_000);
@@ -40,7 +81,7 @@ function workbook(buffer: Uint8Array) {
     });
     parser.write(decode("xl/sharedStrings.xml")).close();
   }
-  const sheets = Object.keys(files).filter(name => name.startsWith("xl/worksheets/"));
+  const sheets = Object.keys(files).filter((name) => name.startsWith("xl/worksheets/"));
   check(sheets.length === 1 && !/date1904=["'](?:true|1)["']/.test(decode("xl/workbook.xml")));
   const rows: string[][] = [];
   const parser = new SaxesParser();
@@ -63,7 +104,7 @@ function workbook(buffer: Uint8Array) {
     }
     text = name === "t" || name === "v";
   });
-  parser.on("text", part => { if (text) value += part; });
+  parser.on("text", (part) => { if (text) value += part; });
   parser.on("closetag", ({ name }) => {
     text = false;
     if (name !== "c") return;
@@ -71,7 +112,6 @@ function workbook(buffer: Uint8Array) {
       check(/^\d+$/.test(value) && shared[Number(value)] !== undefined);
       value = shared[Number(value)]!;
     }
-    // A small sharedStrings.xml can expand many times through repeated references.
     remainingText -= value.length;
     check(remainingText >= 0);
     row[column] = value;
@@ -80,12 +120,16 @@ function workbook(buffer: Uint8Array) {
   return rows;
 }
 
-export async function readStatement(platform: Platform, bytes: Uint8Array, password?: string) {
+export async function readStatementWithMeta(
+  platform: Platform,
+  bytes: Uint8Array,
+  password?: string,
+): Promise<StatementReadResult> {
   let rows: string[][];
   try {
     check(bytes.length <= maxInput);
     if (platform === "wechat") {
-      if ((bytes[0] !== 0x50 || bytes[1] !== 0x4b)) {
+      if (bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
         check(bytesToHex(bytes.subarray(0, 8)) === "d0cf11e0a1b11ae1");
         if (!password) throw new ImportError("请提供工作簿解密密码");
         bytes = decryptWorkbook(bytes, password);
@@ -93,10 +137,17 @@ export async function readStatement(platform: Platform, bytes: Uint8Array, passw
       rows = workbook(bytes);
     } else {
       check((bytes[0] !== 0x50 || bytes[1] !== 0x4b) && !bytes.includes(0));
-      const csv = new TextDecoder("gb18030", { fatal: true, ignoreBOM: false }).decode(bytes);
-      rows = parse(csv, { relax_column_count: true, to: 60001, max_record_size: 512 * 1024,
-        cast(value, context) { check(context.index < 128); return value; },
-        record_delimiter: ["\r\n", "\n", "\r"] });
+      const csv = decodeCsvText(bytes);
+      rows = parse(csv, {
+        relax_column_count: true,
+        to: 60001,
+        max_record_size: 512 * 1024,
+        cast(value, context) {
+          check(context.index < 128);
+          return value;
+        },
+        record_delimiter: ["\r\n", "\n", "\r"],
+      });
     }
   } catch (e) {
     if (e instanceof ImportError) throw e;
@@ -104,18 +155,33 @@ export async function readStatement(platform: Platform, bytes: Uint8Array, passw
   }
   check(rows.length <= 60000);
   const expected = headers[platform].split(" ");
-  const start = rows.findIndex(row => row && expected.every(key => row.some(cell => cell.trim() === key)));
+  const start = rows.findIndex((row) => row && expected.every((key) => row.some((cell) => cell.trim() === key)));
   check(start >= 0);
-  const names = rows[start]!.map(cell => cell.trim());
-  check(names.every(name => name.length <= 128) && new Set(names.filter(Boolean)).size === names.filter(Boolean).length);
+  const names = rows[start]!.map((cell) => cell.trim());
+  check(names.every((name) => name.length <= 128) && new Set(names.filter(Boolean)).size === names.filter(Boolean).length);
   const records: RecordLine[] = [];
-  rows.forEach((row, index) => {
-    if (index <= start || !row.some(cell => cell.trim())) return;
+  let truncatedFooterLines = 0;
+
+  for (let index = start + 1; index < rows.length; index += 1) {
+    const row = rows[index];
+    if (!row || !row.some((cell) => cell.trim())) continue;
+    // L-07: Gracefully truncate Alipay CSV footer separator / summary lines after data rows.
+    if (platform === "alipay" && records.length > 0 && isAlipayFooterRow(row, names)) {
+      for (let rest = index; rest < rows.length; rest += 1) {
+        const tail = rows[rest];
+        if (tail && tail.some((cell) => cell.trim())) truncatedFooterLines += 1;
+      }
+      break;
+    }
     check(row.every((cell, i) => !cell.trim() || names[i]));
     const fields: Record<string, string> = Object.create(null);
     names.forEach((key, i) => { if (key) fields[key] = row[i] ?? ""; });
     records.push({ line: index + 1, fields });
-  });
+  }
   check(records.length > 0 && records.length <= 50000);
-  return records;
+  return { records, truncatedFooterLines };
+}
+
+export async function readStatement(platform: Platform, bytes: Uint8Array, password?: string) {
+  return (await readStatementWithMeta(platform, bytes, password)).records;
 }

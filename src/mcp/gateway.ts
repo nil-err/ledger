@@ -1,24 +1,25 @@
-import { ImportRollbackConflict } from "../ledger/import-batches";
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { AuthError } from "../auth/identity";
 import { authenticateOAuthAccess } from "../auth/oauth-access";
 import {
+  assertPatActive,
   authenticatePat,
   DRAFT_SCOPE,
-  patWriteGuard,
+  INGEST_SCOPE,
   touchPatLastUsed,
   type LedgerScope,
 } from "../auth/pat";
 import type { WebEnv } from "../auth/routes";
 import type { AppDeps } from "../env";
-import { McpToolRegistry } from "./types";
+import { ImportRollbackConflict } from "../ledger/import-batches";
 import { registerLedgerTools } from "./tools/ledger";
 import { registerSpaceTools } from "./tools/spaces";
+import { McpToolRegistry } from "./types";
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18"] as const;
 const LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
-const MCP_SERVER_INFO = { name: "ledger", version: "0.1.0" } as const;
+export const MCP_SERVER_INFO = { name: "ledger", version: "0.3.0" } as const;
 const MCP_MAX_BODY_BYTES = 65_536;
 
 type JsonRpcId = string | number | null;
@@ -85,7 +86,7 @@ const TOOL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   invalid_fx_conversion: "Provide valid integer fx_rate_num and fx_rate_den or base_amount_cents for a cross-currency settlement.",
   invalid_calendar_date: "Date must be a valid Gregorian calendar date in YYYY-MM-DD format.",
   invalid_date_range: "Start date must be less than or equal to end date.",
-  invalid_limit: "limit must be an integer between 1 and 200.",
+  invalid_limit: "limit must be an integer within the allowed range.",
   invalid_offset: "offset must be a non-negative integer.",
   invalid_accounting_type: "accounting_type must be daily_expense, asset_purchase, consumable_purchase, or reimbursable_advance.",
   invalid_reconcile_status: "reconcile_status must be reconciled or needs_review.",
@@ -98,47 +99,29 @@ const TOOL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   invalid_note: "note must be a string up to 500 characters.",
   invalid_reimbursement_id: "reimbursement_id must be a non-empty string.",
   invalid_reimbursement_title: "title must be a non-empty string up to 200 characters.",
-  invalid_reimbursement_status: "status must be draft, submitted, reimbursed, over_reimbursed, or settled.",
+  invalid_reimbursement_status: "status must be draft, submitted, paid, or cancelled.",
   invalid_reimbursement_items: "items must be an array of valid Order Item claim entries.",
   duplicate_order_item_id: "Each order_item_id may appear at most once in the same command.",
+  order_item_already_claimed: "This Order Item is already attached to another active Reimbursement.",
   invalid_claimant_user_id: "claimant_user_id must be a non-empty string.",
-  invalid_adjustment_id: "adjustment_id must be a non-empty string.",
-  invalid_adjustment_type: "adjustment_type must be cash_return or next_claim_offset.",
-  invalid_offset_target: "next_claim_offset requires offset_target_reimbursement_id; cash_return must omit it.",
-  invalid_offset_applications: "offset_applications must be an array of valid { adjustment_id, applied_base_cents } entries.",
-  duplicate_adjustment_id: "Each adjustment_id may appear at most once per payout line.",
-  offset_applied_mismatch: "offset_applied_base_cents must equal the sum of offset_applications.",
-  invalid_paid_at: "paid_at must be a valid ISO-8601 timestamp with timezone offset or trailing Z.",
   invalid_expected_version: "expected_version must be a positive integer.",
   invalid_claim_excess_flagged: "claim_excess_flagged must be a boolean.",
   missing_reimbursement_updates: "Provide at least one field to update on the draft Reimbursement.",
   claimant_membership_required: "The claimant must have active Membership in the Space.",
   reimbursement_not_found: "Reimbursement was not found in the target Space.",
   reimbursement_item_not_found: "Reimbursement Item was not found on the target Reimbursement.",
-  reimbursement_adjustment_not_found: "Reimbursement adjustment was not found in the target Space.",
-  offset_target_not_found: "Target Reimbursement for next_claim_offset was not found in the Space.",
   order_item_not_reimbursable: "Draft import Order Items cannot be attached to a Reimbursement.",
   reimbursement_not_draft: "Operation is only allowed when the Reimbursement is in draft status.",
   reimbursement_not_submitted: "Operation is only allowed when the Reimbursement is in submitted status.",
-  reimbursement_not_over_reimbursed: "Adjustment is only allowed when the Reimbursement is in over_reimbursed status.",
+  reimbursement_not_over_reimbursed: "Cash return is only allowed when the Reimbursement has an over-reimbursed balance.",
   reimbursement_empty_items: "A Reimbursement must contain at least one Order Item before submission.",
   reimbursement_claim_exceeds_net: "Claimed amount exceeds the Order Item's remaining reimbursable net amount.",
   reimbursement_has_payouts: "Submitted Reimbursements with recorded payouts cannot be returned to draft.",
-  reimbursement_in_use: "Reimbursement is referenced by payouts or adjustments and cannot be deleted.",
-  reimbursement_has_attachments: "Reimbursement still has active or finalizing Attachments; delete active Attachments before deleting the draft.",
+  reimbursement_in_use: "Reimbursement is referenced by payouts or cash returns and cannot be deleted.",
+  reimbursement_has_attachments: "Reimbursement still has active Attachments; delete them before deleting the draft.",
   payout_exceeds_claimed: "Cumulative payout exceeds the Reimbursement Item's claimed_base_cents.",
+  return_exceeds_over_reimbursed: "Cash return amount exceeds the Order Item's over-reimbursed balance.",
   reimbursement_write_conflict: "Reimbursement or related record state changed concurrently during write.",
-  adjustment_exceeds_over_reimbursed: "Adjustment amount exceeds the item's available unreserved over-reimbursed balance.",
-  invalid_offset_target_status: "next_claim_offset target Reimbursement must be in draft or submitted status.",
-  offset_self_reference: "A Reimbursement cannot offset against itself.",
-  offset_cycle_detected: "next_claim_offset would create a circular offset cycle.",
-  offset_exceeds_target_balance: "next_claim_offset amount exceeds the target Reimbursement's remaining available unpaid balance.",
-  offset_target_mismatch: "The referenced offset adjustment is reserved for a different target Reimbursement.",
-  offset_adjustment_not_reserved: "Only reserved next_claim_offset adjustments can be applied during payout.",
-  offset_exceeds_adjustment_remaining: "Cumulative applied amount exceeds the reserved offset adjustment amount.",
-  adjustment_not_cancellable: "Only reserved next_claim_offset adjustments with remaining unapplied balance can be cancelled or released.",
-  reserved_offset_exceeds_target_balance: "Target Reimbursement unpaid balance cannot fall below remaining incoming reserved next_claim_offset totals.",
-  reserved_offset_exceeds_over_reimbursed: "Allocation increase would drop over-reimbursed balance below existing reserved next_claim_offset amounts; cancel the reserved offset first.",
   invalid_attachment_target: "target_type must be payment, order, order_item, or reimbursement with a valid target_id.",
   attachment_target_not_found: "Target Payment, Order, Order Item, or Reimbursement was not found in the Space.",
   invalid_upload_ticket: "Upload ticket format is invalid.",
@@ -147,7 +130,6 @@ const TOOL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   upload_ticket_already_used: "Upload ticket has already been used.",
   upload_ticket_expired: "Upload ticket has expired; request a new ticket.",
   upload_ticket_unavailable: "Upload ticket is no longer available.",
-  upload_ticket_metadata_mismatch: "Retry metadata (filename, mime_type, size_bytes) must match the already-claimed pending file.",
   invalid_filename: "filename must be 1 to 255 characters without path separators or control characters.",
   unsupported_mime_type: "Only image/jpeg, image/png, image/webp, image/heic, image/heif, and application/pdf are allowed.",
   invalid_file_size: "size_bytes must be a positive safe integer.",
@@ -155,24 +137,10 @@ const TOOL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   space_storage_quota_exceeded: "Space storage quota would be exceeded by this upload.",
   invalid_file_id: "file_id must be a non-empty string.",
   file_not_found: "Attachment was not found.",
-  file_not_active: "Download URLs can only be issued for active confirmed Attachments.",
-  file_not_confirmable: "Attachment is not in a confirmable pending state.",
-  file_finalization_in_progress: "Attachment finalization is already in progress.",
-  file_not_deletable: "Only active Attachments can be deleted.",
-  file_confirm_conflict: "Attachment or Space state changed during confirmation.",
-  file_delete_conflict: "Attachment or Space state changed during deletion.",
-  upload_expired: "Presigned upload window has expired; request a new upload.",
-  staging_object_not_found: "Uploaded staging object was not found in object storage.",
-  staging_object_modified: "Staging object ETag changed before finalization completed.",
-  file_size_mismatch: "Uploaded object byte size does not match declared size_bytes.",
   invalid_file_content: "Uploaded file header magic bytes do not match any allowed image or PDF format.",
   mime_magic_mismatch: "Uploaded file magic bytes do not match the declared mime_type.",
-  storage_not_configured: "Object storage credentials are not configured in this environment.",
-  storage_timeout: "Object storage request timed out.",
-  storage_copy_timeout: "Object storage conditional copy timed out.",
-  storage_copy_failed: "Object storage conditional copy failed.",
-  storage_unavailable: "Object storage service is temporarily unavailable.",
-  invalid_review_type: "type must be order_items, payments, or reimbursements.",
+  storage_not_configured: "Object storage directory is not configured in this environment.",
+  invalid_review_type: "type must be order_items, payments, reimbursements, refunds, incomes, or source_conflicts.",
   invalid_title: "title must be a non-empty string up to 200 characters.",
   invalid_payment_id: "payment_id must be a non-empty string.",
   payment_not_found: "Payment was not found in the target Space.",
@@ -183,6 +151,7 @@ const TOOL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   estimated_items_must_be_resolved_first: "Cannot confirm Payment as reconciled while estimated Order Items remain; resolve estimated items first via action='resolve_item'.",
   review_write_conflict: "Payment, Order, or Order Item state changed concurrently during review resolution.",
   category_archived: "Archived Categories cannot be assigned to an Order Item.",
+  mcp_import_commit_forbidden: "Committing an import batch via MCP is forbidden; commit drafts manually in the Web UI after human review.",
 };
 
 function parseValidOrigin(value: string): string | null {
@@ -252,21 +221,6 @@ function jsonRpcResult(id: JsonRpcId, result: Record<string, unknown>) {
   return { jsonrpc: "2.0" as const, id, result };
 }
 
-async function recordLastUsed(
-  c: McpContext,
-  db: D1Database,
-  patId: string,
-  nowIso: string,
-): Promise<void> {
-  const update = touchPatLastUsed(db, patId, nowIso).catch(() => {});
-  try {
-    c.executionCtx.waitUntil(update);
-  } catch {
-    // Direct app.fetch(req, env) invocations in tests do not attach an ExecutionContext.
-    await update;
-  }
-}
-
 export function createDefaultMcpRegistry(): McpToolRegistry {
   const registry = new McpToolRegistry();
   registerSpaceTools(registry);
@@ -310,23 +264,31 @@ export function registerMcpRoutes(
       return c.json({ error: "unauthorized" }, 401);
     }
 
-    const pat = bearer.token ? await authenticatePat(c.env.DB, clock, bearer.token) : null;
-    if (pat?.principal.scopes.includes(DRAFT_SCOPE)) {
+    const pat = bearer.token ? authenticatePat(c.env.DB, clock, bearer.token) : null;
+    if (pat && (pat.principal.scopes.includes(DRAFT_SCOPE) || pat.principal.scopes.includes(INGEST_SCOPE))) {
       c.header("WWW-Authenticate", buildWwwAuthenticate(publicOrigin, { error: "insufficient_scope", scope: "ledger:read" }));
       return c.json({ error: "insufficient_scope" }, 403);
     }
-    const auth = pat ? {
-      principal: pat.principal,
-      credentialGuard: () =>
-        patWriteGuard(c.env.DB, pat.principal.credentialId, pat.principal.userId, clock.nowIso()),
-    } : bearer.token ? await authenticateOAuthAccess(c.env, clock, bearer.token, c.req.url) : null;
+    const auth = pat
+      ? {
+          principal: pat.principal,
+          assertCredential: () =>
+            assertPatActive(c.env.DB, pat.principal.credentialId, pat.principal.userId, clock.nowIso()),
+        }
+      : bearer.token
+        ? await authenticateOAuthAccess(c.env, clock, bearer.token, c.req.url)
+        : null;
     if (!auth) {
       c.header("WWW-Authenticate", buildWwwAuthenticate(publicOrigin, { error: "invalid_token" }));
       return c.json({ error: "invalid_token" }, 401);
     }
 
     if (pat?.shouldTouchLastUsed) {
-      await recordLastUsed(c, c.env.DB, pat.principal.credentialId, clock.nowIso());
+      try {
+        touchPatLastUsed(c.env.DB, pat.principal.credentialId, clock.nowIso());
+      } catch {
+        // Non-critical telemetry update.
+      }
     }
 
     const protocolHeader = c.req.header("MCP-Protocol-Version");
@@ -366,7 +328,6 @@ export function registerMcpRoutes(
     const params = rawBody.params;
 
     if (!hasId) {
-      // JSON-RPC 2.0 notification (e.g. notifications/initialized)
       return c.body(null, 202);
     }
 
@@ -374,9 +335,7 @@ export function registerMcpRoutes(
 
     if (method === "initialize") {
       const requestedVersion =
-        isPlainObject(params) && typeof params.protocolVersion === "string"
-          ? params.protocolVersion
-          : null;
+        isPlainObject(params) && typeof params.protocolVersion === "string" ? params.protocolVersion : null;
       const negotiated =
         requestedVersion && (SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(requestedVersion)
           ? requestedVersion
@@ -423,9 +382,7 @@ export function registerMcpRoutes(
       }
 
       const requiredScope =
-        typeof tool.requiredScope === "function"
-          ? tool.requiredScope(rawArgs ?? {})
-          : tool.requiredScope;
+        typeof tool.requiredScope === "function" ? tool.requiredScope(rawArgs ?? {}) : tool.requiredScope;
 
       if (!auth.principal.scopes.includes(requiredScope)) {
         c.header(
@@ -435,19 +392,17 @@ export function registerMcpRoutes(
             scope: requiredScope,
           }),
         );
-        return c.json(
-          jsonRpcError(id, -32003, `Insufficient scope: requires ${requiredScope}`),
-          403,
-        );
+        return c.json(jsonRpcError(id, -32003, `Insufficient scope: requires ${requiredScope}`), 403);
       }
 
       try {
         const output = await tool.execute(rawArgs ?? {}, {
           db: c.env.DB,
+          objects: c.env.OBJECTS,
           clock,
           principal: auth.principal,
           publicOrigin,
-          credentialGuard: auth.credentialGuard,
+          assertCredential: auth.assertCredential,
         });
         return c.json(
           jsonRpcResult(id, {

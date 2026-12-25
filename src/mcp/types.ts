@@ -1,5 +1,7 @@
 import type { LedgerScope, Principal } from "../auth/pat";
 import type { ClockPort } from "../platform/clock";
+import type { FileObjectStore } from "../platform/object-store";
+import type { LedgerDb } from "../platform/sqlite";
 
 export interface McpToolAnnotations {
   readonly readOnlyHint?: boolean;
@@ -17,11 +19,12 @@ export interface McpToolDescriptor {
 }
 
 export interface McpToolContext {
-  readonly db: D1Database;
+  readonly db: LedgerDb;
+  readonly objects?: FileObjectStore | undefined;
   readonly clock: ClockPort;
   readonly principal: Principal;
   readonly publicOrigin: string;
-  credentialGuard(): D1PreparedStatement;
+  assertCredential(): void;
 }
 
 export interface McpToolDefinition<TOutput extends Record<string, unknown> = Record<string, unknown>> {
@@ -31,7 +34,7 @@ export interface McpToolDefinition<TOutput extends Record<string, unknown> = Rec
   readonly requiredScope: LedgerScope | ((args: Record<string, unknown>) => LedgerScope);
   readonly inputSchema: Record<string, unknown>;
   readonly annotations?: McpToolAnnotations;
-  execute(args: Record<string, unknown>, ctx: McpToolContext): Promise<TOutput>;
+  execute(args: Record<string, unknown>, ctx: McpToolContext): Promise<TOutput> | TOutput;
 }
 
 export class McpToolRegistry {

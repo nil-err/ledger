@@ -26,7 +26,7 @@ import {
   REIMBURSEMENT_ERRORS,
   type OrderItemCandidate,
 } from "./reimbursements";
-import { buildReviewPage, REVIEW_ERRORS, type ReviewQueueResponse } from "./review";
+import { buildReviewPage, REVIEW_ERRORS } from "./review";
 
 interface Space {
   id: string;
@@ -39,7 +39,7 @@ interface Space {
 }
 
 type Role = "owner" | "member";
-type Scope = "imports:draft" | "ledger:read" | "ledger:write";
+type Scope = "imports:draft" | "imports:ingest" | "ledger:read" | "ledger:write";
 interface Member { user_id: string; display_name: string; role: Role }
 interface Invite {
   id: string;
@@ -135,11 +135,17 @@ const overviewFiltersBySpace = new Map<string, OverviewFilterState>();
 
 async function api<T>(path: string, method = "GET", body?: object, idempotencyKey?: string): Promise<T> {
   const headers = new Headers({ Accept: "application/json" });
-  if (body !== undefined) headers.set("Content-Type", body instanceof File ? "application/octet-stream" : "application/json");
+  if (body !== undefined && !(body instanceof FormData)) {
+    headers.set("Content-Type", body instanceof File ? "application/octet-stream" : "application/json");
+  }
   if (idempotencyKey) headers.set("Idempotency-Key", idempotencyKey);
   if (method !== "GET" && me) headers.set("X-CSRF-Token", me.csrf_token);
-  const response = await fetch(path, { method, headers, redirect: "error",
-    ...(body === undefined ? {} : { body: body instanceof File ? body : JSON.stringify(body) }) });
+  const response = await fetch(path, {
+    method,
+    headers,
+    redirect: "error",
+    ...(body === undefined ? {} : { body: body instanceof File || body instanceof FormData ? body : JSON.stringify(body) }),
+  });
   if (!response.ok) {
     const result = await response.json().catch(() => ({}));
     throw new ApiError(response.status, result.error ?? "", result.conflicts);
@@ -634,7 +640,7 @@ function syncReviewBadge(view: Me, spaceId: string | null) {
     renderHeaderChrome(view);
     return;
   }
-  void api<ReviewQueueResponse>(`/api/spaces/${spaceId}/review-queue`)
+  void api<{ total_count: number }>(`/api/spaces/${spaceId}/review-queue/count`)
     .then((data) => {
       if (seq !== reviewBadgeSeq || !me || selectedId !== spaceId) return;
       reviewBadgeCount = data.total_count;

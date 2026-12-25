@@ -1,6 +1,6 @@
 import { archive } from "./archive.ts";
+import { ImportError, readStatementWithMeta, type Platform, type RecordLine } from "./formats.ts";
 import { sha } from "./hash.ts";
-import { ImportError, readStatement, type Platform, type RecordLine } from "./formats.ts";
 
 const transfers = ["credit_repayment", "withdrawal", "top_up", "investment_purchase", "investment_redeem", "bank_transfer"] as const;
 type Transfer = typeof transfers[number];
@@ -15,8 +15,15 @@ export type Mapping = {
 };
 type Leg = { leg_type: "funding_account"; funding_account_id: string; amount_cents: number };
 export type Row = {
-  source_row_key: string; direction: Direction; amount_cents: number; occurred_at: string;
-  raw_payload: Record<string, string>; currency: "CNY"; payment_legs?: Leg[];
+  source_row_key: string;
+  direction: Direction;
+  amount_cents: number;
+  occurred_at: string;
+  raw_payload: Record<string, string>;
+  currency: "CNY";
+  payment_legs?: Leg[];
+  needs_review?: boolean;
+  review_reason?: string;
   [key: string]: unknown;
 };
 
@@ -25,19 +32,38 @@ function validId(value: unknown) {
 }
 export function mapping(input: unknown): Mapping {
   const data = input as Mapping;
-  const dictionary = (x: unknown) => x === undefined || (x && typeof x === "object" &&
-    !Array.isArray(x) && Object.values(x).every(validId));
-  if (!data || typeof data !== "object" || Array.isArray(data) ||
-    Object.keys(data).some(key => !["source_account_id","accounts","beneficiaries","channel_account_id","routes","decisions"].includes(key)) ||
+  const dictionary = (x: unknown) =>
+    x === undefined || (x && typeof x === "object" && !Array.isArray(x) && Object.values(x).every(validId));
+  if (
+    !data ||
+    typeof data !== "object" ||
+    Array.isArray(data) ||
+    Object.keys(data).some(
+      (key) => !["source_account_id", "accounts", "beneficiaries", "channel_account_id", "routes", "decisions"].includes(key),
+    ) ||
     (data.source_account_id !== undefined && !validId(data.source_account_id)) ||
     (data.channel_account_id !== undefined && !validId(data.channel_account_id)) ||
-    !dictionary(data.decisions) || Object.values(data.decisions ?? {}).some(x => !["expense", "income", "refund", "neutral"].includes(x)) ||
-    !dictionary(data.accounts) || !dictionary(data.beneficiaries) ||
-    (data.routes !== undefined && (!Array.isArray(data.routes) || data.routes.some(route =>
-      !route || Object.keys(route).some(key => !["kind","type","method","from","to","trade"].includes(key)) ||
-      (route.kind !== undefined && !validId(route.kind)) || !transfers.includes(route.type) || typeof route.method !== "string" ||
-      !validId(route.from) || !validId(route.to) || route.from === route.to ||
-      (route.trade !== undefined && !validId(route.trade)))))) throw new ImportError("账户映射格式错误");
+    !dictionary(data.decisions) ||
+    Object.values(data.decisions ?? {}).some((x) => !["expense", "income", "refund", "neutral"].includes(x)) ||
+    !dictionary(data.accounts) ||
+    !dictionary(data.beneficiaries) ||
+    (data.routes !== undefined &&
+      (!Array.isArray(data.routes) ||
+        data.routes.some(
+          (route) =>
+            !route ||
+            Object.keys(route).some((key) => !["kind", "type", "method", "from", "to", "trade"].includes(key)) ||
+            (route.kind !== undefined && !validId(route.kind)) ||
+            !transfers.includes(route.type) ||
+            typeof route.method !== "string" ||
+            !validId(route.from) ||
+            !validId(route.to) ||
+            route.from === route.to ||
+            (route.trade !== undefined && !validId(route.trade)),
+        )))
+  ) {
+    throw new ImportError("账户映射格式错误");
+  }
   return data;
 }
 
@@ -56,9 +82,13 @@ function timestamp(text: string, platform: Platform) {
     text = new Date(seconds * 1000).toISOString().slice(0, 19);
   }
   const local = text.replace(" ", "T");
-  if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$/.test(local) ||
-    !Number.isFinite(Date.parse(local + "Z")) || new Date(local + "Z").toISOString().slice(0, 19) !== local)
+  if (
+    !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$/.test(local) ||
+    !Number.isFinite(Date.parse(local + "Z")) ||
+    new Date(local + "Z").toISOString().slice(0, 19) !== local
+  ) {
     throw new ImportError("交易时间无效");
+  }
   return local + "+08:00";
 }
 
@@ -74,16 +104,26 @@ function transferType(kind: string, title: string, status: string): Transfer | u
 }
 
 function classify(kind: string, title: string, status: string, flow: string, amount: number) {
-  if (/^(交易关闭|已关闭|已取消|已撤销|芝麻免押下单|解冻|解冻成功|冻结成功)$/.test(status) ||
-    /^(芝麻免押下单|冻结|解冻)$/.test(kind)) return "neutral";
+  if (
+    /^(交易关闭|已关闭|已取消|已撤销|芝麻免押下单|解冻|解冻成功|冻结成功)$/.test(status) ||
+    /^(芝麻免押下单|冻结|解冻)$/.test(kind)
+  ) {
+    return "neutral";
+  }
   if (/失败|处理中|待付款|待确认|待收款/.test(status)) return;
-  // A refunded purchase and the separate refund credit are distinct source records.
-  if (flow !== "支出" && (/退款/.test(kind) || status === "退款成功" || /已退还|已退回/.test(status)))
+  if (flow !== "支出" && (/退款/.test(kind) || status === "退款成功" || /已退还|已退回/.test(status))) {
     return amount ? "refund" : "neutral";
+  }
   if (/退款/.test(kind) || (flow === "支出" && status === "退款成功")) return;
   if (/理财|零钱通|余额宝|基金/.test(kind)) {
-    if (/收益|利息|分红/.test(title + kind) && !/买入|卖出|申购|赎回|转入|转出/.test(title + kind) &&
-      flow !== "支出" && amount) return "investment_income";
+    if (
+      /收益|利息|分红/.test(title + kind) &&
+      !/买入|卖出|申购|赎回|转入|转出/.test(title + kind) &&
+      flow !== "支出" &&
+      amount
+    ) {
+      return "investment_income";
+    }
     return;
   }
   if (/账户存取|还款/.test(kind + status) || !status || status === "/") return;
@@ -97,7 +137,7 @@ function lookup(dict: Mapping["accounts"], key: string) {
 
 function funding(row: Row, method: string, config: Mapping) {
   if (!row.amount_cents) return;
-  const parts = method.split(/[&＆+＋\n]/).map(part => part.trim());
+  const parts = method.split(/[&＆+＋\n]/).map((part) => part.trim());
   const account = (key: string) => lookup(config.accounts, key);
   if (parts.length === 1 && !/[¥￥]/.test(method)) {
     row.funding_account_id = account(method);
@@ -105,7 +145,7 @@ function funding(row: Row, method: string, config: Mapping) {
     return;
   }
   const legs: Leg[] = [];
-  const sources = parts.filter(part => account(part) || !/立减|红包|优惠|券/.test(part) || /[¥￥]/.test(part));
+  const sources = parts.filter((part) => account(part) || !/立减|红包|优惠|券/.test(part) || /[¥￥]/.test(part));
   if (sources.length < parts.length) row.promo_unsplit = true;
   if (sources.length === 1 && account(sources[0]!)) {
     row.funding_account_id = account(sources[0]!);
@@ -116,18 +156,19 @@ function funding(row: Row, method: string, config: Mapping) {
     if (!match) return "unsplit_payment";
     const id = account(match[1]!.trim());
     const value = cents(match[2]!);
-    if (!id || !value || legs.some(leg => leg.funding_account_id === id)) return "unsplit_payment";
+    if (!id || !value || legs.some((leg) => leg.funding_account_id === id)) return "unsplit_payment";
     legs.push({ leg_type: "funding_account", funding_account_id: id, amount_cents: value });
   }
-  if (legs.length > 50 || legs.reduce((sum, leg) => sum + BigInt(leg.amount_cents), 0n) !== BigInt(row.amount_cents))
+  if (legs.length > 50 || legs.reduce((sum, leg) => sum + BigInt(leg.amount_cents), 0n) !== BigInt(row.amount_cents)) {
     return "unsplit_payment";
+  }
   row.payment_legs = legs;
 }
 
 function normalize(platform: Platform, { fields }: RecordLine, config: Mapping) {
   const wx = platform === "wechat";
   const get = (key: string) => fields[key]?.trim() ?? "";
-  const clean = (value: string) => value && value !== "/" ? value : undefined;
+  const clean = (value: string) => (value && value !== "/" ? value : undefined);
   const trade = clean(get(wx ? "交易单号" : "交易订单号"));
   const merchant = clean(get(wx ? "商户单号" : "商家订单号"));
   const status = get(wx ? "当前状态" : "交易状态");
@@ -138,30 +179,66 @@ function normalize(platform: Platform, { fields }: RecordLine, config: Mapping) 
   const amount = cents(get(wx ? "金额(元)" : "金额"));
   const time = timestamp(get("交易时间"), platform);
   const updated = clean(get("交易更新时间"));
-  const inferred = classify(kind, title, status, flow, amount);
-  const decision = trade && config.decisions && Object.hasOwn(config.decisions, trade) ? config.decisions[trade] : undefined;
-  const classified = inferred ?? decision;
-  const transfer = transferType(kind, title, status);
-  const routes = config.routes?.filter(r => r.method === method && (!r.kind || r.kind === kind) &&
-    (r.trade ? r.trade === trade : transfer === r.type)) ?? [];
-  const explicit = routes.filter(r => r.trade);
-  const matches = explicit.length ? explicit : routes;
-  const internal = classified !== "neutral" && classified !== "refund" && (transfer || explicit.length);
-  if (internal && (!amount || matches.length !== 1 || /失败|处理中|待付款/.test(status)))
-    return { reason: "transfer_mapping" };
-  if ((transfer || explicit.length) && decision) return { reason: "conflicting_rules" };
-  if (!internal && (!classified || (!amount && (classified === "income" || classified === "refund")))) return { reason: "unknown_direction" };
-  const direction = internal ? "transfer" : classified === "investment_income" ? "income" : classified!;
-  if ([trade, merchant, get("交易对方"), status].some(value => value && value.length > 256))
+
+  if ([trade, merchant, get("交易对方"), status].some((value) => value && value.length > 256)) {
     throw new ImportError("匹配字段超出接口长度限制");
-  const row: Row = {
-    source_row_key: sha(JSON.stringify([platform, trade ?? Object.entries(fields).sort()])),
-    direction, amount_cents: amount, occurred_at: time, currency: "CNY",
-    external_trade_no: trade, merchant_order_no: merchant, counterparty_name: clean(get("交易对方")),
-    raw_status: clean(status), title: clean(title)?.slice(0, 200), raw_payload: fields,
-    channel_account_id: config.channel_account_id, source_account_id: config.source_account_id,
+  }
+
+  // L-07: Compute stable row fingerprint before classification so rows without trade_no can be resolved or ignored.
+  const rowKey = sha(JSON.stringify([platform, trade ?? Object.entries(fields).sort()]));
+  const baseRow = {
+    source_row_key: rowKey,
+    amount_cents: amount,
+    occurred_at: time,
+    currency: "CNY" as const,
+    external_trade_no: trade,
+    merchant_order_no: merchant,
+    counterparty_name: clean(get("交易对方")),
+    raw_status: clean(status),
+    title: clean(title)?.slice(0, 200),
+    raw_payload: fields,
+    channel_account_id: config.channel_account_id,
+    source_account_id: config.source_account_id,
     ...(updated ? { source_updated_at: timestamp(updated, platform) } : {}),
   };
+
+  const inferred = classify(kind, title, status, flow, amount);
+  const decisionKey =
+    (trade && config.decisions && Object.hasOwn(config.decisions, trade) ? trade : undefined) ??
+    (config.decisions && Object.hasOwn(config.decisions, rowKey) ? rowKey : undefined);
+  const decision = decisionKey ? config.decisions![decisionKey] : undefined;
+  const classified = inferred ?? decision;
+  const transfer = transferType(kind, title, status);
+  const routes =
+    config.routes?.filter(
+      (r) =>
+        r.method === method &&
+        (!r.kind || r.kind === kind) &&
+        (r.trade ? r.trade === trade || r.trade === rowKey : transfer === r.type),
+    ) ?? [];
+  const explicit = routes.filter((r) => r.trade);
+  const matches = explicit.length ? explicit : routes;
+  const internal = classified !== "neutral" && classified !== "refund" && (transfer || explicit.length);
+
+  // L-07: Boundary rows emit a draftable `needs_review` row instead of hard-blocking the whole statement.
+  const heldRow = (reason: string): { row: Row; reason: string; held: true } => ({
+    held: true,
+    reason,
+    row: { ...baseRow, direction: "neutral", needs_review: true, review_reason: reason },
+  });
+
+  if (internal && (!amount || matches.length !== 1 || /失败|处理中|待付款/.test(status))) {
+    return heldRow("transfer_mapping");
+  }
+  if ((transfer || explicit.length) && decision) {
+    return heldRow("conflicting_rules");
+  }
+  if (!internal && (!classified || (!amount && (classified === "income" || classified === "refund")))) {
+    return heldRow("unknown_direction");
+  }
+
+  const direction = internal ? "transfer" : classified === "investment_income" ? "income" : classified!;
+  const row: Row = { ...baseRow, direction };
   if (direction === "transfer") {
     const route = matches[0]!;
     row.transfer_type = route.type;
@@ -173,11 +250,15 @@ function normalize(platform: Platform, { fields }: RecordLine, config: Mapping) 
       row.external_refund_no = trade;
       row.original_external_order_no = !wx && trade && /_\d+$/.test(trade) ? trade.replace(/_\d+$/, "") : merchant;
     } else {
-      row.income_type = classified === "investment_income" ? classified :
-        /AA收款|代付回款/.test(kind + title) ? "shared_recovery" : "real_income";
+      row.income_type =
+        classified === "investment_income"
+          ? classified
+          : /AA收款|代付回款/.test(kind + title)
+            ? "shared_recovery"
+            : "real_income";
     }
     row.destination_account_id = lookup(config.accounts, method);
-    if (!row.destination_account_id) return { row, reason: "missing_destination" };
+    if (!row.destination_account_id) return { row, reason: "missing_destination", held: false };
   }
   if (direction === "expense") {
     if (/亲属卡|亲情卡|代付/.test(kind + title + method)) {
@@ -185,31 +266,37 @@ function normalize(platform: Platform, { fields }: RecordLine, config: Mapping) 
       row.detail_status = "summary_only";
       row.beneficiary_id = lookup(config.beneficiaries, get("交易对方"));
     }
-    return { row, reason: funding(row, method, config) };
+    return { row, reason: funding(row, method, config), held: false };
   }
-  return { row };
+  return { row, held: false };
 }
 
 export async function prepare(platform: Platform, input: Uint8Array, config: Mapping = {}, password?: string) {
-  const records = await readStatement(platform, input, password);
-  return mapRecords(platform, input, records, config);
+  const { records, truncatedFooterLines } = await readStatementWithMeta(platform, input, password);
+  return mapRecords(platform, input, records, config, truncatedFooterLines);
 }
 
-export function mapRecords(platform: Platform, input: Uint8Array, records: RecordLine[], config: Mapping) {
+export function mapRecords(
+  platform: Platform,
+  input: Uint8Array,
+  records: RecordLine[],
+  config: Mapping,
+  truncatedFooterLines = 0,
+) {
   const rows: Row[] = [];
   const review: { line: number; reason: string; held: boolean }[] = [];
   const details = [];
-  let first = "", last = "";
+  let first = "";
+  let last = "";
   const seen = new Map<string, string>();
   for (const record of records) {
     try {
-      const { row, reason } = normalize(platform, record, config);
-      const day = (row?.occurred_at ?? timestamp(record.fields["交易时间"]!.trim(), platform)).slice(0, 10);
+      const { row, reason, held } = normalize(platform, record, config);
+      const day = row.occurred_at.slice(0, 10);
       if (!first || day < first) first = day;
       if (day > last) last = day;
-      details.push({ line: record.line, reason, row: row ?? { raw_payload: record.fields } });
-      if (reason) review.push({ line: record.line, reason, held: !row });
-      if (!row) continue;
+      details.push({ line: record.line, reason, held, row });
+      if (reason) review.push({ line: record.line, reason, held });
       const previous = seen.get(row.source_row_key);
       const raw = JSON.stringify(row.raw_payload);
       if (previous && previous !== raw) throw new ImportError("交易单号重复且原文冲突");
@@ -221,13 +308,29 @@ export function mapRecords(platform: Platform, input: Uint8Array, records: Recor
       throw e;
     }
   }
-  return { platform, records, extension: platform === "wechat" ? ".xlsx" : ".csv", original: input, hash: sha(input), mappingHash: sha(JSON.stringify(config)), rows, review,
-    period: { first, last }, channel: config.channel_account_id, source: config.source_account_id, details };
+  return {
+    platform,
+    records,
+    truncated_footer_lines: truncatedFooterLines,
+    extension: platform === "wechat" ? ".xlsx" : ".csv",
+    original: input,
+    hash: sha(input),
+    mappingHash: sha(JSON.stringify(config)),
+    rows,
+    review,
+    period: { first, last },
+    channel: config.channel_account_id,
+    source: config.source_account_id,
+    details,
+  };
 }
 
-export async function prepareFile(name: string, input: Uint8Array, config: Mapping, passwords: {
-  zip?: string | undefined; xlsx?: string | undefined;
-}) {
+export async function prepareFile(
+  name: string,
+  input: Uint8Array,
+  config: Mapping,
+  passwords: { zip?: string | undefined; xlsx?: string | undefined },
+) {
   const extension = /\.zip$/i.test(name) ? ".zip" : undefined;
   let bytes = input;
   if (extension) {

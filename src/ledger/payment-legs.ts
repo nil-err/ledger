@@ -1,5 +1,5 @@
 import { AuthError } from "../auth/identity";
-import { batchGuardStatement } from "../platform/d1";
+import type { LedgerDb } from "../platform/sqlite";
 import { assertKeys, optionalText, readEnum } from "./bill-model";
 import { allocateMinorUnits, readMinorUnits, safeMinorUnits } from "./purchase-amounts";
 
@@ -62,14 +62,24 @@ export function buildPaymentLegs(args: {
 }): PaymentLeg[] {
   const { explicit, account, amount, base, discount, sameCurrency } = args;
   const legs = explicit?.map((leg) => ({ ...leg })) ?? [];
-  if (explicit === null && account && amount > 0n) legs.push({
-    leg_type: "funding_account", funding_account_id: account,
-    amount_cents: safeMinorUnits(amount), base_amount_cents: safeMinorUnits(base), label: null,
-  });
-  if (explicit === null && discount > 0n) legs.push({
-    leg_type: "channel_promo", funding_account_id: null, amount_cents: safeMinorUnits(discount),
-    base_amount_cents: sameCurrency ? safeMinorUnits(discount) : null, label: null,
-  });
+  if (explicit === null && account && amount > 0n) {
+    legs.push({
+      leg_type: "funding_account",
+      funding_account_id: account,
+      amount_cents: safeMinorUnits(amount),
+      base_amount_cents: safeMinorUnits(base),
+      label: null,
+    });
+  }
+  if (explicit === null && discount > 0n) {
+    legs.push({
+      leg_type: "channel_promo",
+      funding_account_id: null,
+      amount_cents: safeMinorUnits(discount),
+      base_amount_cents: sameCurrency ? safeMinorUnits(discount) : null,
+      label: null,
+    });
+  }
 
   const totals = legTotals(legs);
   if (totals.discount !== discount || (explicit && account && totals.fundingAccountId !== account)) {
@@ -92,22 +102,29 @@ export function buildPaymentLegs(args: {
   if (remainder < 0n || (!missingBase.length && remainder !== 0n)) {
     throw new AuthError(400, "payment_leg_base_amount_mismatch");
   }
-  const shares = allocateMinorUnits(remainder, missingBase.map((leg) => BigInt(leg.amount_cents)),
-    missingBase.map((leg) => leg.funding_account_id!));
-  missingBase.forEach((leg, index) => { leg.base_amount_cents = safeMinorUnits(shares[index]!); });
+  const shares = allocateMinorUnits(
+    remainder,
+    missingBase.map((leg) => BigInt(leg.amount_cents)),
+    missingBase.map((leg) => leg.funding_account_id!),
+  );
+  missingBase.forEach((leg, index) => {
+    leg.base_amount_cents = safeMinorUnits(shares[index]!);
+  });
   return legs;
 }
 
-export async function loadPaymentLegs(db: D1Database, spaceId: string, paymentIds: readonly string[]) {
+export function loadPaymentLegs(db: LedgerDb, spaceId: string, paymentIds: readonly string[]) {
   const byPayment = new Map<string, PaymentLeg[]>();
   for (let start = 0; start < paymentIds.length; start += 80) {
     const ids = paymentIds.slice(start, start + 80);
-    const rows = await db.prepare(
+    const rows = db.all<PaymentLeg & { payment_id: string }>(
       `SELECT payment_id, leg_type, funding_account_id, amount_cents, base_amount_cents, label
        FROM payment_legs WHERE space_id = ? AND payment_id IN (${ids.map(() => "?").join(", ")})
        ORDER BY sort_order, id`,
-    ).bind(spaceId, ...ids).all<PaymentLeg & { payment_id: string }>();
-    for (const { payment_id, ...leg } of rows.results) {
+      spaceId,
+      ...ids,
+    );
+    for (const { payment_id, ...leg } of rows) {
       const legs = byPayment.get(payment_id) ?? [];
       legs.push(leg);
       byPayment.set(payment_id, legs);
@@ -116,18 +133,32 @@ export async function loadPaymentLegs(db: D1Database, spaceId: string, paymentId
   return byPayment;
 }
 
-export function insertPaymentLegs(db: D1Database, spaceId: string, paymentId: string, legs: readonly PaymentLeg[], now: string) {
-  const statements: D1PreparedStatement[] = [];
-  for (let start = 0; start < legs.length; start += 8) {
-    const chunk = legs.slice(start, start + 8);
-    statements.push(db.prepare(`INSERT INTO payment_legs
-      (id, space_id, payment_id, leg_type, funding_account_id, amount_cents, base_amount_cents, label, sort_order, created_at, updated_at)
-      VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").join(", ")}`).bind(
-      ...chunk.flatMap((leg, index) => [crypto.randomUUID(), spaceId, paymentId, leg.leg_type, leg.funding_account_id,
-        leg.amount_cents, leg.base_amount_cents, leg.label, start + index, now, now]),
-    ));
+export function insertPaymentLegsInTx(
+  db: LedgerDb,
+  spaceId: string,
+  paymentId: string,
+  legs: readonly PaymentLeg[],
+  now: string,
+): void {
+  for (let i = 0; i < legs.length; i += 1) {
+    const leg = legs[i]!;
+    db.run(
+      `INSERT INTO payment_legs
+         (id, space_id, payment_id, leg_type, funding_account_id, amount_cents, base_amount_cents, label, sort_order, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      crypto.randomUUID(),
+      spaceId,
+      paymentId,
+      leg.leg_type,
+      leg.funding_account_id,
+      leg.amount_cents,
+      leg.base_amount_cents,
+      leg.label,
+      i,
+      now,
+      now,
+    );
   }
-  return statements;
 }
 
 const FUNDING_CONSERVED = `
@@ -140,24 +171,46 @@ const FUNDING_CONSERVED = `
     WHERE o.space_id = p.space_id AND o.payment_id = p.id AND oi.gross_order_cents > 0
   ))`;
 
-export async function hasReconciliableFunding(db: D1Database, spaceId: string, paymentId: string) {
-  return (await db.prepare(`SELECT 1 FROM payments p WHERE p.space_id = ? AND p.id = ? AND ${FUNDING_CONSERVED}`)
-    .bind(spaceId, paymentId).first()) !== null;
+export function hasReconciliableFunding(db: LedgerDb, spaceId: string, paymentId: string): boolean {
+  return Boolean(
+    db.get(`SELECT 1 FROM payments p WHERE p.space_id = ? AND p.id = ? AND ${FUNDING_CONSERVED}`, spaceId, paymentId),
+  );
 }
 
-export function paymentFundingGuard(db: D1Database, spaceId: string, paymentId: string) {
-  return batchGuardStatement(db, `EXISTS (
-    SELECT 1 FROM payments p WHERE p.space_id = ? AND p.id = ?
-    AND p.platform_discount_cents = COALESCE((SELECT SUM(amount_cents) FROM payment_legs
-      WHERE space_id = p.space_id AND payment_id = p.id AND leg_type != 'funding_account'), 0)
-    AND p.funding_account_id IS (SELECT CASE WHEN COUNT(*) = 1 THEN MIN(funding_account_id) END FROM payment_legs
-      WHERE space_id = p.space_id AND payment_id = p.id AND leg_type = 'funding_account')
-    AND (p.reconcile_status != 'reconciled' OR (${FUNDING_CONSERVED})))`, [spaceId, paymentId]);
+export function assertPaymentFundingConservedInTx(
+  db: LedgerDb,
+  spaceId: string,
+  paymentId: string,
+  failure = new AuthError(409, "purchase_write_conflict"),
+): void {
+  const ok = db.get(
+    `SELECT 1 FROM payments p WHERE p.space_id = ? AND p.id = ?
+     AND p.platform_discount_cents = COALESCE((SELECT SUM(amount_cents) FROM payment_legs
+       WHERE space_id = p.space_id AND payment_id = p.id AND leg_type != 'funding_account'), 0)
+     AND p.funding_account_id IS (SELECT CASE WHEN COUNT(*) = 1 THEN MIN(funding_account_id) END FROM payment_legs
+       WHERE space_id = p.space_id AND payment_id = p.id AND leg_type = 'funding_account')
+     AND (p.reconcile_status != 'reconciled' OR (${FUNDING_CONSERVED}))`,
+    spaceId,
+    paymentId,
+  );
+  if (!ok) throw failure;
 }
 
-export function fundingAccountsGuard(db: D1Database, spaceId: string, accounts: readonly string[]) {
-  return batchGuardStatement(db, `? = (
-    SELECT COUNT(*) FROM accounts WHERE space_id = ? AND account_kind = 'funding_account'
-    AND is_archived = 0 AND id IN (${accounts.map(() => "?").join(", ")})
-  )`, [accounts.length, spaceId, ...accounts]);
+export function assertFundingAccountsActiveInTx(
+  db: LedgerDb,
+  spaceId: string,
+  accounts: readonly string[],
+  failure = new AuthError(400, "funding_account_required"),
+): void {
+  if (accounts.length === 0) return;
+  const unique = [...new Set(accounts)];
+  const count = db.value<number>(
+    `SELECT COUNT(*) AS n FROM accounts
+     WHERE space_id = ? AND account_kind = 'funding_account'
+       AND is_archived = 0 AND id IN (${unique.map(() => "?").join(", ")})`,
+    "n",
+    spaceId,
+    ...unique,
+  );
+  if (count !== unique.length) throw failure;
 }

@@ -1,7 +1,6 @@
 import { AuthError } from "../auth/identity";
-import { spaceWriteGuard } from "../auth/spaces";
+import { assertSpaceWrite } from "../auth/spaces";
 import { isValidCalendarDate, type CalendarDate, type UtcTimestamp } from "../platform/clock";
-import { batchGuardStatement } from "../platform/d1";
 import {
   parseCurrency,
   resolveActiveSpace,
@@ -46,11 +45,6 @@ export interface TransferRecord {
   readonly updated_at: UtcTimestamp;
 }
 
-/**
- * Whitelisted stable business fields persisted in `idempotency_records.response_json`.
- * Explicitly excludes free-text fields (such as `note` or mutable account names) and
- * any short-lived capability URLs or tokens (architecture §4.2).
- */
 export interface CachedTransferSummary {
   readonly id: string;
   readonly space_id: string;
@@ -163,10 +157,6 @@ function parseOptionalNote(value: unknown): string | null {
   return trimmed;
 }
 
-/**
- * Exact BigInt half-up integer ratio conversion (architecture §1.1 & §4.3).
- * Never uses floating-point arithmetic; validates result fits in JS safe integer range.
- */
 export function convertByIntegerRatio(amountCents: number, num: number, den: number): number {
   const product = BigInt(amountCents) * BigInt(num);
   const denBig = BigInt(den);
@@ -192,20 +182,14 @@ function resolveTransferFx(
 ): ResolvedFx {
   const hasNum = input.fx_rate_num !== undefined && input.fx_rate_num !== null;
   const hasDen = input.fx_rate_den !== undefined && input.fx_rate_den !== null;
-  if (hasNum !== hasDen) {
-    throw new AuthError(400, "invalid_fx_conversion");
-  }
+  if (hasNum !== hasDen) throw new AuthError(400, "invalid_fx_conversion");
   const hasBase = input.base_amount_cents !== undefined && input.base_amount_cents !== null;
 
   if (currency === baseCurrency) {
-    if (hasNum || hasDen) {
-      throw new AuthError(400, "invalid_fx_conversion");
-    }
+    if (hasNum || hasDen) throw new AuthError(400, "invalid_fx_conversion");
     if (hasBase) {
       const providedBase = parsePositiveSafeInt(input.base_amount_cents, "invalid_amount");
-      if (providedBase !== amountCents) {
-        throw new AuthError(400, "invalid_fx_conversion");
-      }
+      if (providedBase !== amountCents) throw new AuthError(400, "invalid_fx_conversion");
     }
     return {
       baseAmountCents: amountCents,
@@ -221,9 +205,7 @@ function resolveTransferFx(
     const computed = convertByIntegerRatio(amountCents, num, den);
     if (hasBase) {
       const providedBase = parsePositiveSafeInt(input.base_amount_cents, "invalid_amount");
-      if (providedBase !== computed) {
-        throw new AuthError(400, "invalid_fx_conversion");
-      }
+      if (providedBase !== computed) throw new AuthError(400, "invalid_fx_conversion");
     }
     return {
       baseAmountCents: computed,
@@ -245,19 +227,17 @@ function resolveTransferFx(
   throw new AuthError(400, "invalid_fx_conversion");
 }
 
-export async function recordTransfer(
+export function recordTransfer(
   ctx: ActorContext,
   requestedSpaceId: unknown,
   input: Record<string, unknown>,
-): Promise<{ space: ActiveSpace; transfer: CachedTransferSummary; idempotent_replay: boolean }> {
-  const space = await resolveActiveSpace(ctx.db, ctx.userId, requestedSpaceId);
+): { space: ActiveSpace; transfer: CachedTransferSummary; idempotent_replay: boolean } {
+  const space = resolveActiveSpace(ctx.db, ctx.userId, requestedSpaceId);
 
   const idempotencyKey = parseIdempotencyKey(input.idempotency_key);
   const fromAccountId = parseAccountId(input.from_account_id);
   const toAccountId = parseAccountId(input.to_account_id);
-  if (fromAccountId === toAccountId) {
-    throw new AuthError(400, "same_transfer_account");
-  }
+  if (fromAccountId === toAccountId) throw new AuthError(400, "same_transfer_account");
 
   const transferType = parseTransferType(input.transfer_type);
   const amountCents = parsePositiveSafeInt(input.amount_cents, "invalid_amount");
@@ -280,7 +260,7 @@ export async function recordTransfer(
     note,
   };
 
-  const outcome = await executeIdempotentCommand<StoredTransferResult>({
+  const outcome = executeIdempotentCommand<StoredTransferResult>({
     db: ctx.db,
     clock: ctx.clock,
     spaceId: space.id,
@@ -289,26 +269,24 @@ export async function recordTransfer(
     actorUserId: ctx.userId,
     credentialNamespace: ctx.credentialNamespace,
     canonicalPayload,
-    async verifyAccess() {
-      await resolveActiveSpace(ctx.db, ctx.userId, space.id);
+    verifyAccess: () => {
+      ctx.assertCredential();
+      assertSpaceWrite(ctx.db, space.id, ctx.userId);
     },
-    async prepareCommit({ insertIdempotencyStatement, pruneExpiredIdempotencyStatement }) {
-      const accountRows = await ctx.db
-        .prepare(
-          `SELECT id, name, account_kind, is_archived
-           FROM accounts
-           WHERE space_id = ? AND id IN (?, ?)`,
-        )
-        .bind(space.id, fromAccountId, toAccountId)
-        .all<{ id: string; name: string; account_kind: string; is_archived: number }>();
-
-      const byId = new Map(accountRows.results.map((row) => [row.id, row]));
+    run: () => {
+      const accountRows = ctx.db.all<{ id: string; account_kind: string; is_archived: number }>(
+        `SELECT id, account_kind, is_archived
+         FROM accounts
+         WHERE space_id = ? AND id IN (?, ?)`,
+        space.id,
+        fromAccountId,
+        toAccountId,
+      );
+      const byId = new Map(accountRows.map((row) => [row.id, row]));
       const fromAccount = byId.get(fromAccountId);
       const toAccount = byId.get(toAccountId);
 
-      if (!fromAccount || !toAccount) {
-        throw new AuthError(404, "account_not_found");
-      }
+      if (!fromAccount || !toAccount) throw new AuthError(404, "account_not_found");
       if (fromAccount.account_kind !== "funding_account" || toAccount.account_kind !== "funding_account") {
         throw new AuthError(400, "funding_account_required");
       }
@@ -319,6 +297,39 @@ export async function recordTransfer(
       const id = crypto.randomUUID();
       const nowIso = ctx.clock.nowIso();
       const transferredOn = explicitTransferredOn ?? ctx.clock.todayInTimeZone(space.timezone);
+
+      ctx.db.run(
+        `INSERT INTO transfers (
+           id, space_id, from_account_id, to_account_id, funding_account_kind,
+           transfer_type, currency, amount_cents, base_amount_cents,
+           fx_rate_num, fx_rate_den, fx_source, transferred_on,
+           idempotency_key, import_batch_id, version, note,
+           created_by_user_id, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, 'funding_account', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?, ?, ?)`,
+        id,
+        space.id,
+        fromAccountId,
+        toAccountId,
+        transferType,
+        currency,
+        amountCents,
+        fx.baseAmountCents,
+        fx.fxRateNum,
+        fx.fxRateDen,
+        fx.fxSource,
+        transferredOn,
+        idempotencyKey,
+        note,
+        ctx.userId,
+        nowIso,
+        nowIso,
+      );
+      ctx.db.run(
+        `UPDATE spaces SET base_currency_locked = 1, updated_at = ?
+         WHERE id = ? AND base_currency_locked = 0`,
+        nowIso,
+        space.id,
+      );
 
       const transfer = toCachedTransferSummary({
         id,
@@ -340,69 +351,7 @@ export async function recordTransfer(
         updated_at: nowIso,
       });
 
-      const sanitizedResult: StoredTransferResult = { transfer };
-
-      return {
-        resourceId: id,
-        result: sanitizedResult,
-        guardFailure: new AuthError(409, "space_access_changed"),
-        statements: [
-          ctx.credentialGuard(),
-          spaceWriteGuard(ctx.db, space.id, ctx.userId),
-          batchGuardStatement(
-            ctx.db,
-            `EXISTS (
-               SELECT 1 FROM spaces
-               WHERE id = ? AND status = 'active' AND base_currency = ?
-             ) AND EXISTS (
-               SELECT 1 FROM accounts
-               WHERE space_id = ? AND id = ? AND account_kind = 'funding_account' AND is_archived = 0
-             ) AND EXISTS (
-               SELECT 1 FROM accounts
-               WHERE space_id = ? AND id = ? AND account_kind = 'funding_account' AND is_archived = 0
-             )`,
-            [space.id, space.base_currency, space.id, fromAccountId, space.id, toAccountId],
-          ),
-          pruneExpiredIdempotencyStatement,
-          ctx.db
-            .prepare(
-              `INSERT INTO transfers (
-                 id, space_id, from_account_id, to_account_id, funding_account_kind,
-                 transfer_type, currency, amount_cents, base_amount_cents,
-                 fx_rate_num, fx_rate_den, fx_source, transferred_on,
-                 idempotency_key, import_batch_id, version, note,
-                 created_by_user_id, created_at, updated_at
-               ) VALUES (?, ?, ?, ?, 'funding_account', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?, ?, ?)`,
-            )
-            .bind(
-              id,
-              space.id,
-              fromAccountId,
-              toAccountId,
-              transferType,
-              currency,
-              amountCents,
-              fx.baseAmountCents,
-              fx.fxRateNum,
-              fx.fxRateDen,
-              fx.fxSource,
-              transferredOn,
-              idempotencyKey,
-              note,
-              ctx.userId,
-              nowIso,
-              nowIso,
-            ),
-          ctx.db
-            .prepare(
-              `UPDATE spaces
-               SET base_currency_locked = 1, updated_at = ?
-               WHERE id = ? AND base_currency = ? AND base_currency_locked = 0`,
-            )
-            .bind(nowIso, space.id, space.base_currency),
-          insertIdempotencyStatement(id, sanitizedResult),
-        ],
-      };
+      return { resourceId: id, result: { transfer } };
     },
   });
 
@@ -413,7 +362,7 @@ export async function recordTransfer(
   };
 }
 
-export async function listTransfers(
+export function listTransfers(
   ctx: ActorContext,
   requestedSpaceId?: unknown,
   options: {
@@ -422,13 +371,11 @@ export async function listTransfers(
     accountId?: unknown;
     limit?: unknown;
   } = {},
-): Promise<{ space: ActiveSpace; transfers: TransferRecord[] }> {
-  const space = await resolveActiveSpace(ctx.db, ctx.userId, requestedSpaceId);
+): { space: ActiveSpace; transfers: TransferRecord[] } {
+  const space = resolveActiveSpace(ctx.db, ctx.userId, requestedSpaceId);
   const fromOn = parseOptionalCalendarDate(options.fromOn);
   const toOn = parseOptionalCalendarDate(options.toOn);
-  if (fromOn && toOn && fromOn > toOn) {
-    throw new AuthError(400, "invalid_date_range");
-  }
+  if (fromOn && toOn && fromOn > toOn) throw new AuthError(400, "invalid_date_range");
 
   let accountId: string | null = null;
   if (options.accountId !== undefined && options.accountId !== null && options.accountId !== "") {
@@ -444,50 +391,35 @@ export async function listTransfers(
     limit = parsedLimit;
   }
 
-  const { results } = await ctx.db
-    .prepare(
-      `SELECT t.id, t.space_id, t.from_account_id, t.to_account_id,
-              af.name AS from_account_name, at.name AS to_account_name,
-              t.transfer_type, t.currency, t.amount_cents, t.base_amount_cents,
-              t.fx_rate_num, t.fx_rate_den, t.fx_source, t.transferred_on,
-              t.idempotency_key, t.import_batch_id, t.note,
-              t.created_by_user_id, t.created_at, t.updated_at
-       FROM transfers t
-       JOIN accounts af ON af.space_id = t.space_id AND af.id = t.from_account_id
-       JOIN accounts at ON at.space_id = t.space_id AND at.id = t.to_account_id
-       WHERE t.space_id = ?
-         AND (? IS NULL OR t.transferred_on >= ?)
-         AND (? IS NULL OR t.transferred_on <= ?)
-         AND (? IS NULL OR t.from_account_id = ? OR t.to_account_id = ?)
-       ORDER BY t.transferred_on DESC, t.created_at DESC, t.id DESC
-       LIMIT ?`,
-    )
-    .bind(space.id, fromOn, fromOn, toOn, toOn, accountId, accountId, accountId, limit)
-    .all<TransferRow>();
+  const results = ctx.db.all<TransferRow>(
+    `SELECT t.id, t.space_id, t.from_account_id, t.to_account_id,
+            af.name AS from_account_name, at.name AS to_account_name,
+            t.transfer_type, t.currency, t.amount_cents, t.base_amount_cents,
+            t.fx_rate_num, t.fx_rate_den, t.fx_source, t.transferred_on,
+            t.idempotency_key, t.import_batch_id, t.note,
+            t.created_by_user_id, t.created_at, t.updated_at
+     FROM transfers t
+     JOIN accounts af ON af.space_id = t.space_id AND af.id = t.from_account_id
+     JOIN accounts at ON at.space_id = t.space_id AND at.id = t.to_account_id
+     WHERE t.space_id = ?
+       AND (? IS NULL OR t.transferred_on >= ?)
+       AND (? IS NULL OR t.transferred_on <= ?)
+       AND (? IS NULL OR t.from_account_id = ? OR t.to_account_id = ?)
+     ORDER BY t.transferred_on DESC, t.created_at DESC, t.id DESC
+     LIMIT ?`,
+    space.id,
+    fromOn,
+    fromOn,
+    toOn,
+    toOn,
+    accountId,
+    accountId,
+    accountId,
+    limit,
+  );
 
   return {
     space,
-    transfers: results.map((row) => ({
-      id: row.id,
-      space_id: row.space_id,
-      from_account_id: row.from_account_id,
-      to_account_id: row.to_account_id,
-      from_account_name: row.from_account_name,
-      to_account_name: row.to_account_name,
-      transfer_type: row.transfer_type,
-      currency: row.currency,
-      amount_cents: row.amount_cents,
-      base_amount_cents: row.base_amount_cents,
-      fx_rate_num: row.fx_rate_num,
-      fx_rate_den: row.fx_rate_den,
-      fx_source: row.fx_source,
-      transferred_on: row.transferred_on,
-      idempotency_key: row.idempotency_key,
-      import_batch_id: row.import_batch_id,
-      note: row.note,
-      created_by_user_id: row.created_by_user_id,
-      created_at: row.created_at,
-      updated_at: row.updated_at,
-    })),
+    transfers: results.map((row) => ({ ...row })),
   };
 }

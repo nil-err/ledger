@@ -28,9 +28,9 @@ export const listSpacesTool: McpToolDefinition = {
     idempotentHint: true,
     openWorldHint: false,
   },
-  async execute(args, ctx) {
+  execute(args, ctx) {
     assertNoExtraKeys(args, []);
-    const { defaultSpaceId, spaces } = await listActiveSpacesForUser(ctx.db, ctx.principal.userId);
+    const { defaultSpaceId, spaces } = listActiveSpacesForUser(ctx.db, ctx.principal.userId);
     return {
       default_space_id: defaultSpaceId,
       spaces,
@@ -58,18 +58,18 @@ export const setDefaultSpaceTool: McpToolDefinition = {
     idempotentHint: true,
     openWorldHint: false,
   },
-  async execute(args, ctx) {
+  execute(args, ctx) {
     assertNoExtraKeys(args, ["space_id"]);
     const rawSpaceId = args.space_id;
     if (typeof rawSpaceId !== "string" || !rawSpaceId.trim() || rawSpaceId.length > 128) {
       throw new AuthError(400, "invalid_space_id");
     }
-    const space = await setDefaultSpaceForUser(
+    const space = setDefaultSpaceForUser(
       ctx.db,
       ctx.clock,
       ctx.principal.userId,
       rawSpaceId.trim(),
-      ctx.credentialGuard(),
+      () => ctx.assertCredential(),
     );
     return {
       default_space_id: space.space_id,
