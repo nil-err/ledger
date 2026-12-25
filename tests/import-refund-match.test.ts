@@ -14,19 +14,24 @@ async function setup() {
   }
   const start = await request("/api/auth/bootstrap", {}, { username: "demo-owner", password: "synthetic-password", invite_code: "synthetic-bootstrap-for-local-testing" });
   const Cookie = start.headers.getSetCookie().find((s) => s.includes("ledger_session="))!.split(";")[0]!;
-  const { csrf_token } = await (await request("/api/web/me", { Cookie })).json<{ csrf_token: string }>();
+  const { csrf_token, spaces } = await (await request("/api/web/me", { Cookie })).json<{
+    csrf_token: string;
+    spaces: Array<{ id: string; kind: string }>;
+  }>();
+  const defaultSpaceId = spaces.find((s) => s.kind === "personal")!.id;
   const session = { Cookie, "X-CSRF-Token": csrf_token };
   const { token } = await (await request("/api/tokens", session,
     { name: "demo", scopes: ["ledger:read", "ledger:write"] }, 201)).json<{ token: string }>();
   const pat = { Authorization: "Bearer " + token };
   const path = "/api/imports/batches";
   async function stage(rows: object[], space_id?: string, status = 200) {
+    const targetSpace = space_id ?? defaultSpaceId;
     const { id } = await (await request(path, pat, { space_id, source_platform: "demo",
       source_layer: "payer_channel", filename: "synthetic.csv" }, 201)).json<{ id: string }>();
     const chunk = async (status = 200) =>
       (await request(path + "/" + id + "/chunks", pat, { space_id, chunk_index: 0, rows }, status)).json();
     const commit = async (batch_size = 50) =>
-      (await request(path + "/" + id + "/commit", pat, { space_id, batch_size })).json();
+      (await request(`/api/spaces/${targetSpace}/import-batches/${id}/commit`, session, { batch_size })).json();
     return { id, result: await chunk(status), chunk, commit };
   }
   const household = async () => (await request("/api/spaces", session, { name: "示例家庭" }, 201)).json<{ id: string }>();

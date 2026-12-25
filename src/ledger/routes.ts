@@ -167,7 +167,9 @@ export function registerLedgerRoutes(app: Hono<WebEnv>, { clock }: AppDeps): voi
   app.post(monthly + "/evidence-draft", async (c) => {
     const body = await parseJsonObject(c);
     return c.json(
-      upsertMonthlyEvidenceDraft(ingestOrWebActorOf(c), c.req.param("spaceId")!, c.req.param("month")!, body),
+      upsertMonthlyEvidenceDraft(ingestOrWebActorOf(c), c.req.param("spaceId")!, c.req.param("month")!, body, {
+        minimalReceipt: Boolean(c.get("patPrincipal")),
+      }),
     );
   });
   for (const action of ["preview", "confirm"] as const) {

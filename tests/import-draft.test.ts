@@ -107,7 +107,7 @@ it("restricts draft PAT to the approved upload, including retries, MCP and missi
   expect((await chunk(1)).status).toBe(200);
   expect(await (await chunk(1)).json()).toMatchObject({ idempotent_replay: true });
   expect((await a.post(webUrl + "/commit", {}, a.web)).status).toBe(409);
-  expect((await a.post(url + "/commit", {}, a.full)).status).toBe(409);
+  expect((await a.post(url + "/commit", {}, a.full)).status).toBe(403);
   const mcp = await a.post("/mcp", { jsonrpc: "2.0", id: 2, method: "tools/call",
     params: { name: "manage_import_batch", arguments: { action: "commit", batch_id: id } } }, a.full);
   expect(await mcp.json()).toMatchObject({ result: { isError: true } });
@@ -256,7 +256,9 @@ it("separates source-day review from confirmed coverage and refuses incomplete i
   expect((await chunk(0)).status).toBe(200);
   expect(await a.read()).toEqual({ date: "2026-01-01", coverage: "partial", has_pending: false });
   expect((await chunk(1)).status).toBe(200);
-  expect((await a.post(path + "/" + id + "/commit", {}, a.full)).status).toBe(200);
+  // P0-2: Formal import commit is strictly restricted to Web Session (rejects even ledger:write PAT)
+  expect((await a.post(path + "/" + id + "/commit", {}, a.full)).status).toBe(403);
+  expect((await a.post(a.root + "/import-batches/" + id + "/commit", {}, a.web)).status).toBe(200);
   const pending = { date: "2026-01-01", coverage: "partial", has_pending: true };
   expect(await a.read()).toEqual(pending);
   const monthly = a.root + "/monthly/2026-01";

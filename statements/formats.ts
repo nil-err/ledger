@@ -36,25 +36,43 @@ export function decodeCsvText(bytes: Uint8Array): string {
 
 const DASH_SEPARATOR_RE = /^[-－—─━]{3,}$/;
 const ALIPAY_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}$/;
-const ALIPAY_FOOTER_PREFIX_RE = /^(?:共\s*\d+|特别提示|提示[:：]|注[:：]|备注说明|合计|汇总|导出时间|账单说明|说明[:：]|以上)/;
+const ALIPAY_FOOTER_PREFIX_RE = /^(?:共\s*\d+|特别提示|提示[:：]|注[:：]|备注说明|合计|汇总|总计|已收入|已支出|导出时间|账单说明|说明[:：]|以上)/;
 
 function isAlipayFooterRow(row: string[], names: string[]): boolean {
   const nonEmpty = row.map((cell) => cell.trim()).filter(Boolean);
   if (nonEmpty.length === 0) return false;
-  const first = nonEmpty[0]!;
-  if (DASH_SEPARATOR_RE.test(first)) return true;
-
   const timeIdx = names.indexOf("交易时间");
   const amountIdx = names.indexOf("金额");
   const timeVal = timeIdx >= 0 ? (row[timeIdx]?.trim() ?? "") : "";
   const amountVal = amountIdx >= 0 ? (row[amountIdx]?.trim() ?? "") : "";
 
-  if (!ALIPAY_TIMESTAMP_RE.test(timeVal)) {
-    if (ALIPAY_FOOTER_PREFIX_RE.test(first)) return true;
-    if (nonEmpty.length === 1 && !amountVal) return true;
-    if (!timeVal && !amountVal) return true;
-  }
+  if (ALIPAY_TIMESTAMP_RE.test(timeVal)) return false;
+  const first = nonEmpty[0]!;
+  if (DASH_SEPARATOR_RE.test(first)) return true;
+  if (ALIPAY_FOOTER_PREFIX_RE.test(first)) return true;
+  if (nonEmpty.length === 1 && !amountVal) return true;
+  if (!timeVal && !amountVal) return true;
   return false;
+}
+
+/**
+ * Verifies that every remaining non-empty row from `startIndex` to EOF is a divider/footer row
+ * with no valid transaction timestamp, preventing mid-file malformed rows from silently
+ * truncating subsequent valid transactions.
+ */
+function validateAlipayFooterTail(rows: string[][], startIndex: number, names: string[]): { ok: boolean; count: number } {
+  const timeIdx = names.indexOf("交易时间");
+  let count = 0;
+  for (let rest = startIndex; rest < rows.length; rest += 1) {
+    const tail = rows[rest];
+    if (!tail || !tail.some((cell) => cell.trim())) continue;
+    const timeVal = timeIdx >= 0 ? (tail[timeIdx]?.trim() ?? "") : "";
+    if (ALIPAY_TIMESTAMP_RE.test(timeVal) || !isAlipayFooterRow(tail, names)) {
+      return { ok: false, count: 0 };
+    }
+    count += 1;
+  }
+  return { ok: true, count };
 }
 
 // Read OOXML text directly so long identifiers and decimal amounts never pass through Number.
@@ -165,12 +183,14 @@ export async function readStatementWithMeta(
   for (let index = start + 1; index < rows.length; index += 1) {
     const row = rows[index];
     if (!row || !row.some((cell) => cell.trim())) continue;
-    // L-07: Gracefully truncate Alipay CSV footer separator / summary lines after data rows.
+    // L-07: Gracefully truncate Alipay CSV footer separator / summary lines after data rows,
+    // only after verifying that every remaining non-empty row through EOF is a footer row.
     if (platform === "alipay" && records.length > 0 && isAlipayFooterRow(row, names)) {
-      for (let rest = index; rest < rows.length; rest += 1) {
-        const tail = rows[rest];
-        if (tail && tail.some((cell) => cell.trim())) truncatedFooterLines += 1;
+      const tail = validateAlipayFooterTail(rows, index, names);
+      if (!tail.ok) {
+        throw new ImportError(`账单第 ${index + 1} 行格式异常，其后仍存在后续记录，已中止截断以防漏账`);
       }
+      truncatedFooterLines = tail.count;
       break;
     }
     check(row.every((cell, i) => !cell.trim() || names[i]));

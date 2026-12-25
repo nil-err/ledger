@@ -117,6 +117,10 @@ export function registerImportRoutes(app: Hono<WebEnv>, { clock }: AppDeps) {
 
   // Draft-only and imports:ingest credentials cannot read originals, list, review, commit, or roll back.
   app.use("/api/imports/*", patOnlyMiddleware(clock));
+  // Hard boundary: formal import commit is strictly restricted to manual Web Session confirmation.
+  app.post(patPath + "/:batchId/commit", () => {
+    throw new AuthError(403, "web_session_required");
+  });
   for (const [path, pat] of [
     [patPath, true],
     [web, false],
@@ -153,7 +157,8 @@ export function registerImportRoutes(app: Hono<WebEnv>, { clock }: AppDeps) {
         }),
       ),
     );
-    for (const action of ["commit", "rollback"] as const) {
+    const actions = pat ? (["rollback"] as const) : (["commit", "rollback"] as const);
+    for (const action of actions) {
       app.post(path + "/:batchId/" + action, async (c) => {
         const body = (await c.req.text()).trim() ? await input(c) : {};
         const selected = spaceId(c);

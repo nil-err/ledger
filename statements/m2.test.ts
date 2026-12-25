@@ -85,8 +85,23 @@ it("uploads through imports:draft, retries lost creation and chunk replies, clea
       });
       return draft.upload(bill, resume, onBatch, upload_confirmation);
     };
-    const finish = async (action: "commit" | "rollback", id: string) =>
-      api.finish(action, id, actionConfirmation(action, origin, space, await api.preview(id)));
+    const finish = async (action: "commit" | "rollback", id: string) => {
+      if (action === "rollback") {
+        return api.finish(action, id, actionConfirmation(action, origin, space, await api.preview(id)));
+      }
+      for (let i = 0; i < 1000; i += 1) {
+        const res = await request(`/api/spaces/${space}/import-batches/${id}/commit`, {
+          method: "POST",
+          headers: session,
+          body: JSON.stringify({ batch_size: 50 }),
+        });
+        expect(res.status, await res.clone().text()).toBe(200);
+        const batch = (await res.json()) as { status: string };
+        if (batch.status === "committed") return batch;
+        expect(batch.status).toBe("committing");
+      }
+      throw new Error("commit did not reach committed");
+    };
 
     const data = Array.from({ length: 51 }, (_, i) => {
       const row = [...ali];
@@ -106,7 +121,7 @@ it("uploads through imports:draft, retries lost creation and chunk replies, clea
       body: "{}",
     });
     expect(missing.status).toBe(409);
-    await expect(finish("commit", id)).rejects.toThrow("分片完整");
+    await expect(api.finish("commit", id, actionConfirmation("commit", origin, space, await api.preview(id)))).rejects.toThrow("分片完整");
     const original = localPreview(statement, origin, space, id);
     const draft = client(origin, space, grants.get(original.request_hash!)!, async (url, init) => request(String(url), init!));
     const changed = { ...statement, rows: statement.rows.slice(1) };
@@ -124,6 +139,7 @@ it("uploads through imports:draft, retries lost creation and chunk replies, clea
     const unknown = [...wx];
     unknown[6] = "未知账户";
     const other = await upload(await prepare("wechat", xlsx(unknown, split), { source_account_id, accounts }), undefined, () => {});
+    await expect(api.finish("commit", other.id, actionConfirmation("commit", origin, space, await api.preview(other.id)))).rejects.toThrow("403");
     expect((await finish("commit", other.id)).status).toBe("committed");
     expect(db.value<number>("SELECT COUNT(*) AS n FROM payments WHERE reconcile_status='needs_review'", "n")).toBe(1);
     expect(db.value<number>("SELECT SUM(amount_cents) AS total FROM payment_legs", "total")).toBe(325);

@@ -58,8 +58,10 @@ async function setup() {
     return check(request("POST", `${path}/${batch}/chunks`, { rows, chunk_index }, pat), status);
   }
   async function step(batch: string, action = "commit", batch_size = 50, status = 200) {
+    const endpoint = action === "commit" ? `/api/spaces/${space}/import-batches/${batch}/commit` : `${path}/${batch}/${action}`;
+    const authHeaders = action === "commit" ? session : pat;
     return check<{ status: string; processed_count: number; conflicts?: { type: string; id: string }[] }>(
-      request("POST", `${path}/${batch}/${action}`, { batch_size }, pat), status);
+      request("POST", endpoint, { batch_size }, authHeaders), status);
   }
   async function finish(batch: string, action = "commit") {
     const end = action === "commit" ? "committed" : "rolled_back";
@@ -106,6 +108,7 @@ it("isolates PAT and Web credentials, accepts large chunks, globally dedupes and
   await a.check(a.request("GET", web, undefined, a.session));
   await a.check(a.request("GET", web, undefined, a.pat), 403);
   await a.check(a.request("POST", web + "/commit", {}, { Cookie: a.session.Cookie }), 403);
+  await a.check(a.request("POST", `${a.path}/${batch}/commit`, {}, a.pat), 403);
   expect(await a.step(batch)).toMatchObject({ status: "committing", processed_count: 50 });
   expect(await a.step(batch)).toMatchObject({ status: "committing", processed_count: 100 });
   // L-11: MCP manage_import_batch forbids direct commit; final commit must go through Web/HTTP confirmation.

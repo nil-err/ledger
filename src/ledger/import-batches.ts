@@ -997,6 +997,9 @@ export function manageImportBatch(
     case "list_records":
       return listSourceRecords(ctx, space, args);
     case "commit":
+      if (ctx.credentialNamespace !== "web") {
+        throw new AuthError(403, "web_session_required");
+      }
       return commit(ctx, space, batch.id, integer(args.batch_size ?? 50, 1, 100));
     case "rollback":
       return rollback(ctx, space, batch.id, integer(args.batch_size ?? 50, 1, 100), store);

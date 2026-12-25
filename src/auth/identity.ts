@@ -270,8 +270,8 @@ export class Identity {
   }
 
   /**
-   * Atomically increments `users.token_version` and revokes every active Web Session
-   * and OAuth refresh family/token belonging to `userId`.
+   * Atomically increments `users.token_version`, revokes every active Web Session
+   * and OAuth refresh family/token belonging to `userId`, and deletes unused OAuth auth codes.
    */
   revokeAllTokensInTx(userId: string, reason: string): void {
     const nowIso = this.clock.nowIso();
@@ -283,6 +283,10 @@ export class Identity {
     this.db.run(
       "UPDATE web_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
       nowIso,
+      userId,
+    );
+    this.db.run(
+      "DELETE FROM oauth_auth_codes WHERE user_id = ? AND used_at IS NULL",
       userId,
     );
     this.db.run(

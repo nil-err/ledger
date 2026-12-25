@@ -24,6 +24,7 @@ interface StoredGrant {
 }
 
 interface StoredCode extends StoredGrant {
+  code_token_version: number;
   used_at: string | null;
   expires_at: string;
   issued_family_id: string | null;
@@ -57,9 +58,9 @@ export class OAuthGrants {
     const { clientId, redirectUri, resource, challenge, scope } = request;
     const result = this.db.run(
       `INSERT INTO oauth_auth_codes (
-         code_hash, client_id, user_id, redirect_uri, resource, code_challenge, code_challenge_method,
+         code_hash, client_id, user_id, token_version, redirect_uri, resource, code_challenge, code_challenge_method,
          scope, expires_at, created_at
-       ) SELECT ?, ?, u.id, ?, ?, ?, 'S256', ?, ?, ? ${LIVE_WEB_SESSION}
+       ) SELECT ?, ?, u.id, u.token_version, ?, ?, ?, 'S256', ?, ?, ? ${LIVE_WEB_SESSION}
          AND ws.id = ? AND EXISTS (SELECT 1 FROM oauth_clients WHERE client_id = ?)`,
       codeHash,
       clientId,
@@ -97,7 +98,7 @@ export class OAuthGrants {
     const now = this.clock.nowMs();
     const nowIso = new Date(now).toISOString();
     const preRead = this.db.get<StoredCode>(
-      `SELECT a.user_id, a.scope, a.used_at, a.expires_at, a.issued_family_id, u.token_version
+      `SELECT a.user_id, a.scope, a.token_version AS code_token_version, a.used_at, a.expires_at, a.issued_family_id, u.token_version
        FROM oauth_auth_codes a JOIN users u ON u.id = a.user_id WHERE ${match}`,
       ...bindings,
     );
@@ -108,13 +109,13 @@ export class OAuthGrants {
       }
       invalidGrant();
     }
-    if (preRead.expires_at <= nowIso) invalidGrant();
+    if (preRead.expires_at <= nowIso || preRead.code_token_version !== preRead.token_version) invalidGrant();
 
     const grant = await this.prepareGrant(clientId, preRead, now, issueRefresh);
 
     const outcome = this.db.tx((): "ok" | "replay" | "invalid" => {
       const current = this.db.get<StoredCode>(
-        `SELECT a.user_id, a.scope, a.used_at, a.expires_at, a.issued_family_id, u.token_version
+        `SELECT a.user_id, a.scope, a.token_version AS code_token_version, a.used_at, a.expires_at, a.issued_family_id, u.token_version
          FROM oauth_auth_codes a JOIN users u ON u.id = a.user_id WHERE ${match}`,
         ...bindings,
       );
@@ -125,7 +126,11 @@ export class OAuthGrants {
         }
         return "replay";
       }
-      if (current.expires_at <= nowIso || current.token_version !== preRead.token_version) {
+      if (
+        current.expires_at <= nowIso ||
+        current.code_token_version !== current.token_version ||
+        current.token_version !== preRead.token_version
+      ) {
         return "invalid";
       }
 

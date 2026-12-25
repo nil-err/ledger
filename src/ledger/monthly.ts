@@ -183,10 +183,10 @@ const movementsSql = `WITH transfer_flows AS (
     WHERE space_id=?1 AND received_on BETWEEN ?2 AND ?3 AND reconcile_status!='draft_import'
   UNION ALL SELECT rp.reimbursed_account_id,sp.base_currency,rp.payout_base_cents
     FROM reimbursement_payouts rp JOIN spaces sp ON sp.id=rp.space_id
-    WHERE rp.space_id=?1 AND rp.paid_on BETWEEN ?2 AND ?3 AND rp.reimbursed_account_id IS NOT NULL
+    WHERE rp.space_id=?1 AND rp.paid_on BETWEEN ?2 AND ?3
   UNION ALL SELECT rc.return_account_id,sp.base_currency,-rc.amount_base_cents
     FROM reimbursement_cash_returns rc JOIN spaces sp ON sp.id=rc.space_id
-    WHERE rc.space_id=?1 AND rc.returned_on BETWEEN ?2 AND ?3 AND rc.return_account_id IS NOT NULL
+    WHERE rc.space_id=?1 AND rc.returned_on BETWEEN ?2 AND ?3
   UNION ALL SELECT * FROM transfer_flows
 )
 SELECT account_id,currency,SUM(MAX(0,-delta)) debit_cents,SUM(MAX(0,delta)) credit_cents
@@ -527,17 +527,55 @@ export function getMonthlyEvidenceDraft(
   };
 }
 
+export interface MonthlyEvidenceDraftReceipt {
+  readonly ok: true;
+  readonly space_id: string;
+  readonly month: string;
+  readonly updated_at: string;
+  readonly sources?: readonly SourceControlInput[];
+  readonly statements?: readonly StatementEvidenceInput[];
+}
+
+function mergeSources(existingJson: string | undefined, incoming: SourceControlInput[]): SourceControlInput[] {
+  const existing = existingJson ? (JSON.parse(existingJson) as SourceControlInput[]) : [];
+  const byKey = new Map<string, SourceControlInput>();
+  for (const item of existing) {
+    byKey.set(JSON.stringify([item.source_platform, item.source_layer, item.source_account_id, item.currency]), item);
+  }
+  for (const item of incoming) {
+    byKey.set(JSON.stringify([item.source_platform, item.source_layer, item.source_account_id, item.currency]), item);
+  }
+  return [...byKey.values()];
+}
+
+function mergeStatements(
+  existingJson: string | undefined,
+  incoming: StatementEvidenceInput[],
+): StatementEvidenceInput[] {
+  const existing = existingJson ? (JSON.parse(existingJson) as StatementEvidenceInput[]) : [];
+  const byAccount = new Map<string, StatementEvidenceInput>();
+  for (const item of existing) {
+    byAccount.set(item.account_id, item);
+  }
+  for (const item of incoming) {
+    byAccount.set(item.account_id, item);
+  }
+  return [...byAccount.values()];
+}
+
 export function upsertMonthlyEvidenceDraft(
   ctx: ActorContext,
   spaceId: string,
   month: string,
   input: Record<string, unknown>,
-): { space_id: string; month: string; draft: MonthlyEvidenceDraft } {
+  options: { minimalReceipt?: boolean } = {},
+): { space_id: string; month: string; draft: MonthlyEvidenceDraft } | MonthlyEvidenceDraftReceipt {
   period(month);
   assertKeys(input, ["sources", "statements"]);
   if (input.sources === undefined && input.statements === undefined) {
     invalid();
   }
+  const minimalReceipt = options.minimalReceipt ?? ctx.credentialNamespace === "pat";
   const space = resolveActiveSpace(ctx.db, ctx.userId, spaceId);
   const accounts = ctx.db.all<Account>(
     `SELECT id, name, currency, funding_subtype, is_archived FROM accounts
@@ -559,9 +597,13 @@ export function upsertMonthlyEvidenceDraft(
       month,
     );
     const sourcesJson =
-      parsedSources !== undefined ? JSON.stringify(parsedSources) : (existing?.sources_json ?? "[]");
+      parsedSources !== undefined
+        ? JSON.stringify(minimalReceipt ? mergeSources(existing?.sources_json, parsedSources) : parsedSources)
+        : (existing?.sources_json ?? "[]");
     const statementsJson =
-      parsedStatements !== undefined ? JSON.stringify(parsedStatements) : (existing?.statements_json ?? "[]");
+      parsedStatements !== undefined
+        ? JSON.stringify(minimalReceipt ? mergeStatements(existing?.statements_json, parsedStatements) : parsedStatements)
+        : (existing?.statements_json ?? "[]");
 
     ctx.db.run(
       `INSERT INTO monthly_evidence_drafts (
@@ -587,6 +629,17 @@ export function upsertMonthlyEvidenceDraft(
       month,
     )!;
   });
+
+  if (minimalReceipt) {
+    return {
+      ok: true,
+      space_id: space.id,
+      month,
+      updated_at: saved.updated_at,
+      ...(parsedSources !== undefined ? { sources: parsedSources } : {}),
+      ...(parsedStatements !== undefined ? { statements: parsedStatements } : {}),
+    };
+  }
 
   return {
     space_id: space.id,

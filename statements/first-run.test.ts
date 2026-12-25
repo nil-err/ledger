@@ -108,9 +108,14 @@ it("首次安装、合成账单导入、月核和离线恢复（纯 Node+SQLite 
       return (await response.json()) as { after: unknown; preview_hash: string; version?: number };
     }
     expect((await post("preview", {})).after).toMatchObject({ total_net_expense_base_cents: 0 });
-    expect((await api.finish("commit", batch.id, actionConfirmation("commit", origin, space, preview))).status).toBe(
-      "committed",
-    );
+    await expect(api.finish("commit", batch.id, actionConfirmation("commit", origin, space, preview))).rejects.toThrow("403");
+    const committed = await request(`/api/spaces/${space}/import-batches/${batch.id}/commit`, {
+      method: "POST",
+      headers: session,
+      body: JSON.stringify({ batch_size: 50 }),
+    });
+    expect(committed.status).toBe(200);
+    expect((await committed.json()) as { status: string }).toMatchObject({ status: "committed" });
     expect((await post("preview", {})).after).toMatchObject({
       total_net_expense_base_cents: 120,
       wallet_covered: false,

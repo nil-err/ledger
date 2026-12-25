@@ -10,10 +10,10 @@ Ledger 唯一运行时为 **Node.js 24 单容器**，内置 `node:sqlite`（`WAL
 pnpm install --frozen-lockfile
 pnpm typecheck && pnpm build && pnpm test
 export LEDGER_IMAGE="ledger:$(git rev-parse --short=12 HEAD)"
-docker buildx build --platform linux/arm64 --load -t "$LEDGER_IMAGE" .
+docker buildx build --load -t "$LEDGER_IMAGE" .
 ```
 
-多阶段 `Dockerfile` 在构建阶段编译静态前端与 `dist/server/main.mjs`，运行镜像仅含 Node 24、静态资产、单文件服务端与 `migrations/0001_init.sql`，并内置每 30 秒检查 `/health` 的 `HEALTHCHECK`。
+默认按宿主机原生架构构建（`amd64` / `arm64` 均可直接构建与运行；仅跨架构构建时按需传入 `--platform`）。多阶段 `Dockerfile` 在构建阶段编译静态前端与 `dist/server/main.mjs`，运行镜像仅含 Node 24、静态资产、单文件服务端与 `migrations/0001_init.sql`，并内置每 30 秒检查 `/health` 的 `HEALTHCHECK`。
 
 ## 首启与 HTTPS 反代
 

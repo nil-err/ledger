@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   deleteObjectIfUnreferenced,
   FileObjectStore,
+  fsyncDirectory,
   sha256Hex,
   sweepOrphanObjects,
   verifyActiveObjectReferences,
@@ -171,6 +172,10 @@ describe("SQLite foundation (WAL, PRAGMAs, transactions, clean migrations, FileO
       JSON.stringify({ expected_chunks: 1, original_size: payload.byteLength }),
     );
     expect(() => verifyActiveObjectReferences(db, store, { verifyDigests: true })).not.toThrow();
+
+    // P1-4: Parent directory fsync works cleanly on real directory and propagates ENOENT on missing path
+    expect(() => fsyncDirectory(store.objectsDir)).not.toThrow();
+    expect(() => fsyncDirectory(join(dir, "does-not-exist"))).toThrow();
 
     // Orphan sweep cleans unreferenced objects when grace period elapsed
     store.put(payload);

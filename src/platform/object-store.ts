@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
+  constants as fsConstants,
   existsSync,
   fsyncSync,
   mkdirSync,
@@ -12,8 +13,34 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { LedgerDb } from "./sqlite";
+
+const UNSUPPORTED_DIR_FSYNC_CODES = new Set(["EINVAL", "EBADF", "EPERM", "EISDIR", "ENOSYS", "ENOTSUP"]);
+
+export function fsyncDirectory(dirPath: string): void {
+  const openFlags =
+    typeof fsConstants.O_DIRECTORY === "number"
+      ? fsConstants.O_RDONLY | fsConstants.O_DIRECTORY
+      : fsConstants.O_RDONLY;
+  let dirFd: number;
+  try {
+    dirFd = openSync(dirPath, openFlags);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code && UNSUPPORTED_DIR_FSYNC_CODES.has(code)) return;
+    throw error;
+  }
+  try {
+    fsyncSync(dirFd);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code && UNSUPPORTED_DIR_FSYNC_CODES.has(code)) return;
+    throw error;
+  } finally {
+    closeSync(dirFd);
+  }
+}
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 export const MAX_IMPORT_ORIGINAL_BYTES = 32 * 1024 * 1024;
@@ -54,7 +81,7 @@ export function buildContentDisposition(
 /**
  * Content-addressed single-step filesystem object store rooted at `<dataDir>/objects/<sha256>`.
  *
- * Writes go through `<objectsDir>/.tmp/<uuid>` -> `fsync` -> atomic `rename` to `<sha256>`.
+ * Writes go through `<objectsDir>/.tmp/<uuid>` -> `fsync` -> atomic `rename` -> parent dir `fsync`.
  * All lookups strictly validate 64-character lowercase hex SHA-256 digests to prevent path traversal.
  */
 export class FileObjectStore {
@@ -116,6 +143,8 @@ export class FileObjectStore {
       try { unlinkSync(tempPath); } catch {}
       throw error;
     }
+
+    fsyncDirectory(dirname(targetPath));
 
     return { sha256: digest, sizeBytes: bytes.byteLength };
   }

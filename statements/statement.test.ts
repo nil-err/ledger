@@ -139,4 +139,30 @@ it("handles UTF-8 (with BOM) and GB18030 Alipay CSV, truncates footer lines, and
   expect(ignoredBill.review.filter((r) => r.held)).toHaveLength(0);
   expect(ignoredBill.rows[1]).toMatchObject({ direction: "neutral" });
   expect(ignoredBill.rows[1]!.needs_review).toBeUndefined();
+
+  // 3) P1-3: Mid-file malformed row or stray divider followed by valid transactions MUST NOT silently truncate
+  const line2 = "2026-05-02 10:30:00,日用百货,示例超市,/,纸巾,支出,24.00,卡甲,交易成功,utf8_trade_2,m2,";
+  const midDividerCsv = Buffer.from(
+    [
+      "支付宝交易记录明细查询",
+      header,
+      line1,
+      "----------------------------------------------------------------",
+      line2,
+    ].join("\r\n"),
+    "utf8",
+  );
+  await expect(prepare("alipay", midDividerCsv, { ...config, source_account_id: "demo_wallet" })).rejects.toThrow("防漏账");
+
+  const midNoteCsv = Buffer.from(
+    [
+      "支付宝交易记录明细查询",
+      header,
+      line1,
+      "特别提示：中间异常夹杂行",
+      line2,
+    ].join("\r\n"),
+    "utf8",
+  );
+  await expect(prepare("alipay", midNoteCsv, { ...config, source_account_id: "demo_wallet" })).rejects.toThrow("防漏账");
 });

@@ -233,6 +233,51 @@ describe("Route B Backend P1 Regression Suite (L-02, L-03, L-06, L-07, L-09, L-1
       confirmed_by: owner.userId,
       confirmed_by_name: "demo-alice",
     });
+
+    // P1-1: Account-less reimbursement payout & cash return must NOT be silently dropped;
+    // both surface in monthly preview `unassigned` and prevent `bank_balanced` from passing.
+    const pUnassigned = await (await app.send("POST", `${base}/purchases`, {
+      idempotency_key: "p1-unassigned-buy",
+      funding_account_id: activeDebit,
+      category_id: catId,
+      merchant_name: "示例酒店",
+      accounting_type: "reimbursable_advance",
+      amount_cents: 8_000,
+      paid_on: "2026-06-02",
+    }, owner)).json<{ items: Array<{ id: string }> }>();
+    const rUnassigned = await (await app.send("POST", `${base}/reimbursements`, {
+      title: "六月无卡号报销测试",
+      items: [{ order_item_id: pUnassigned.items[0]!.id, claimed_base_cents: 8_000 }],
+    }, owner)).json<{ reimbursement: { id: string } }>();
+    await app.send("POST", `${base}/reimbursements/${rUnassigned.reimbursement.id}/submit`, {}, owner);
+    expect((await app.send("POST", `${base}/reimbursements/${rUnassigned.reimbursement.id}/payouts`, {
+      idempotency_key: "p1-unassigned-payout",
+      payout_base_cents: 8_000,
+      paid_on: "2026-06-05",
+    }, owner)).status).toBe(201);
+    await app.send("POST", `${base}/refunds`, {
+      idempotency_key: "p1-unassigned-refund",
+      order_item_id: pUnassigned.items[0]!.id,
+      amount_cents: 1_500,
+      refunded_on: "2026-06-06",
+      destination_account_id: activeDebit,
+    }, owner);
+    expect((await app.send("POST", `${base}/reimbursements/${rUnassigned.reimbursement.id}/cash-returns`, {
+      order_item_id: pUnassigned.items[0]!.id,
+      amount_base_cents: 1_500,
+      returned_on: "2026-06-07",
+    }, owner)).status).toBe(201);
+
+    const junePreview = await (await app.send("POST", `${base}/monthly/2026-06/preview`, {}, owner)).json<{
+      after: {
+        bank_balanced: boolean;
+        unassigned: Array<{ account_id: string | null; currency: string; debit_cents: number; credit_cents: number }>;
+      };
+    }>();
+    expect(junePreview.after.bank_balanced).toBe(false);
+    expect(junePreview.after.unassigned).toEqual([
+      { account_id: null, currency: "CNY", debit_cents: 1_500, credit_cents: 8_000 },
+    ]);
   });
 
   it("L-06: password change & revoke-all increment token_version (revoking all Web sessions and OAuth JWTs), TOTP-gated when enabled, and login success resets username throttle", async () => {
@@ -248,34 +293,47 @@ describe("Route B Backend P1 Regression Suite (L-02, L-03, L-06, L-07, L-09, L-1
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ client_name: "demo-l06-client", redirect_uris: [REDIRECT] }),
     })).json<{ client_id: string }>();
-    const verifier = randomToken();
-    const params = new URLSearchParams({
-      client_id: reg.client_id,
-      redirect_uri: REDIRECT,
-      resource: RESOURCE,
-      scope: "ledger:read",
-      response_type: "code",
-      code_challenge: await hashToken(verifier),
-      code_challenge_method: "S256",
-      state: "st",
-    });
-    const authRes = await app.fetch(`/oauth/authorize?${params}`, {
-      method: "POST",
-      headers: { Origin: ORIGIN, "Sec-Fetch-Site": "same-origin", Cookie: s1.cookie, "X-CSRF-Token": s1.csrf },
-      body: new URLSearchParams({ decision: "approve" }),
-    });
-    const code = new URL(authRes.headers.get("Location")!).searchParams.get("code")!;
-    const tokens = await (await app.fetch("/oauth/token", {
-      method: "POST",
-      body: new URLSearchParams({
-        grant_type: "authorization_code",
+    const issueAuthCode = async (session: Session) => {
+      const v = randomToken();
+      const p = new URLSearchParams({
         client_id: reg.client_id,
-        code,
         redirect_uri: REDIRECT,
         resource: RESOURCE,
-        code_verifier: verifier,
-      }),
-    })).json<{ access_token: string; refresh_token: string }>();
+        scope: "ledger:read",
+        response_type: "code",
+        code_challenge: await hashToken(v),
+        code_challenge_method: "S256",
+        state: "st",
+      });
+      const res = await app.fetch(`/oauth/authorize?${p}`, {
+        method: "POST",
+        headers: { Origin: ORIGIN, "Sec-Fetch-Site": "same-origin", Cookie: session.cookie, "X-CSRF-Token": session.csrf },
+        body: new URLSearchParams({ decision: "approve" }),
+      });
+      expect(res.status).toBe(303);
+      return { code: new URL(res.headers.get("Location")!).searchParams.get("code")!, verifier: v };
+    };
+    const exchangeAuthCode = (c: string, v: string) =>
+      app.fetch("/oauth/token", {
+        method: "POST",
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          client_id: reg.client_id,
+          code: c,
+          redirect_uri: REDIRECT,
+          resource: RESOURCE,
+          code_verifier: v,
+        }),
+      });
+
+    const firstAuth = await issueAuthCode(s1);
+    const tokens = await (await exchangeAuthCode(firstAuth.code, firstAuth.verifier)).json<{
+      access_token: string;
+      refresh_token: string;
+    }>();
+
+    // P0-1: Issue an unused OAuth auth code BEFORE changing password; password change must invalidate it.
+    const unusedBeforePassword = await issueAuthCode(s1);
 
     const callMcpList = (accessToken: string) => app.fetch("/mcp", {
       method: "POST",
@@ -290,7 +348,7 @@ describe("Route B Backend P1 Regression Suite (L-02, L-03, L-06, L-07, L-09, L-1
       new_password: "updated-password-5678",
     }, s1)).status).toBe(401);
 
-    // Valid password change updates hash, increments token_version, revokes s1/s2 & OAuth JWT, and issues fresh session
+    // Valid password change updates hash, increments token_version, revokes s1/s2, OAuth JWT & unused auth codes
     const changed = await app.send("POST", "/api/web/password", {
       current_password: "initial-password-1234",
       new_password: "updated-password-5678",
@@ -300,6 +358,9 @@ describe("Route B Backend P1 Regression Suite (L-02, L-03, L-06, L-07, L-09, L-1
     expect((await app.send("GET", "/api/web/me", undefined, s1)).status).toBe(401);
     expect((await app.send("GET", "/api/web/me", undefined, s2)).status).toBe(401);
     expect((await callMcpList(tokens.access_token)).status).toBe(401);
+    const stalePwExchange = await exchangeAuthCode(unusedBeforePassword.code, unusedBeforePassword.verifier);
+    expect(stalePwExchange.status).toBe(400);
+    expect(await stalePwExchange.json()).toEqual({ error: "invalid_grant" });
     expect((await app.send("GET", "/api/web/me", undefined, s3)).status).toBe(200);
 
     // 2. Enable TOTP -> password change now requires valid TOTP code
@@ -338,12 +399,24 @@ describe("Route B Backend P1 Regression Suite (L-02, L-03, L-06, L-07, L-09, L-1
       code: otp(),
     }, s5)).status).toBe(200);
 
-    // 3. POST /api/web/sessions/revoke-all revokes all active sessions via token_version
+    // 3. POST /api/web/sessions/revoke-all revokes all active sessions AND invalidates unused OAuth auth codes (P0-1)
     const sA = await app.sessionFrom(await app.send("POST", "/api/auth/login", { username: "demo-sec-user", password: "final-password-9012" }));
     const sB = await app.sessionFrom(await app.send("POST", "/api/auth/login", { username: "demo-sec-user", password: "final-password-9012" }));
+    const unusedBeforeRevokeAll = await issueAuthCode(sA);
     expect((await app.send("POST", "/api/web/sessions/revoke-all", {}, sA)).status).toBe(200);
     expect((await app.send("GET", "/api/web/me", undefined, sA)).status).toBe(401);
     expect((await app.send("GET", "/api/web/me", undefined, sB)).status).toBe(401);
+    const staleRevokeExchange = await exchangeAuthCode(unusedBeforeRevokeAll.code, unusedBeforeRevokeAll.verifier);
+    expect(staleRevokeExchange.status).toBe(400);
+    expect(await staleRevokeExchange.json()).toEqual({ error: "invalid_grant" });
+
+    // Defense-in-depth: direct users.token_version bump also blocks stale auth code exchange
+    const sC = await app.sessionFrom(await app.send("POST", "/api/auth/login", { username: "demo-sec-user", password: "final-password-9012" }));
+    const unusedBeforeDirectBump = await issueAuthCode(sC);
+    app.db.run("UPDATE users SET token_version = token_version + 1 WHERE id = ?", sC.userId);
+    const staleDirectExchange = await exchangeAuthCode(unusedBeforeDirectBump.code, unusedBeforeDirectBump.verifier);
+    expect(staleDirectExchange.status).toBe(400);
+    expect(await staleDirectExchange.json()).toEqual({ error: "invalid_grant" });
 
     // 4. Successful login resets username throttle bucket: 8 failures -> 1 success -> 8 more failures all return 401 (no false 429!)
     app.clock.advanceByMinutes(2);
@@ -552,7 +625,31 @@ describe("Route B Backend P1 Regression Suite (L-02, L-03, L-06, L-07, L-09, L-1
     });
     expect(postChunk.status, await postChunk.clone().text()).toBe(200);
 
+    // Pre-populate Bank A statement via Web session so we can assert P1-2 (ingest PAT never receives other bank balances)
+    const bankA = (await (await app.send("POST", `/api/spaces/${spaceA}/accounts`, {
+      name: "隐私校验银行卡A",
+      account_kind: "funding_account",
+      funding_subtype: "debit_card",
+    }, owner)).json<{ account: { id: string } }>()).account.id;
+    const bankB = (await (await app.send("POST", `/api/spaces/${spaceA}/accounts`, {
+      name: "桥接写入银行卡B",
+      account_kind: "funding_account",
+      funding_subtype: "debit_card",
+    }, owner)).json<{ account: { id: string } }>()).account.id;
+    expect((await app.send("POST", `/api/spaces/${spaceA}/monthly/2026-06/evidence-draft`, {
+      statements: [{
+        account_id: bankA,
+        currency: "CNY",
+        reference: "secret-bank-a-ref",
+        opening_cents: 987654,
+        closing_cents: 876543,
+        debit_cents: 111111,
+        credit_cents: 0,
+      }],
+    }, owner)).status).toBe(200);
+
     // Allowed #5: POST /api/spaces/:spaceA/monthly/:month/evidence-draft
+    // P1-2: Response for imports:ingest PAT is a minimal receipt and MUST NOT echo Bank A's balance/reference!
     const postDraft = await app.fetch(`/api/spaces/${spaceA}/monthly/2026-06/evidence-draft`, {
       method: "POST",
       headers: { ...ingestHeaders, "Content-Type": "application/json" },
@@ -569,16 +666,72 @@ describe("Route B Backend P1 Regression Suite (L-02, L-03, L-06, L-07, L-09, L-1
       }),
     });
     expect(postDraft.status, await postDraft.clone().text()).toBe(200);
+    const postDraftBody = await postDraft.json<Record<string, unknown>>();
+    expect(postDraftBody).toMatchObject({
+      ok: true,
+      space_id: spaceA,
+      month: "2026-06",
+      sources: [expect.objectContaining({ reference: "auto-2026-06", amount_cents: 1200 })],
+    });
+    expect(postDraftBody).not.toHaveProperty("draft");
+    expect(postDraftBody).not.toHaveProperty("statements");
+    const postDraftRaw = JSON.stringify(postDraftBody);
+    expect(postDraftRaw).not.toContain(bankA);
+    expect(postDraftRaw).not.toContain("secret-bank-a-ref");
+    expect(postDraftRaw).not.toContain("987654");
+    expect(postDraftRaw).not.toContain("876543");
 
-    // Web session can read the prefilled evidence draft
+    // Ingesting Bank B statement also returns only Bank B receipt without leaking Bank A
+    const postBankBDraft = await app.fetch(`/api/spaces/${spaceA}/monthly/2026-06/evidence-draft`, {
+      method: "POST",
+      headers: { ...ingestHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        statements: [{
+          account_id: bankB,
+          currency: "CNY",
+          reference: "ingest-bank-b-ref",
+          opening_cents: 5000,
+          closing_cents: 4500,
+          debit_cents: 500,
+          credit_cents: 0,
+        }],
+      }),
+    });
+    expect(postBankBDraft.status, await postBankBDraft.clone().text()).toBe(200);
+    const postBankBBody = await postBankBDraft.json<Record<string, unknown>>();
+    expect(postBankBBody).toMatchObject({
+      ok: true,
+      space_id: spaceA,
+      month: "2026-06",
+      statements: [expect.objectContaining({ account_id: bankB, reference: "ingest-bank-b-ref" })],
+    });
+    const postBankBRaw = JSON.stringify(postBankBBody);
+    expect(postBankBRaw).not.toContain(bankA);
+    expect(postBankBRaw).not.toContain("secret-bank-a-ref");
+    expect(postBankBRaw).not.toContain("987654");
+
+    // Web session can read the complete merged evidence draft (sources + Bank A + Bank B)
     const getDraft = await app.send("GET", `/api/spaces/${spaceA}/monthly/2026-06/evidence-draft`, undefined, owner);
     expect(getDraft.status).toBe(200);
     expect(await getDraft.json()).toMatchObject({
       month: "2026-06",
       draft: {
         sources: [expect.objectContaining({ reference: "auto-2026-06", amount_cents: 1200 })],
+        statements: expect.arrayContaining([
+          expect.objectContaining({ account_id: bankA, reference: "secret-bank-a-ref" }),
+          expect.objectContaining({ account_id: bankB, reference: "ingest-bank-b-ref" }),
+        ]),
       },
     });
+
+    // P0-2: Even full ledger:write PAT CANNOT call /api/imports/batches/:id/commit (strictly Web Session only)
+    const rwPatCommit = await app.fetch(`/api/imports/batches/${ingestBatchId}/commit`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${rwPat}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ space_id: spaceA }),
+    });
+    expect(rwPatCommit.status).toBe(403);
+    expect(await rwPatCommit.json()).toEqual({ error: "web_session_required" });
 
     // STRICTLY FORBIDDEN for imports:ingest PAT: commit, rollback, list batches, download original, MCP, Space B, write mappings, read ledger, read evidence-draft
     expect((await app.fetch(`/api/imports/batches/${ingestBatchId}/commit`, {

@@ -152,6 +152,7 @@ CREATE TABLE oauth_auth_codes (
   code_hash TEXT PRIMARY KEY,
   client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE RESTRICT,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  token_version INTEGER NOT NULL,
   redirect_uri TEXT NOT NULL,
   resource TEXT NOT NULL,
   code_challenge TEXT NOT NULL,
@@ -180,6 +181,7 @@ CREATE TABLE oauth_refresh_tokens (
 
 CREATE INDEX idx_oauth_clients_reclaim ON oauth_clients(registration_type, last_used_at, created_at);
 CREATE INDEX idx_oauth_auth_codes_client ON oauth_auth_codes(client_id);
+CREATE INDEX idx_oauth_auth_codes_user ON oauth_auth_codes(user_id);
 CREATE INDEX idx_oauth_auth_codes_family ON oauth_auth_codes(issued_family_id) WHERE issued_family_id IS NOT NULL;
 CREATE INDEX idx_oauth_refresh_families_client ON oauth_refresh_families(client_id);
 CREATE INDEX idx_oauth_refresh_families_user ON oauth_refresh_families(user_id);
