@@ -1,3 +1,5 @@
+import { centsToYuanInput, parseOptionalYuanToCents } from "./format";
+
 export type AccountKind = "payment_channel" | "funding_account";
 export type FundingSubtype = "debit_card" | "credit_card" | "cash" | "stored_value" | "investment" | "other";
 
@@ -18,29 +20,11 @@ export interface AccountEditFormValues {
 }
 
 export function parseDecimalToCents(raw: string, allowNegative: boolean): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const match = /^(-)?(\d+)(?:\.(\d{1,2}))?$/.exec(trimmed);
-  if (!match) throw new Error("请输入最多两位小数的数字金额（例如 128.50）。");
-  const negative = Boolean(match[1]);
-  if (negative && !allowNegative) throw new Error("金额必须为正数。");
-  const whole = BigInt(match[2]!);
-  const frac = BigInt((match[3] ?? "").padEnd(2, "0"));
-  const absCents = whole * 100n + frac;
-  const signed = negative ? -absCents : absCents;
-  if (signed < BigInt(-Number.MAX_SAFE_INTEGER) || signed > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new Error("金额超出允许范围。");
-  }
-  return Number(signed);
+  return parseOptionalYuanToCents(raw, allowNegative);
 }
 
 export function centsToDecimalString(cents: number | null): string {
-  if (cents === null) return "";
-  const negative = cents < 0;
-  const abs = Math.abs(cents);
-  const whole = Math.floor(abs / 100);
-  const frac = String(abs % 100).padStart(2, "0");
-  return `${negative ? "-" : ""}${whole}.${frac}`;
+  return centsToYuanInput(cents);
 }
 
 export function parseOptionalDay(raw: string): number | null {

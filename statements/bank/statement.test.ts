@@ -126,3 +126,25 @@ test("decodes GB18030 bank CSV automatically via shared decodeCsvText (L-07)", (
   assert.equal(jan.summary.balances[0]?.movement_cents, 20000);
   assert.ok(jan.confirmation);
 });
+
+test("supports non-CNY multi-currency bank CSV statements (e.g. USD credit card)", () => {
+  const usdMap: Mapping = {
+    ...structuredClone(mapping),
+    currency: "USD",
+    accounts: {
+      A: {
+        source_account_id: "usd_card_demo",
+        funding_account_id: "card_usd",
+        kind: "credit_card",
+        debit: "out",
+        opening_cents: 0,
+        closing_cents: 4250,
+      },
+    },
+  };
+  const usdBytes = csv("2026-01-03,A,42.50,,42.50,002,pay,PUSD,,,USD,coffee");
+  const res = preview(usdBytes, usdMap);
+  assert.equal(res.summary.currency, "USD");
+  assert.equal(res.summary.balances[0]?.difference_cents, 0);
+  assert.ok(res.confirmation);
+});

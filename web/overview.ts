@@ -1,11 +1,25 @@
-import { centsToDecimalString, parseDecimalToCents, type FundingSubtype } from "./account-payload";
 import { createAttachmentSection } from "./attachments";
-import { categoryOptions, type AccountItem, type BeneficiaryItem, type CategoryTreeItem } from "./dictionaries";
 import {
-  activeAccountOptions, beneficiaryOptions, DETAIL_STATUS_LABELS, idempotencyKeyForSubmission, INCOME_TYPE_LABELS,
-  labelOptions, PAYMENT_LEG_LABELS, refundStatusLabel, SETTLEMENT_ROLE_LABELS,
-  type IncomeItem, type LedgerApi, type OrphanRefund, type PaymentLeg,
+  beneficiaryOptions,
+  DETAIL_STATUS_LABELS,
+  INCOME_TYPE_LABELS,
+  labelOptions,
+  PAYMENT_LEG_LABELS,
+  refundStatusLabel,
+  SETTLEMENT_ROLE_LABELS,
+  type IncomeItem,
+  type LedgerApi,
+  type OrphanRefund,
+  type PaymentLeg,
 } from "./bill-model";
+import { categoryOptions, type AccountItem, type BeneficiaryItem, type CategoryTreeItem } from "./dictionaries";
+import type { FundingSubtype } from "./account-payload";
+import { formatMoney, formatShare } from "./format";
+import { renderOnboardingCard } from "./onboarding";
+import type { OverviewQueryRoute } from "./router";
+import { node } from "./ui";
+import { selectHighSignalRowBadges } from "./ux-helpers";
+export { selectHighSignalRowBadges };
 
 export type AccountingType =
   | "daily_expense"
@@ -31,8 +45,8 @@ export interface OverviewMember {
   role: "owner" | "member";
 }
 
-const RECORD_TYPE_LABELS = { expenses: "消费明细", incomes: "收入流水", orphan_refunds: "孤儿 / 候选退款" };
-type RecordType = keyof typeof RECORD_TYPE_LABELS;
+const RECORD_TYPE_LABELS = { expenses: "消费明细", incomes: "收入流水", orphan_refunds: "待核 / 跨期退款" };
+export type RecordType = keyof typeof RECORD_TYPE_LABELS;
 
 export interface OverviewFilterState {
   preset: DatePreset;
@@ -297,8 +311,11 @@ export interface OverviewUiDeps {
   api: LedgerApi;
   onReviewQueueChanged(): void;
   inform(text: string, isError?: boolean): void;
-  onSelectSpace(spaceId: string): Promise<void>;
-  onOpenReviewQueue?: () => Promise<void>;
+  onReloadPage(message?: string): Promise<void>;
+  onOpenQuickRecord(tab?: "expense" | "income" | "transfer" | "refund"): void;
+  onOpenImports(): Promise<void>;
+  onOpenReviewQueue(): Promise<void>;
+  onFiltersChange?(route: OverviewQueryRoute): void;
 }
 
 export const OVERVIEW_ERRORS: Readonly<Record<string, string>> = {
@@ -306,7 +323,7 @@ export const OVERVIEW_ERRORS: Readonly<Record<string, string>> = {
   invalid_detail_status: "请选择有效的明细状态。",
   invalid_record_type: "请选择有效的流水视图。",
   invalid_income_type: "请选择有效的收入类型。",
-  invalid_category_id: "请选择当前空间中对应方向的可用分类。",
+  invalid_category_id: "请选择当前空间对应方向的可用分类。",
   invalid_funding_account_id: "请选择当前空间的可用资金账户。",
   invalid_channel_account_id: "请选择当前空间的可用支付渠道。",
   invalid_recipient_user_id: "收款人须为当前空间成员。",
@@ -317,48 +334,32 @@ export const OVERVIEW_ERRORS: Readonly<Record<string, string>> = {
   invalid_received_at: "入账时间无效。",
   invalid_external_income_no: "外部收入单号无效。",
   invalid_note: "备注最多 500 个字符。",
-  invalid_fx_conversion: "跨币种记账请填写有效的本位币实结金额或整数汇率。",
-  income_write_conflict: "收入或相关字典已变化，请刷新后重试。",
+  invalid_fx_conversion: "跨币种记账请填写有效的本位币金额或汇率。",
+  income_write_conflict: "收入记录已变化，请刷新后重试。",
   external_income_already_recorded: "该外部收入单号已登记。",
   incomes_unavailable: "当前空间暂不支持记录收入。",
   invalid_date_range: "起始日期不能晚于结束日期。",
   invalid_accounting_type: "请选择有效的消费口径。",
   invalid_reconcile_status: "请选择有效的核对状态。",
-  invalid_reimbursement_basis: "请选择有效的报销扣减口径。",
+  invalid_reimbursement_basis: "请选择有效的报销口径。",
   invalid_exclude_needs_review: "排除待核对参数无效。",
   invalid_search: "搜索关键词不能超过 200 个字符。",
-  invalid_limit: "每页条数须在 1–200 之间。",
+  invalid_limit: "每页条数须在 1–500 之间。",
   invalid_offset: "分页偏移量无效。",
 };
 
 const ACCOUNTING_TYPE_LABEL: Record<AccountingType, string> = {
   daily_expense: "日常消费",
-  consumable_purchase: "消耗品购置",
+  consumable_purchase: "消耗品",
   reimbursable_advance: "可报销垫付",
-  asset_purchase: "固定资产购置",
+  asset_purchase: "固定资产",
 };
 
 const FX_SOURCE_LABEL: Record<"same_currency" | "actual_settlement" | "manual_ratio", string> = {
   same_currency: "同币种",
   actual_settlement: "实际结算额",
-  manual_ratio: "显式整数汇率",
+  manual_ratio: "指定汇率",
 };
-
-const CURRENCY_SYMBOL: Readonly<Record<string, string>> = {
-  CNY: "¥",
-  USD: "$",
-  EUR: "€",
-  GBP: "£",
-  HKD: "HK$",
-  JPY: "JPY ",
-};
-
-function node<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) {
-  const element = document.createElement(tag);
-  if (text !== undefined) element.textContent = text;
-  if (className) element.className = className;
-  return element;
-}
 
 function daysInGregorianMonth(year: number, month: number): number {
   return new Date(Date.UTC(year, month, 0)).getUTCDate();
@@ -384,7 +385,7 @@ function todayPartsInTimeZone(timeZone: string): { year: number; month: number; 
       return { year, month, day };
     }
   } catch {
-    // Fall back to local date parts if the browser does not recognize the IANA timezone.
+    // Fallback to browser local date.
   }
   return { year: now.getFullYear(), month: now.getMonth() + 1, day: now.getDate() };
 }
@@ -409,44 +410,73 @@ export function dateRangeForPreset(
   };
 }
 
-export function createDefaultOverviewFilters(timeZone: string): OverviewFilterState {
-  const range = dateRangeForPreset("this_month", timeZone);
+export function createDefaultOverviewFilters(
+  timeZone: string,
+  fromRoute?: OverviewQueryRoute,
+): OverviewFilterState {
+  const preset: DatePreset = fromRoute?.preset ?? "this_month";
+  const range =
+    preset === "custom"
+      ? { date_from: fromRoute?.from ?? "", date_to: fromRoute?.to ?? "" }
+      : dateRangeForPreset(preset, timeZone);
+
   return {
-    preset: "this_month",
+    preset,
     date_from: range.date_from,
     date_to: range.date_to,
-    record_type: "expenses",
-    settlement_role: "",
-    beneficiary_id: "",
-    detail_status: "",
-    category_id: "",
-    funding_account_id: "",
-    channel_account_id: "",
-    payer_user_id: "",
-    accounting_type: "",
-    reconcile_status: "",
-    exclude_needs_review: false,
-    reimbursement_basis: "submitted_and_reimbursed",
-    search: "",
+    record_type: fromRoute?.view ?? "expenses",
+    settlement_role: fromRoute?.role ?? "",
+    beneficiary_id: fromRoute?.beneficiary ?? "",
+    detail_status: fromRoute?.detail ?? "",
+    category_id: fromRoute?.category ?? "",
+    funding_account_id: fromRoute?.funding ?? "",
+    channel_account_id: fromRoute?.channel ?? "",
+    payer_user_id: fromRoute?.payer ?? "",
+    accounting_type: fromRoute?.accounting ?? "",
+    reconcile_status: fromRoute?.review ?? "",
+    exclude_needs_review: Boolean(fromRoute?.exclude_review),
+    reimbursement_basis: fromRoute?.basis ?? "submitted_and_reimbursed",
+    search: fromRoute?.q ?? "",
     limit: 50,
     offset: 0,
   };
 }
 
-function formatMoney(cents: number, currency: string, signed = false): string {
-  const negative = cents < 0;
-  const decimal = centsToDecimalString(Math.abs(cents));
-  const [whole = "0", frac = "00"] = decimal.split(".");
-  const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-  const prefix = CURRENCY_SYMBOL[currency] ?? `${currency} `;
-  const sign = negative ? "-" : signed && cents > 0 ? "+" : "";
-  return `${sign}${prefix}${grouped}.${frac}`;
+export function overviewFiltersToRoute(filters: OverviewFilterState): OverviewQueryRoute {
+  return {
+    ...(filters.preset !== "this_month" ? { preset: filters.preset } : {}),
+    ...(filters.preset === "custom" && filters.date_from ? { from: filters.date_from } : {}),
+    ...(filters.preset === "custom" && filters.date_to ? { to: filters.date_to } : {}),
+    ...(filters.record_type !== "expenses" ? { view: filters.record_type } : {}),
+    ...(filters.search.trim() ? { q: filters.search.trim() } : {}),
+    ...(filters.reconcile_status ? { review: filters.reconcile_status as "needs_review" | "reconciled" } : {}),
+    ...(filters.category_id ? { category: filters.category_id } : {}),
+    ...(filters.funding_account_id ? { funding: filters.funding_account_id } : {}),
+    ...(filters.channel_account_id ? { channel: filters.channel_account_id } : {}),
+    ...(filters.settlement_role ? { role: filters.settlement_role } : {}),
+    ...(filters.beneficiary_id ? { beneficiary: filters.beneficiary_id } : {}),
+    ...(filters.detail_status ? { detail: filters.detail_status } : {}),
+    ...(filters.accounting_type ? { accounting: filters.accounting_type } : {}),
+    ...(filters.payer_user_id ? { payer: filters.payer_user_id } : {}),
+    ...(filters.reimbursement_basis !== "submitted_and_reimbursed" ? { basis: filters.reimbursement_basis } : {}),
+    ...(filters.exclude_needs_review ? { exclude_review: true } : {}),
+  };
 }
 
-function formatShare(shareBps: number): string {
-  const whole = Math.floor(shareBps / 100);
-  const tenths = Math.floor((shareBps % 100) / 10);
-  return `${whole}.${tenths}%`;
+function countAdvancedFilters(filters: OverviewFilterState): number {
+  let count = 0;
+  if (filters.preset === "custom") count += 1;
+  if (filters.category_id) count += 1;
+  if (filters.funding_account_id) count += 1;
+  if (filters.channel_account_id) count += 1;
+  if (filters.settlement_role) count += 1;
+  if (filters.beneficiary_id) count += 1;
+  if (filters.detail_status) count += 1;
+  if (filters.payer_user_id) count += 1;
+  if (filters.accounting_type) count += 1;
+  if (filters.reimbursement_basis !== "submitted_and_reimbursed") count += 1;
+  if (filters.exclude_needs_review) count += 1;
+  return count;
 }
 
 function buildQueryParams(filters: OverviewFilterState, includeLedgerOnly: boolean): string {
@@ -483,11 +513,8 @@ function makeSelect(
   const select = node("select");
   select.name = name;
   for (const item of options) {
-    const option = node("option", item.label);
-    option.value = item.value;
-    select.append(option);
+    select.add(new Option(item.label, item.value, false, item.value === currentValue));
   }
-  select.value = currentValue;
   return select;
 }
 
@@ -503,136 +530,108 @@ function detailRow(label: string, value: string): HTMLDivElement {
   return item;
 }
 
-function renderMetricsCards(summary: SpendingSummaryResponse): HTMLElement {
+function renderCoreMetrics(summary: SpendingSummaryResponse, onOpenReviewQueue: () => Promise<void>): HTMLElement {
   const grid = node("section", undefined, "metric-grid");
   const cur = summary.base_currency;
 
-  const dailyCard = node("article", undefined, "panel metric-card metric-primary");
-  const basisCaption =
-    summary.reimbursement_basis === "reimbursed_only" ? "仅已打款口径" : "已提交+已打款口径";
-  dailyCard.append(
-    node("p", `日常净支出（本位币 · ${basisCaption}）`, "metric-label"),
+  const expenseSub: string[] = [`日常 ${summary.daily_item_count} 笔`];
+  if (summary.reimbursement_deduction_base_cents > 0) {
+    expenseSub.push(`报销扣减 ${formatMoney(summary.reimbursement_deduction_base_cents, cur)}`);
+  }
+  if (summary.asset_purchase_net_base_cents > 0) {
+    expenseSub.push(`固定资产单列 ${formatMoney(summary.asset_purchase_net_base_cents, cur)}`);
+  }
+  if (summary.unmatched_refunds_base_cents > 0) {
+    expenseSub.push(`未匹配退款冲减 ${formatMoney(summary.unmatched_refunds_base_cents, cur)}`);
+  }
+
+  const expenseCard = node("article", undefined, "panel metric-card metric-primary");
+  expenseCard.append(
+    node("p", "本期净支出", "metric-label"),
     node("p", formatMoney(summary.daily_expense_net_base_cents, cur), "metric-value"),
-    node(
-      "p",
-      `${summary.daily_item_count} 笔 · 扣退款本金 ${formatMoney(summary.daily_expense_refunded_principal_base_cents, cur)} · 报销扣减 ${formatMoney(summary.reimbursement_deduction_base_cents, cur)}`,
-      "muted detail",
-    ),
+    node("p", expenseSub.join(" · "), "muted detail"),
   );
 
-  const assetCard = node("article", undefined, "panel metric-card");
-  assetCard.append(
-    node("p", "固定资产购置（单列）", "metric-label"),
-    node("p", formatMoney(summary.asset_purchase_net_base_cents, cur), "metric-value"),
-    node("p", `${summary.asset_purchase_count} 笔 · 不混入日常月度支出`, "muted detail"),
+  const incomeSub: string[] = [];
+  if (summary.operating_income_base_cents > 0) {
+    incomeSub.push(`经常与理财 ${formatMoney(summary.operating_income_base_cents, cur)}`);
+  }
+  if (summary.shared_recovery_base_cents > 0) {
+    incomeSub.push(`AA回款 ${formatMoney(summary.shared_recovery_base_cents, cur)}`);
+  }
+  if (summary.fx_gain_loss_base_cents !== 0) {
+    incomeSub.push(`退款汇差 ${formatMoney(summary.fx_gain_loss_base_cents, cur, true)}`);
+  }
+  const incomeCard = node("article", undefined, "panel metric-card");
+  incomeCard.append(
+    node("p", "本期收入", "metric-label"),
+    node("p", formatMoney(summary.total_income_base_cents, cur), "metric-value"),
+    node("p", incomeSub.length ? incomeSub.join(" · ") : "不含内部互转与商户退款", "muted detail"),
   );
 
-  const fxTone =
-    summary.fx_gain_loss_base_cents > 0
+  const balanceTone =
+    summary.net_balance_base_cents > 0
       ? "metric-value tone-gain"
-      : summary.fx_gain_loss_base_cents < 0
+      : summary.net_balance_base_cents < 0
         ? "metric-value tone-loss"
         : "metric-value";
-  const fxCard = node("article", undefined, "panel metric-card");
-  fxCard.append(
-    node("p", "退款汇差（单列）", "metric-label"),
-    node("p", formatMoney(summary.fx_gain_loss_base_cents, cur, true), fxTone),
-    node(
-      "p",
-      `${summary.refund_count} 笔退款 · 正为汇兑收益，负为汇兑损失`,
-      "muted detail",
-    ),
+  const balanceCard = node("article", undefined, "panel metric-card");
+  balanceCard.append(
+    node("p", "收支结余", "metric-label"),
+    node("p", formatMoney(summary.net_balance_base_cents, cur, true), balanceTone),
+    node("p", `总支出口径 ${formatMoney(summary.total_net_expense_base_cents, cur)}`, "muted detail"),
   );
 
+  const totalPending = summary.needs_review_count + summary.income_needs_review_count;
   const reviewCard = node(
     "article",
     undefined,
-    summary.needs_review_count > 0 ? "panel metric-card metric-warn" : "panel metric-card",
+    totalPending > 0 ? "panel metric-card metric-warn" : "panel metric-card",
   );
   reviewCard.append(
-    node("p", "待核对明细", "metric-label"),
-    node("p", formatMoney(summary.needs_review_net_base_cents, cur), "metric-value"),
+    node("p", "待核对记录", "metric-label"),
+    node("p", `${totalPending} 笔`, "metric-value"),
     node(
       "p",
-      summary.needs_review_count > 0
-        ? `${summary.needs_review_count} 笔 · ${summary.exclude_needs_review ? "已从汇总排除" : "已纳入汇总统计"}`
-        : "当前筛选范围内无待核对记录",
+      totalPending > 0
+        ? `待核消费 ${formatMoney(summary.needs_review_net_base_cents, cur)}${summary.exclude_needs_review ? "（已排除统计）" : "（已计入统计）"}`
+        : "当前筛选范围内均已核清",
       "muted detail",
     ),
   );
+  if (totalPending > 0) {
+    const jump = node("button", "去处理", "ghost-btn");
+    jump.type = "button";
+    jump.addEventListener("click", () => void onOpenReviewQueue());
+    reviewCard.append(jump);
+  }
 
-  grid.append(
-    dailyCard,
-    assetCard,
-    metricCard("明细净支出", formatMoney(summary.total_all_items_net_base_cents, cur)),
-    metricCard("未匹配退款冲减", formatMoney(-summary.unmatched_refunds_base_cents, cur, true)),
-    metricCard("区间总净支出", formatMoney(summary.total_net_expense_base_cents, cur, true)),
-    fxCard,
-    reviewCard,
-  );
+  grid.append(expenseCard, incomeCard, balanceCard, reviewCard);
   return grid;
 }
 
-function renderNeedsReviewBanner(
-  summary: SpendingSummaryResponse,
-  filters: OverviewFilterState,
-  onQuickReview: () => void,
-  onOpenReviewQueue?: () => Promise<void>,
-): HTMLElement | null {
-  if (summary.needs_review_count === 0) return null;
-  const banner = node("section", undefined, "review-banner");
-  const textBox = node("div");
-  const stateHint = summary.exclude_needs_review ? "已从当前统计排除" : "已默认纳入统计（不丢单）";
-  textBox.append(
-    node(
-      "strong",
-      `待核对提醒：存在 ${summary.needs_review_count} 笔待核对明细，净额 ${formatMoney(summary.needs_review_net_base_cents, summary.base_currency)}`,
-    ),
-    node("span", `${stateHint}，可前往待核对队列集中修正或就地筛选。`, "detail muted"),
-  );
-  const actions = node("div", undefined, "actions");
-  if (onOpenReviewQueue) {
-    const queueBtn = node("button", "前往待核对队列", "primary");
-    queueBtn.type = "button";
-    queueBtn.addEventListener("click", () => void onOpenReviewQueue());
-    actions.append(queueBtn);
-  }
-  const btn = node(
-    "button",
-    filters.reconcile_status === "needs_review" ? "查看全部状态流水" : "仅看待核对流水",
-    !onOpenReviewQueue && filters.reconcile_status !== "needs_review" ? "primary" : "",
-  );
-  btn.type = "button";
-  btn.addEventListener("click", onQuickReview);
-  actions.append(btn);
-  banner.append(textBox, actions);
-  return banner;
-}
-
-function renderCategoryAndTypePanel(summary: SpendingSummaryResponse): HTMLElement {
+function renderCategoryPanel(summary: SpendingSummaryResponse): HTMLElement {
   const panel = node("section", undefined, "panel");
-  panel.append(node("h2", "分类汇总与消费口径"));
+  panel.append(node("h2", "支出分类"));
   const cur = summary.base_currency;
 
-  const typeBar = node("div", undefined, "type-chips");
-  for (const row of summary.by_accounting_type) {
-    const chip = node("div", undefined, row.included_in_daily_total ? "type-chip" : "type-chip chip-muted");
-    const chipDetails = [`${row.item_count} 笔`];
-    if (row.reimbursement_deduction_base_cents > 0) {
-      chipDetails.push(`报销扣减 ${formatMoney(row.reimbursement_deduction_base_cents, cur)}`);
+  const nonZeroTypes = summary.by_accounting_type.filter((row) => row.item_count > 0);
+  if (nonZeroTypes.length > 1) {
+    const typeBar = node("div", undefined, "type-chips");
+    for (const row of nonZeroTypes) {
+      const chip = node("div", undefined, row.included_in_daily_total ? "type-chip" : "type-chip chip-muted");
+      chip.append(
+        node("span", ACCOUNTING_TYPE_LABEL[row.accounting_type], "chip-title"),
+        node("strong", formatMoney(row.net_base_cents, cur)),
+        node("span", `${row.item_count} 笔${row.included_in_daily_total ? "" : " · 单列"}`, "muted detail"),
+      );
+      typeBar.append(chip);
     }
-    if (!row.included_in_daily_total) chipDetails.push("单列");
-    chip.append(
-      node("span", ACCOUNTING_TYPE_LABEL[row.accounting_type], "chip-title"),
-      node("strong", formatMoney(row.net_base_cents, cur)),
-      node("span", chipDetails.join(" · "), "muted detail"),
-    );
-    typeBar.append(chip);
+    panel.append(typeBar);
   }
-  panel.append(typeBar);
 
   if (summary.by_category.length === 0) {
-    panel.append(node("p", "当前筛选条件下暂无分类支出记录。", "muted empty-hint"));
+    panel.append(node("p", "当前筛选条件下暂无支出分类数据。", "muted empty-hint"));
     return panel;
   }
 
@@ -656,7 +655,7 @@ function renderCategoryAndTypePanel(summary: SpendingSummaryResponse): HTMLEleme
         subList.append(
           node(
             "span",
-            `${child.category_name} ${formatMoney(child.net_base_cents, cur)} (${formatShare(child.share_bps)})`,
+            `${child.category_name} ${formatMoney(child.net_base_cents, cur)}`,
             "sub-chip",
           ),
         );
@@ -669,7 +668,7 @@ function renderCategoryAndTypePanel(summary: SpendingSummaryResponse): HTMLEleme
   return panel;
 }
 
-function renderCardsAndDimensionsPanel(
+function renderSideSummaryPanel(
   summary: SpendingSummaryResponse,
   isHousehold: boolean,
 ): HTMLElement {
@@ -679,8 +678,8 @@ function renderCardsAndDimensionsPanel(
   if (summary.credit_card_cycles.length > 0) {
     const ccPanel = node("section", undefined, "panel");
     ccPanel.append(
-      node("h2", "信用卡当期账单消费"),
-      node("p", `按空间时区基准日 ${summary.as_of_on} 推算当前账单周期`, "muted detail"),
+      node("h2", "信用卡本期账单"),
+      node("p", `截至 ${summary.as_of_on}`, "muted detail"),
     );
     const list = node("ul", undefined, "cycle-list");
     for (const card of summary.credit_card_cycles) {
@@ -690,22 +689,13 @@ function renderCardsAndDimensionsPanel(
         node("strong", card.account_name),
         node("strong", formatMoney(card.net_base_cents, cur), "bar-amount"),
       );
-      const windowText = `周期 ${card.cycle_start_on} ~ ${card.cycle_end_on}（账单日 ${card.billing_day} 号${card.due_on ? ` · 还款日 ${card.due_on}` : ""}）`;
-      const detailParts = [
-        `消费总额 ${formatMoney(card.gross_base_cents, cur)}`,
-        `退款本金 ${formatMoney(card.refunded_principal_base_cents, cur)}`,
-        `${card.item_count} 笔`,
-      ];
-      if (card.asset_purchase_net_base_cents > 0) {
-        detailParts.push(`含资产 ${formatMoney(card.asset_purchase_net_base_cents, cur)}`);
-      }
-      if (card.needs_review_count > 0) {
-        detailParts.push(`${card.needs_review_count} 笔待核对`);
-      }
       li.append(
         top,
-        node("span", windowText, "muted detail"),
-        node("span", detailParts.join(" · "), "muted detail"),
+        node(
+          "span",
+          `${card.cycle_start_on} ~ ${card.cycle_end_on}${card.due_on ? ` · 还款日 ${card.due_on}` : ""} · ${card.item_count} 笔`,
+          "muted detail",
+        ),
       );
       list.append(li);
     }
@@ -714,12 +704,9 @@ function renderCardsAndDimensionsPanel(
   }
 
   const dimPanel = node("section", undefined, "panel");
-  dimPanel.append(node("h2", "账户、渠道与付款人"));
+  dimPanel.append(node("h2", "账户与渠道"));
 
-  const renderDimGroup = (
-    title: string,
-    rows: Array<{ name: string; net: number; assetNet: number; count: number; assetCount: number }>,
-  ) => {
+  const renderDimGroup = (title: string, rows: Array<{ name: string; net: number; assetNet: number }>) => {
     const group = node("div", undefined, "dim-group");
     group.append(node("h3", title));
     if (rows.length === 0) {
@@ -728,13 +715,9 @@ function renderCardsAndDimensionsPanel(
       const ul = node("ul", undefined, "dim-list");
       for (const row of rows) {
         const li = node("li");
-        const left = node("span", row.name);
-        const amountParts = [formatMoney(row.net, cur)];
-        if (row.assetNet > 0) {
-          amountParts.push(`资产 ${formatMoney(row.assetNet, cur)}`);
-        }
-        const right = node("span", amountParts.join(" · "), "bar-amount");
-        li.append(left, right);
+        const parts = [formatMoney(row.net, cur)];
+        if (row.assetNet > 0) parts.push(`含资产 ${formatMoney(row.assetNet, cur)}`);
+        li.append(node("span", row.name), node("span", parts.join(" · "), "bar-amount"));
         ul.append(li);
       }
       group.append(ul);
@@ -749,8 +732,6 @@ function renderCardsAndDimensionsPanel(
         name: row.funding_account_name,
         net: row.net_base_cents,
         assetNet: row.asset_purchase_net_base_cents,
-        count: row.item_count,
-        assetCount: row.asset_purchase_count,
       })),
     ),
     renderDimGroup(
@@ -759,8 +740,6 @@ function renderCardsAndDimensionsPanel(
         name: row.channel_account_name ?? "直连 / 无渠道",
         net: row.net_base_cents,
         assetNet: row.asset_purchase_net_base_cents,
-        count: row.item_count,
-        assetCount: row.asset_purchase_count,
       })),
     ),
   );
@@ -770,14 +749,28 @@ function renderCardsAndDimensionsPanel(
       renderDimGroup(
         "付款人",
         summary.by_payer.map((row) => ({
-          name: row.payer_display_name ?? "未指定付款人",
+          name: row.payer_display_name ?? "未指定",
           net: row.net_base_cents,
           assetNet: row.asset_purchase_net_base_cents,
-          count: row.item_count,
-          assetCount: row.asset_purchase_count,
         })),
       ),
     );
+  }
+
+  if (summary.income_by_category.length > 0) {
+    const incGroup = node("div", undefined, "dim-group");
+    incGroup.append(node("h3", "收入分类"));
+    const ul = node("ul", undefined, "dim-list");
+    for (const cat of summary.income_by_category) {
+      const li = node("li");
+      li.append(
+        node("span", `${cat.category_name}（${cat.income_count} 笔）`),
+        node("span", `${formatMoney(cat.income_base_cents, cur)} · ${formatShare(cat.share_bps)}`, "bar-amount"),
+      );
+      ul.append(li);
+    }
+    incGroup.append(ul);
+    dimPanel.append(incGroup);
   }
 
   column.append(dimPanel);
@@ -795,14 +788,12 @@ function renderLedgerList(
 ): HTMLElement {
   const panel = node("section", undefined, "panel");
   const head = node("div", undefined, "bar-header");
-  head.append(
-    node("h2", "消费明细"),
-    node("span", `共 ${ledger.total_count} 条明细`, "muted detail"),
-  );
+  head.append(node("h2", "消费明细"), node("span", `共 ${ledger.total_count} 笔`, "muted detail"));
   panel.append(head);
 
   if (ledger.items.length === 0) {
-    panel.append(node("p", "当前筛选条件下没有匹配的收支明细。", "muted empty-hint"));
+    panel.append(node("p", "当前筛选条件下没有消费记录。", "muted empty-hint"));
+    return panel;
   }
 
   const list = node("div", undefined, "ledger-list");
@@ -812,64 +803,33 @@ function renderLedgerList(
 
     const mainCol = node("div", undefined, "ledger-row-main");
     const titleLine = node("div", undefined, "ledger-title-line");
-    titleLine.append(
-      node("span", item.paid_on, "date-pill"),
-      node("strong", item.title),
-    );
+    titleLine.append(node("span", item.paid_on, "date-pill"), node("strong", item.title));
     if (item.merchant_name && item.merchant_name !== item.title) {
-      titleLine.append(node("span", `@ ${item.merchant_name}`, "muted"));
+      titleLine.append(node("span", item.merchant_name, "muted"));
     }
 
-    const metaLine = node("div", undefined, "ledger-meta-line");
+    const badges = selectHighSignalRowBadges(item);
+    for (const b of badges) {
+      titleLine.append(node("span", b.text, b.className));
+    }
+
     const categoryPath = item.parent_category_name
       ? `${item.parent_category_name} / ${item.category_name}`
       : item.category_name;
     const fundingCount = item.payment_legs?.filter((leg) => leg.leg_type === "funding_account").length ?? 0;
-    const fundingName = item.funding_account_name ?? (fundingCount > 0 ? "多资金腿"
-      : item.payment.amount_cents === 0 ? "零自费" : "待补账户");
-    const payPath = `${item.channel_account_name ?? "直连"} → ${fundingName}`;
+    const fundingName =
+      item.funding_account_name ??
+      (fundingCount > 0 ? "多账户组合" : item.payment.amount_cents === 0 ? "零自费" : "待补账户");
+    const payPath = item.channel_account_name ? `${item.channel_account_name} → ${fundingName}` : fundingName;
     const metaParts = [categoryPath, payPath];
-    if (item.beneficiary_id) metaParts.push(`消费人 / 受益人：${beneficiaryNames.get(item.beneficiary_id) ?? "未命名受益人"}`);
+    if (item.beneficiary_id) {
+      metaParts.push(beneficiaryNames.get(item.beneficiary_id) ?? "消费人");
+    }
     if (isHousehold && item.payer_display_name) {
-      metaParts.push(`付款人：${item.payer_display_name}`);
-    }
-    metaLine.append(node("span", metaParts.join(" · "), "muted detail"));
-
-    const badges = node("div", undefined, "badge-row");
-    badges.append(
-      node(
-        "span",
-        ACCOUNTING_TYPE_LABEL[item.accounting_type],
-        item.accounting_type === "asset_purchase" ? "badge badge-asset" : "badge",
-      ),
-    );
-    if (item.reconcile_status === "needs_review") {
-      badges.append(node("span", "待核对", "badge badge-warn"));
-    }
-    badges.append(node("span", SETTLEMENT_ROLE_LABELS[item.settlement_role ?? "self"], "badge badge-info"));
-    if (item.detail_status === "summary_only") badges.append(node("span", "占位摘要", "badge badge-warn"));
-    if (item.promo_unsplit) badges.append(node("span", "优惠未拆分", "badge badge-warn"));
-    for (const leg of item.payment_legs ?? []) {
-      const parts = [PAYMENT_LEG_LABELS[leg.leg_type]];
-      if (leg.funding_account_id) parts.push(accountNames.get(leg.funding_account_id) ?? "未命名账户");
-      if (leg.label) parts.push(leg.label);
-      parts.push(formatMoney(leg.amount_cents, item.payment.currency));
-      badges.append(node("span", parts.join(" · "), "badge"));
-    }
-    if (item.is_estimated) {
-      badges.append(node("span", "估算明细", "badge badge-warn"));
-    }
-    if (item.allocation_frozen) {
-      badges.append(node("span", "分摊已冻结", "badge"));
-    }
-    if (item.payment.order_count > 1) {
-      badges.append(node("span", `合并支付 ×${item.payment.order_count} 订单`, "badge badge-info"));
-    }
-    if (item.refunds.length > 0) {
-      badges.append(node("span", `已退款 ${item.refunds.length} 笔`, "badge badge-info"));
+      metaParts.push(`付款：${item.payer_display_name}`);
     }
 
-    mainCol.append(titleLine, metaLine, badges);
+    mainCol.append(titleLine, node("span", metaParts.join(" · "), "muted detail"));
 
     const amountCol = node("div", undefined, "ledger-row-amount");
     amountCol.append(node("strong", formatMoney(item.net_base_cents, item.base_currency)));
@@ -879,111 +839,105 @@ function renderLedgerList(
       );
     }
     if (item.refunded_principal_base_cents > 0 || item.reimbursement_deduction_base_cents > 0) {
-      const subParts = [`原分摊 ${formatMoney(item.allocated_base_cents, item.base_currency)}`];
+      const subParts = [`原额 ${formatMoney(item.allocated_base_cents, item.base_currency)}`];
       if (item.refunded_principal_base_cents > 0) {
-        subParts.push(`退本金 ${formatMoney(item.refunded_principal_base_cents, item.base_currency)}`);
+        subParts.push(`退 ${formatMoney(item.refunded_principal_base_cents, item.base_currency)}`);
       }
       if (item.reimbursement_deduction_base_cents > 0) {
-        subParts.push(`报销扣减 ${formatMoney(item.reimbursement_deduction_base_cents, item.base_currency)}`);
+        subParts.push(`报销 ${formatMoney(item.reimbursement_deduction_base_cents, item.base_currency)}`);
       }
       amountCol.append(node("span", subParts.join(" · "), "muted detail"));
     }
 
     summaryEl.append(mainCol, amountCol);
 
+    // Flattened expanded detail body (hairline sections, zero nested boxes!)
     const body = node("div", undefined, "ledger-detail-body");
     const grid = node("div", undefined, "detail-grid");
 
-    const itemCard = node("div", undefined, "detail-box");
-    itemCard.append(
-      node("h3", "明细与分摊拆解"),
-      detailRow("数量", String(item.quantity)),
+    const itemSection = node("div", undefined, "detail-section");
+    itemSection.append(
+      node("h3", "金额拆解"),
+      detailRow("消费口径", ACCOUNTING_TYPE_LABEL[item.accounting_type]),
+      detailRow("付款角色", SETTLEMENT_ROLE_LABELS[item.settlement_role ?? "self"]),
       detailRow("原币毛额", formatMoney(item.gross_order_cents, item.order_currency)),
-      detailRow("订单分摊折扣", formatMoney(item.allocated_discount_cents, item.order_currency)),
-      detailRow("订单分摊运费", formatMoney(item.allocated_shipping_cents, item.order_currency)),
-      detailRow("订单原币分摊", formatMoney(item.allocated_order_cents, item.order_currency)),
-      detailRow("支付币分摊", formatMoney(item.allocated_payment_cents, item.payment_currency)),
+      ...(item.allocated_discount_cents > 0
+        ? [detailRow("分摊折扣", `-${formatMoney(item.allocated_discount_cents, item.order_currency)}`)]
+        : []),
+      ...(item.allocated_shipping_cents > 0
+        ? [detailRow("分摊运费", formatMoney(item.allocated_shipping_cents, item.order_currency))]
+        : []),
       detailRow("本位币分摊", formatMoney(item.allocated_base_cents, item.base_currency)),
-      detailRow("累计退款本金", formatMoney(item.refunded_principal_base_cents, item.base_currency)),
-      detailRow("有效报销扣减", formatMoney(item.reimbursement_deduction_base_cents, item.base_currency)),
-      detailRow("净支出（本位币）", formatMoney(item.net_base_cents, item.base_currency)),
+      ...(item.refunded_principal_base_cents > 0
+        ? [detailRow("累计退款本金", formatMoney(item.refunded_principal_base_cents, item.base_currency))]
+        : []),
+      ...(item.reimbursement_deduction_base_cents > 0
+        ? [detailRow("报销扣减", formatMoney(item.reimbursement_deduction_base_cents, item.base_currency))]
+        : []),
+      detailRow("净支出", formatMoney(item.net_base_cents, item.base_currency)),
+      ...(item.note ? [detailRow("备注", item.note)] : []),
     );
-    if (item.note) itemCard.append(detailRow("明细备注", item.note));
 
-    const payCard = node("div", undefined, "detail-box");
+    const paySection = node("div", undefined, "detail-section");
     const fxInfo =
       item.payment.fx_rate_num !== null && item.payment.fx_rate_den !== null
         ? `${FX_SOURCE_LABEL[item.payment.fx_source]} (${item.payment.fx_rate_num}/${item.payment.fx_rate_den})`
         : FX_SOURCE_LABEL[item.payment.fx_source];
-    payCard.append(
-      node("h3", "所属订单与合并支付"),
+    paySection.append(
+      node("h3", "订单与支付"),
       detailRow("商户", item.order.merchant_name),
-      detailRow("下单日期", item.order.ordered_on),
-      detailRow("支付日期", item.payment.paid_on),
-      detailRow("支付实付", formatMoney(item.payment.amount_cents, item.payment.currency)),
-      detailRow("本位币实结", formatMoney(item.payment.base_amount_cents, item.base_currency)),
-      detailRow("汇率折算方式", fxInfo),
-      detailRow("同支付订单数", `${item.payment.order_count} 笔`),
+      detailRow("支付 / 下单日", `${item.payment.paid_on} / ${item.order.ordered_on}`),
+      detailRow("实付金额", formatMoney(item.payment.amount_cents, item.payment.currency)),
+      ...(item.payment.currency !== item.base_currency
+        ? [
+            detailRow("本位币实结", formatMoney(item.payment.base_amount_cents, item.base_currency)),
+            detailRow("汇率来源", fxInfo),
+          ]
+        : []),
+      ...(item.payment.order_count > 1 ? [detailRow("同支付订单", `${item.payment.order_count} 笔`)] : []),
+      ...(item.payment.external_payment_no ? [detailRow("支付单号", item.payment.external_payment_no)] : []),
+      ...(item.order.external_order_no ? [detailRow("订单号", item.order.external_order_no)] : []),
+      ...(item.payment.reconcile_note ? [detailRow("核对说明", item.payment.reconcile_note)] : []),
     );
-    if (item.payment.platform_discount_cents > 0) {
-      payCard.append(
-        detailRow("平台立减", formatMoney(item.payment.platform_discount_cents, item.payment.currency)),
-      );
-    }
-    if (item.payment.platform_fee_cents > 0) {
-      payCard.append(
-        detailRow("平台手续费", formatMoney(item.payment.platform_fee_cents, item.payment.currency)),
-      );
-    }
-    if (item.payment.external_payment_no) {
-      payCard.append(detailRow("外部支付单号", item.payment.external_payment_no));
-    }
-    if (item.order.external_order_no) {
-      payCard.append(detailRow("外部订单号", item.order.external_order_no));
-    }
-    if (item.payment.reconcile_note) {
-      payCard.append(detailRow("核对说明", item.payment.reconcile_note));
+
+    if (item.payment_legs && item.payment_legs.length > 0) {
+      const legText = item.payment_legs
+        .map((leg) => {
+          const who = leg.funding_account_id
+            ? accountNames.get(leg.funding_account_id) ?? "资金账户"
+            : leg.label || PAYMENT_LEG_LABELS[leg.leg_type];
+          return `${who} ${formatMoney(leg.amount_cents, item.payment.currency)}`;
+        })
+        .join(" + ");
+      paySection.append(detailRow("资金组成", legText));
     }
 
-    grid.append(itemCard, payCard);
+    grid.append(itemSection, paySection);
     body.append(grid);
 
-    const refundBox = node("div", undefined, "detail-box refund-box");
-    refundBox.append(node("h3", `关联退款记录（${item.refunds.length}）`));
-    if (item.refunds.length === 0) {
-      refundBox.append(node("p", "暂无关联退款记录。", "muted detail"));
-    } else {
+    if (item.refunds.length > 0) {
+      const refundSection = node("div", undefined, "detail-section");
+      refundSection.append(node("h3", `退款记录（${item.refunds.length}）`));
       const rList = node("ul", undefined, "refund-list");
       for (const refund of item.refunds) {
         const li = node("li");
         const rMain = node(
           "span",
-          `${refund.refunded_on} · 退原币 ${formatMoney(refund.amount_cents, refund.currency)} · 扣本金 ${formatMoney(refund.principal_base_cents, item.base_currency)} · 实退 ${formatMoney(refund.base_amount_cents, item.base_currency)}`,
+          `${refund.refunded_on} · 退 ${formatMoney(refund.amount_cents, refund.currency)}（实退 ${formatMoney(refund.base_amount_cents, item.base_currency)}）`,
         );
         const fxLabel = node(
           "span",
-          `汇差 ${formatMoney(refund.fx_gain_loss_base_cents, item.base_currency, true)}`,
-          refund.fx_gain_loss_base_cents > 0
-            ? "tone-gain"
-            : refund.fx_gain_loss_base_cents < 0
-              ? "tone-loss"
-              : "muted",
+          refund.fx_gain_loss_base_cents !== 0
+            ? `汇差 ${formatMoney(refund.fx_gain_loss_base_cents, item.base_currency, true)}`
+            : "",
+          refund.fx_gain_loss_base_cents > 0 ? "tone-gain" : refund.fx_gain_loss_base_cents < 0 ? "tone-loss" : "muted",
         );
         li.append(rMain, fxLabel);
-        if (refund.external_refund_no || refund.note) {
-          const extra = [
-            refund.external_refund_no ? `单号 ${refund.external_refund_no}` : "",
-            refund.note ?? "",
-          ]
-            .filter(Boolean)
-            .join(" · ");
-          li.append(node("span", extra, "muted detail"));
-        }
         rList.append(li);
       }
-      refundBox.append(rList);
+      refundSection.append(rList);
+      body.append(refundSection);
     }
-    body.append(refundBox);
 
     const attachmentsSection = createAttachmentSection({
       spaceId,
@@ -997,9 +951,7 @@ function renderLedgerList(
     });
     body.append(attachmentsSection.element);
     details.addEventListener("toggle", () => {
-      if (details.open) {
-        void attachmentsSection.ensureLoaded();
-      }
+      if (details.open) void attachmentsSection.ensureLoaded();
     });
 
     details.append(summaryEl, body);
@@ -1012,7 +964,10 @@ function renderLedgerList(
 }
 
 function appendLedgerPager(
-  panel: HTMLElement, ledger: QueryLedgerResponse, rowCount: number, onPageChange: (offset: number) => void,
+  panel: HTMLElement,
+  ledger: QueryLedgerResponse,
+  rowCount: number,
+  onPageChange: (offset: number) => void,
 ) {
   if (ledger.total_count > ledger.limit || ledger.offset > 0) {
     const pager = node("div", undefined, "pager");
@@ -1028,83 +983,11 @@ function appendLedgerPager(
     nextBtn.disabled = !ledger.has_more;
     nextBtn.addEventListener("click", () => onPageChange(ledger.offset + ledger.limit));
 
-    pager.append(
-      node("span", `显示第 ${from}–${to} 条，共 ${ledger.total_count} 条`, "muted detail"),
-      (() => {
-        const btns = node("div", undefined, "actions");
-        btns.append(prevBtn, nextBtn);
-        return btns;
-      })(),
-    );
+    const btns = node("div", undefined, "actions");
+    btns.append(prevBtn, nextBtn);
+    pager.append(node("span", `第 ${from}–${to} 条，共 ${ledger.total_count} 条`, "muted detail"), btns);
     panel.append(pager);
   }
-}
-
-function metricCard(label: string, value: string) {
-  const card = node("article", undefined, "panel metric-card");
-  card.append(node("p", label, "metric-label"), node("p", value, "metric-value"));
-  return card;
-}
-
-function renderIncomeSummary(summary: SpendingSummaryResponse) {
-  const currency = summary.base_currency;
-  const panel = node("section", undefined, "panel");
-  panel.append(node("h2", "收入与收支结余"));
-  const kpis = node("div", undefined, "metric-grid");
-  kpis.append(
-    metricCard("总收入", formatMoney(summary.total_income_base_cents, currency)),
-    metricCard("收支结余", formatMoney(summary.net_balance_base_cents, currency, true)),
-    metricCard("经营性收入合计（经常性收入与理财收益）", formatMoney(summary.operating_income_base_cents, currency)),
-  );
-  panel.append(kpis);
-  const types = node("div", undefined, "detail-box");
-  for (const type of Object.keys(INCOME_TYPE_LABELS) as Array<keyof typeof INCOME_TYPE_LABELS>) {
-    types.append(detailRow(INCOME_TYPE_LABELS[type], formatMoney(summary[`${type}_base_cents`], currency)));
-  }
-  panel.append(types);
-  if (summary.income_needs_review_count > 0) {
-    panel.append(node("p", `待核对收入 ${summary.income_needs_review_count} 笔 · ${formatMoney(summary.income_needs_review_base_cents, currency)} · ${summary.exclude_needs_review ? "已排除" : "已纳入汇总"}`, "review-block-hint"));
-  }
-
-  const categories = node("ul", undefined, "refund-list");
-  function categoryRow(category: IncomeCategorySummary, child = false) {
-    const row = node("li");
-    row.append(
-      node("span", `${child ? "└ " : ""}${category.category_name} · ${category.income_count} 笔`),
-      node("span", `${formatShare(category.share_bps)} · ${formatMoney(category.income_base_cents, currency)}`),
-    );
-    return row;
-  }
-  for (const category of summary.income_by_category) {
-    categories.append(categoryRow(category));
-    for (const child of category.children ?? []) categories.append(categoryRow(child, true));
-  }
-  if (!categories.childElementCount) categories.append(node("li", "当前区间无收入分类数据。", "muted"));
-  panel.append(node("h3", "收入分类占比"), categories);
-  return panel;
-}
-
-function renderExpenseGroups(summary: SpendingSummaryResponse, beneficiaryNames: ReadonlyMap<string, string>) {
-  const panel = node("section", undefined, "panel");
-  panel.append(node("h2", "支出分组"));
-  const grid = node("div", undefined, "detail-grid");
-  function groupList<T extends ExpenseGroup>(heading: string, rows: T[], label: (row: T) => string) {
-    const column = node("div", undefined, "detail-box");
-    column.append(node("h3", heading));
-    for (const row of rows) {
-      column.append(detailRow(`${label(row)} · ${row.item_count} 笔`,
-        formatMoney(row.net_base_cents, summary.base_currency)));
-    }
-    if (!rows.length) column.append(node("p", "暂无数据。", "muted"));
-    return column;
-  }
-  grid.append(
-    groupList("按付款角色", summary.by_settlement_role, (row) => SETTLEMENT_ROLE_LABELS[row.settlement_role]),
-    groupList("按消费人 / 受益人", summary.by_beneficiary, (row) =>
-      row.beneficiary_id ? beneficiaryNames.get(row.beneficiary_id) ?? "未命名受益人" : "未指定"),
-  );
-  panel.append(grid);
-  return panel;
 }
 
 function renderReceipts(
@@ -1112,25 +995,37 @@ function renderReceipts(
   view: Exclude<RecordType, "expenses">,
   accountNames: ReadonlyMap<string, string>,
   beneficiaryNames: ReadonlyMap<string, string>,
-  onOpenReview: OverviewUiDeps["onOpenReviewQueue"],
+  onOpenReview: () => Promise<void>,
   onPageChange: (offset: number) => void,
 ) {
   const panel = node("section", undefined, "panel");
-  panel.append(node("h2", RECORD_TYPE_LABELS[view]));
-  const list = node("div", undefined, "ledger-list");
+  const head = node("div", undefined, "bar-header");
+  head.append(node("h2", RECORD_TYPE_LABELS[view]), node("span", `共 ${ledger.total_count} 笔`, "muted detail"));
+  panel.append(head);
 
-  function receiptCard(date: string, title: string, state: string, needsReview: boolean,
-    amount: string, meta: string[], baseAmount?: string) {
+  const list = node("div", undefined, "ledger-list");
+  function receiptCard(
+    date: string,
+    title: string,
+    state: string,
+    needsReview: boolean,
+    amount: string,
+    meta: string[],
+    baseAmount?: string,
+  ) {
     const card = node("article", undefined, "review-card");
     const top = node("div", undefined, "ledger-row");
     const main = node("div", undefined, "ledger-row-main");
     const titleLine = node("div", undefined, "ledger-title-line");
-    titleLine.append(node("span", date, "date-pill"), node("strong", title),
-      node("span", state, needsReview ? "badge badge-warn" : "badge"));
+    titleLine.append(
+      node("span", date, "date-pill"),
+      node("strong", title),
+      node("span", state, needsReview ? "badge badge-warn" : "badge badge-gain"),
+    );
     main.append(titleLine, node("p", meta.join(" · "), "muted detail"));
     const amounts = node("div", undefined, "ledger-row-amount");
     amounts.append(node("strong", amount));
-    if (baseAmount) amounts.append(node("span", `本位币 ${baseAmount}`, "muted detail"));
+    if (baseAmount) amounts.append(node("span", `折合 ${baseAmount}`, "muted detail"));
     top.append(main, amounts);
     card.append(top);
     return card;
@@ -1141,33 +1036,49 @@ function renderReceipts(
       const needsReview = income.reconcile_status === "needs_review";
       const category = [income.parent_category_name, income.category_name].filter(Boolean).join(" / ");
       const account = income.destination_account_id
-        ? accountNames.get(income.destination_account_id) ?? "未命名账户" : "待补账户";
-      const beneficiary = income.beneficiary_id
-        ? beneficiaryNames.get(income.beneficiary_id) ?? "未命名受益人" : "未指定";
-      list.append(receiptCard(income.received_on, income.title, needsReview ? "待核对" : "已核对",
-        needsReview, formatMoney(income.amount_cents, income.currency),
-        [INCOME_TYPE_LABELS[income.income_type], category, `对方：${income.counterparty_name}`,
-          `入账：${account}`, `受益人：${beneficiary}`],
-        income.currency !== ledger.base_currency ? formatMoney(income.base_amount_cents, ledger.base_currency) : undefined));
+        ? accountNames.get(income.destination_account_id) ?? "资金账户"
+        : "待补账户";
+      const meta = [INCOME_TYPE_LABELS[income.income_type], category, `来源：${income.counterparty_name}`, `入账：${account}`];
+      if (income.beneficiary_id) {
+        meta.push(beneficiaryNames.get(income.beneficiary_id) ?? "受益人");
+      }
+      list.append(
+        receiptCard(
+          income.received_on,
+          income.title,
+          needsReview ? "待核对" : "已核对",
+          needsReview,
+          formatMoney(income.amount_cents, income.currency),
+          meta,
+          income.currency !== ledger.base_currency
+            ? formatMoney(income.base_amount_cents, ledger.base_currency)
+            : undefined,
+        ),
+      );
     }
   } else {
     for (const refund of ledger.orphan_refunds ?? []) {
       const status = refundStatusLabel(refund);
       const needsReview = refund.reconcile_status === "needs_review";
-      const meta = [`规范化原单号：${refund.original_external_order_no ?? "未提供"}`];
+      const meta: string[] = [];
+      if (refund.original_external_order_no) meta.push(`原单号：${refund.original_external_order_no}`);
       if (refund.external_refund_no) meta.push(`退款单号：${refund.external_refund_no}`);
-      if (refund.candidate_order_item_id) {
-        meta.push(`候选明细：${refund.candidate_title ?? refund.candidate_order_item_id}`);
-        if (refund.candidate_merchant_name) meta.push(refund.candidate_merchant_name);
-        if (refund.candidate_currency && refund.candidate_allocated_order_cents !== null) {
-          meta.push(formatMoney(refund.candidate_allocated_order_cents, refund.candidate_currency));
-        }
+      if (refund.candidate_title) {
+        meta.push(`候选原单：${refund.candidate_title}`);
       }
-      const card = receiptCard(refund.refunded_on, refund.counterparty_name ?? "对方未提供", status, needsReview,
-        formatMoney(refund.amount_cents, refund.currency), meta,
-        refund.currency !== ledger.base_currency ? formatMoney(refund.base_amount_cents, ledger.base_currency) : undefined);
-      if (needsReview && onOpenReview) {
-        const jump = node("button", "前往待核对处理");
+      const card = receiptCard(
+        refund.refunded_on,
+        refund.counterparty_name ?? "未填写商户",
+        status,
+        needsReview,
+        formatMoney(refund.amount_cents, refund.currency),
+        meta.length ? meta : ["尚未关联原消费明细"],
+        refund.currency !== ledger.base_currency
+          ? formatMoney(refund.base_amount_cents, ledger.base_currency)
+          : undefined,
+      );
+      if (needsReview) {
+        const jump = node("button", "去待核对关联");
         jump.type = "button";
         jump.addEventListener("click", () => void onOpenReview());
         card.append(jump);
@@ -1175,165 +1086,64 @@ function renderReceipts(
       list.append(card);
     }
   }
-  if (!list.childElementCount) list.append(node("p", "当前筛选条件下没有匹配的流水。", "muted empty-hint"));
+
+  if (!list.childElementCount) {
+    list.append(node("p", "当前筛选条件下暂无记录。", "muted empty-hint"));
+  }
   panel.append(list);
-  appendLedgerPager(panel, ledger,
-    view === "incomes" ? ledger.incomes?.length ?? 0 : ledger.orphan_refunds?.length ?? 0, onPageChange);
+  appendLedgerPager(
+    panel,
+    ledger,
+    view === "incomes" ? ledger.incomes?.length ?? 0 : ledger.orphan_refunds?.length ?? 0,
+    onPageChange,
+  );
   return panel;
 }
 
-function renderIncomeForm(
-  space: OverviewSpace, accounts: AccountItem[], incomeCategories: CategoryTreeItem[],
-  beneficiaries: BeneficiaryItem[], deps: OverviewUiDeps, refresh: (message: string) => Promise<void>,
-) {
-  const details = node("details", undefined, "inline-edit");
-  details.append(node("summary", "记录收入"));
-  const form = node("form", undefined, "filter-form");
-  function input(name: string, value = "", maxLength = 200) {
-    const control = node("input");
-    control.name = name;
-    control.defaultValue = value;
-    control.maxLength = maxLength;
-    return control;
-  }
-  const title = input("title");
-  const counterparty = input("counterparty_name");
-  const amount = input("amount");
-  title.required = counterparty.required = amount.required = true;
-  amount.inputMode = "decimal";
-  const currency = input("currency", space.base_currency, 3);
-  currency.required = true;
-  currency.pattern = "[A-Za-z]{3}";
-  const baseAmount = input("base_amount");
-  baseAmount.inputMode = "decimal";
-  const baseField = labeled(`本位币实结金额（${space.base_currency}）`, baseAmount);
-  const date = input("received_on");
-  date.type = "date";
-  const type = makeSelect("income_type", labelOptions(INCOME_TYPE_LABELS), "real_income");
-  const category = makeSelect("category_id", [
-    { value: "", label: "选择收入分类" }, ...categoryOptions(incomeCategories),
-  ], "");
-  category.required = true;
-  const destination = makeSelect("destination_account_id", [
-    { value: "", label: "待补账户" }, ...activeAccountOptions(accounts, "funding_account"),
-  ], "");
-  const channel = makeSelect("channel_account_id", [
-    { value: "", label: "无渠道" }, ...activeAccountOptions(accounts, "payment_channel"),
-  ], "");
-  const beneficiary = makeSelect("beneficiary_id", [
-    { value: "", label: "未指定" }, ...beneficiaryOptions(beneficiaries),
-  ], "");
-  const linkedItem = input("linked_order_item_id", "", 128);
-  const linkedField = labeled("关联消费明细 ID（可选）", linkedItem);
-  const note = input("note", "", 500);
-
-  function syncFields() {
-    const foreign = currency.value.trim().toUpperCase() !== space.base_currency;
-    baseField.hidden = !foreign;
-    baseAmount.disabled = !foreign;
-    baseAmount.required = foreign;
-    linkedField.hidden = type.value !== "shared_recovery";
-    linkedItem.disabled = linkedField.hidden;
-  }
-  currency.addEventListener("input", syncFields);
-  type.addEventListener("change", syncFields);
-  syncFields();
-
-  const submit = node("button", "保存收入", "primary");
-  submit.type = "submit";
-  form.append(
-    labeled("标题", title), labeled("交易对方", counterparty), labeled("收入类型", type),
-    labeled("收入分类", category), labeled("入账账户", destination), labeled("支付渠道", channel),
-    labeled("受益人", beneficiary), linkedField, labeled("金额", amount), labeled("币种", currency),
-    baseField, labeled("入账日期（默认空间当日）", date), labeled("备注", note), submit,
-  );
-
-  let submissionKey = idempotencyKeyForSubmission();
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    if (submit.disabled) return;
-    submit.disabled = true;
-    deps.inform("");
-    try {
-      const amountCents = parseDecimalToCents(amount.value, false);
-      if (!amountCents) throw new Error("收入金额必须大于零。");
-      const payload = {
-        title: title.value.trim(),
-        counterparty_name: counterparty.value.trim(),
-        income_type: type.value,
-        category_id: category.value,
-        destination_account_id: destination.value || null,
-        channel_account_id: channel.value || null,
-        beneficiary_id: beneficiary.value || null,
-        ...(type.value === "shared_recovery" ? { linked_order_item_id: linkedItem.value.trim() || null } : {}),
-        amount_cents: amountCents,
-        currency: currency.value.trim().toUpperCase(),
-        ...(baseAmount.disabled ? {} : { base_amount_cents: parseDecimalToCents(baseAmount.value, false) }),
-        ...(date.value ? { received_on: date.value } : {}),
-        note: note.value.trim() || null,
-      };
-      await deps.api(`/api/spaces/${space.id}/incomes`, "POST", payload, submissionKey(payload));
-      form.reset();
-      syncFields();
-      details.open = false;
-      submissionKey = idempotencyKeyForSubmission();
-      await refresh(payload.destination_account_id ? "收入已记录。" : "收入已记录，请在待核对队列补齐入账账户。");
-    } catch (error) {
-      deps.inform(error instanceof Error ? error.message : "记录收入失败，请稍后重试。", true);
-    } finally {
-      submit.disabled = false;
-    }
-  });
-  details.append(form);
-  return details;
-}
-
 export async function buildOverviewPage(params: {
-  spaces: OverviewSpace[];
   selectedSpace: OverviewSpace;
-  defaultSpaceId: string | null;
   members: OverviewMember[];
   accounts: AccountItem[];
   categoryTree: CategoryTreeItem[];
-  incomeCategoryTree: CategoryTreeItem[];
   beneficiaries: BeneficiaryItem[];
   filters: OverviewFilterState;
   deps: OverviewUiDeps;
 }): Promise<HTMLElement> {
-  const { spaces, selectedSpace, defaultSpaceId, members, accounts, categoryTree, incomeCategoryTree, beneficiaries, filters, deps } = params;
+  const { selectedSpace, members, accounts, categoryTree, beneficiaries, filters, deps } = params;
   const container = node("div", undefined, "overview");
   const isHousehold = selectedSpace.kind === "household";
+  const base = `/api/spaces/${selectedSpace.id}`;
 
-  // Top header with space switcher
   const header = node("div", undefined, "overview-head");
   const titleBlock = node("div");
   titleBlock.append(
-    node("h2", "收支总览与筛选", "page-title"),
+    node("h2", "收支总览", "page-title"),
     node(
       "p",
-      `${selectedSpace.kind === "personal" ? "个人空间" : "家庭空间"} · 本位币 ${selectedSpace.base_currency} · 时区 ${selectedSpace.timezone}`,
+      `${selectedSpace.name} · 本位币 ${selectedSpace.base_currency} · ${selectedSpace.timezone}`,
       "muted detail",
     ),
   );
-
-  const spaceSelect = makeSelect(
-    "space_switcher",
-    spaces.map((space) => ({
-      value: space.id,
-      label: `${space.name}（${space.kind === "personal" ? "个人" : "家庭"}${space.id === defaultSpaceId ? " · 默认" : ""}）`,
-    })),
-    selectedSpace.id,
-  );
-  spaceSelect.addEventListener("change", () => {
-    void deps.onSelectSpace(spaceSelect.value);
-  });
-  header.append(titleBlock, labeled("当前空间", spaceSelect));
+  header.append(titleBlock);
   container.append(header);
 
-  // Filter bar
+  // Onboarding container (shown ONLY when the space has 0 records total!)
+  const onboardingHost = node("div");
+  const dashboardHost = node("div", undefined, "overview-results");
+  container.append(onboardingHost, dashboardHost);
+
+  // Compact filter bar
   const filterPanel = node("section", undefined, "panel filter-panel");
+  const quickBar = node("form", undefined, "overview-quick-bar");
+
   const presetRow = node("div", undefined, "preset-row");
   const presetButtons = new Map<DatePreset, HTMLButtonElement>();
+  const syncPresetHighlight = () => {
+    for (const [key, btn] of presetButtons) {
+      btn.setAttribute("aria-pressed", String(filters.preset === key));
+      btn.className = filters.preset === key ? "primary" : "";
+    }
+  };
 
   const dateFromInput = node("input");
   dateFromInput.type = "date";
@@ -1345,17 +1155,10 @@ export async function buildOverviewPage(params: {
   dateToInput.name = "date_to";
   dateToInput.value = filters.date_to;
 
-  const syncPresetHighlight = () => {
-    for (const [key, btn] of presetButtons) {
-      btn.setAttribute("aria-pressed", String(filters.preset === key));
-      btn.className = filters.preset === key ? "primary" : "";
-    }
-  };
-
   for (const [key, label] of [
     ["this_month", "本月"],
     ["last_month", "上月"],
-    ["all", "全部时间"],
+    ["all", "全部"],
   ] as const) {
     const btn = node("button", label);
     btn.type = "button";
@@ -1368,6 +1171,8 @@ export async function buildOverviewPage(params: {
       dateFromInput.value = filters.date_from;
       dateToInput.value = filters.date_to;
       syncPresetHighlight();
+      syncAdvancedSummary();
+      deps.onFiltersChange?.(overviewFiltersToRoute(filters));
       void refreshData();
     });
     presetButtons.set(key, btn);
@@ -1375,53 +1180,111 @@ export async function buildOverviewPage(params: {
   }
   syncPresetHighlight();
 
-  const categorySelect = makeSelect("category_id", [
-    { value: "", label: "全部分类" }, ...categoryOptions(categoryTree, true),
-  ], filters.category_id);
-  const settlementSelect = makeSelect("settlement_role", [
-    { value: "", label: "全部" }, ...labelOptions(SETTLEMENT_ROLE_LABELS),
-  ], filters.settlement_role);
-  const beneficiarySelect = makeSelect("beneficiary_id", [
-    { value: "", label: "全部" }, ...beneficiaryOptions(beneficiaries, true),
-  ], filters.beneficiary_id);
-  const detailSelect = makeSelect("detail_status", [
-    { value: "", label: "全部" }, ...labelOptions(DETAIL_STATUS_LABELS),
-  ], filters.detail_status);
+  const recordType = makeSelect("record_type", labelOptions(RECORD_TYPE_LABELS), filters.record_type);
+  recordType.setAttribute("aria-label", "流水视图");
+  recordType.addEventListener("change", () => {
+    filters.record_type = recordType.value as RecordType;
+    filters.offset = 0;
+    syncSearchPlaceholder();
+    deps.onFiltersChange?.(overviewFiltersToRoute(filters));
+    void refreshData();
+  });
 
-  const fundingOptions = [
-    { value: "", label: "全部资金账户" },
-    ...accounts
-      .filter((a) => a.account_kind === "funding_account")
-      .map((a) => ({ value: a.id, label: a.is_archived ? `${a.name}（已归档）` : a.name })),
-  ];
-  const fundingSelect = makeSelect("funding_account_id", fundingOptions, filters.funding_account_id);
+  const searchInput = node("input");
+  searchInput.type = "search";
+  searchInput.name = "search";
+  searchInput.setAttribute("aria-label", "关键词搜索");
+  searchInput.value = filters.search;
 
-  const channelOptions = [
-    { value: "", label: "全部支付渠道" },
-    ...accounts
-      .filter((a) => a.account_kind === "payment_channel")
-      .map((a) => ({ value: a.id, label: a.is_archived ? `${a.name}（已归档）` : a.name })),
-  ];
-  const channelSelect = makeSelect("channel_account_id", channelOptions, filters.channel_account_id);
+  const reviewQuickBtn = node(
+    "button",
+    "仅看待核对",
+    filters.reconcile_status === "needs_review" ? "primary" : "",
+  );
+  reviewQuickBtn.type = "button";
+  reviewQuickBtn.setAttribute("aria-pressed", String(filters.reconcile_status === "needs_review"));
+  reviewQuickBtn.addEventListener("click", () => {
+    if (filters.reconcile_status === "needs_review") {
+      filters.reconcile_status = "";
+    } else {
+      filters.reconcile_status = "needs_review";
+      filters.exclude_needs_review = false;
+      excludeCheckbox.checked = false;
+    }
+    reconcileSelect.value = filters.reconcile_status;
+    reviewQuickBtn.className = filters.reconcile_status === "needs_review" ? "primary" : "";
+    reviewQuickBtn.setAttribute("aria-pressed", String(filters.reconcile_status === "needs_review"));
+    filters.offset = 0;
+    deps.onFiltersChange?.(overviewFiltersToRoute(filters));
+    void refreshData();
+  });
 
-  const payerOptions = [
-    { value: "", label: "全部付款人" },
-    ...members.map((m) => ({ value: m.user_id, label: m.display_name })),
-  ];
-  const payerSelect = makeSelect("payer_user_id", payerOptions, filters.payer_user_id);
+  const applyBtn = node("button", "查询", "primary");
+  applyBtn.type = "submit";
 
+  quickBar.append(presetRow, recordType, searchInput, reviewQuickBtn, applyBtn);
+
+  // Advanced filters collapsed by default!
+  const advancedDetails = node("details", undefined, "advanced-filters");
+  const advancedSummary = node("summary", "高级筛选");
+  const advancedForm = node("div", undefined, "filter-form");
+
+  const categorySelect = makeSelect(
+    "category_id",
+    [{ value: "", label: "全部分类" }, ...categoryOptions(categoryTree, true)],
+    filters.category_id,
+  );
+  const settlementSelect = makeSelect(
+    "settlement_role",
+    [{ value: "", label: "全部" }, ...labelOptions(SETTLEMENT_ROLE_LABELS)],
+    filters.settlement_role,
+  );
+  const beneficiarySelect = makeSelect(
+    "beneficiary_id",
+    [{ value: "", label: "全部" }, ...beneficiaryOptions(beneficiaries, true)],
+    filters.beneficiary_id,
+  );
+  const detailSelect = makeSelect(
+    "detail_status",
+    [{ value: "", label: "全部" }, ...labelOptions(DETAIL_STATUS_LABELS)],
+    filters.detail_status,
+  );
+  const fundingSelect = makeSelect(
+    "funding_account_id",
+    [
+      { value: "", label: "全部资金账户" },
+      ...accounts
+        .filter((a) => a.account_kind === "funding_account")
+        .map((a) => ({ value: a.id, label: a.is_archived ? `${a.name}（已归档）` : a.name })),
+    ],
+    filters.funding_account_id,
+  );
+  const channelSelect = makeSelect(
+    "channel_account_id",
+    [
+      { value: "", label: "全部支付渠道" },
+      ...accounts
+        .filter((a) => a.account_kind === "payment_channel")
+        .map((a) => ({ value: a.id, label: a.is_archived ? `${a.name}（已归档）` : a.name })),
+    ],
+    filters.channel_account_id,
+  );
+  const payerSelect = makeSelect(
+    "payer_user_id",
+    [{ value: "", label: "全部付款人" }, ...members.map((m) => ({ value: m.user_id, label: m.display_name }))],
+    filters.payer_user_id,
+  );
   const accountingSelect = makeSelect(
     "accounting_type",
     [
       { value: "", label: "全部口径" },
       { value: "daily_expense", label: "日常消费" },
-      { value: "consumable_purchase", label: "消耗品购置" },
+      { value: "consumable_purchase", label: "消耗品" },
       { value: "reimbursable_advance", label: "可报销垫付" },
-      { value: "asset_purchase", label: "固定资产购置" },
+      { value: "asset_purchase", label: "固定资产" },
     ],
     filters.accounting_type,
   );
-
   const reconcileSelect = makeSelect(
     "reconcile_status",
     [
@@ -1431,7 +1294,6 @@ export async function buildOverviewPage(params: {
     ],
     filters.reconcile_status,
   );
-
   const basisSelect = makeSelect(
     "reimbursement_basis",
     [
@@ -1440,48 +1302,50 @@ export async function buildOverviewPage(params: {
     ],
     filters.reimbursement_basis,
   );
-  basisSelect.addEventListener("change", () => {
-    filters.reimbursement_basis = basisSelect.value as ReimbursementBasis;
-    void refreshData();
-  });
-
-  const searchInput = node("input");
-  searchInput.type = "search";
-  searchInput.name = "search";
-  searchInput.placeholder = "商品 / 商户 / 备注";
-  searchInput.value = filters.search;
-
   const excludeCheckbox = node("input");
   excludeCheckbox.type = "checkbox";
   excludeCheckbox.name = "exclude_needs_review";
   excludeCheckbox.checked = filters.exclude_needs_review;
   const excludeLabel = node("label", undefined, "checkbox-field");
-  excludeLabel.append(excludeCheckbox, document.createTextNode("排除待核对"));
+  excludeLabel.append(excludeCheckbox, document.createTextNode("汇总中排除待核对"));
 
-  const applyBtn = node("button", "应用筛选", "primary");
-  applyBtn.type = "submit";
-  const resetBtn = node("button", "重置");
+  const resetBtn = node("button", "重置筛选");
   resetBtn.type = "button";
 
-  const filterForm = node("form", undefined, "filter-form");
-  filterForm.append(
+  advancedForm.append(
     labeled("开始日期", dateFromInput),
     labeled("结束日期", dateToInput),
     labeled("支出分类", categorySelect),
-    labeled("付款角色", settlementSelect),
-    labeled("消费人 / 受益人", beneficiarySelect),
-    labeled("明细状态", detailSelect),
     labeled("资金账户", fundingSelect),
     labeled("支付渠道", channelSelect),
-    ...(isHousehold ? [labeled("付款人", payerSelect)] : []),
     labeled("消费口径", accountingSelect),
     labeled("核对状态", reconcileSelect),
+    labeled("付款角色", settlementSelect),
+    labeled("消费人", beneficiarySelect),
+    labeled("明细状态", detailSelect),
+    ...(isHousehold ? [labeled("付款人", payerSelect)] : []),
     labeled("报销口径", basisSelect),
-    labeled("关键词", searchInput),
     excludeLabel,
-    applyBtn,
     resetBtn,
   );
+  advancedDetails.append(advancedSummary, advancedForm);
+
+  function syncAdvancedSummary() {
+    const activeCount = countAdvancedFilters(filters);
+    advancedSummary.textContent = activeCount > 0 ? `高级筛选（已选 ${activeCount} 项）` : "高级筛选";
+  }
+  syncAdvancedSummary();
+  if (countAdvancedFilters(filters) > 0) advancedDetails.open = true;
+
+  function syncSearchPlaceholder() {
+    searchInput.placeholder =
+      filters.record_type === "expenses"
+        ? "搜索商品 / 商户 / 备注"
+        : filters.record_type === "incomes"
+          ? "搜索收入标题 / 来源"
+          : "搜索退款单号 / 商户";
+  }
+  syncSearchPlaceholder();
 
   const syncFromControls = () => {
     if (dateFromInput.value !== filters.date_from || dateToInput.value !== filters.date_to) {
@@ -1503,11 +1367,16 @@ export async function buildOverviewPage(params: {
     filters.exclude_needs_review = excludeCheckbox.checked;
     filters.search = searchInput.value;
     filters.offset = 0;
+    reviewQuickBtn.className = filters.reconcile_status === "needs_review" ? "primary" : "";
+    reviewQuickBtn.setAttribute("aria-pressed", String(filters.reconcile_status === "needs_review"));
+    syncAdvancedSummary();
   };
 
-  filterForm.addEventListener("submit", (event) => {
+  quickBar.append(advancedDetails);
+  quickBar.addEventListener("submit", (event) => {
     event.preventDefault();
     syncFromControls();
+    deps.onFiltersChange?.(overviewFiltersToRoute(filters));
     void refreshData();
   });
 
@@ -1528,51 +1397,46 @@ export async function buildOverviewPage(params: {
     basisSelect.value = filters.reimbursement_basis;
     searchInput.value = "";
     excludeCheckbox.checked = false;
+    reviewQuickBtn.className = "";
+    reviewQuickBtn.setAttribute("aria-pressed", "false");
     syncPresetHighlight();
+    syncAdvancedSummary();
+    deps.onFiltersChange?.(overviewFiltersToRoute(filters));
     void refreshData();
   });
 
-  filterPanel.append(presetRow, filterForm);
-  container.append(filterPanel);
-
+  filterPanel.append(quickBar);
   const resultsRegion = node("div", undefined, "overview-results");
-  container.append(resultsRegion);
-  const ledgerPanel = node("section", undefined, "overview-results");
-  const ledgerToolbar = node("div", undefined, "panel");
-  const recordType = makeSelect("record_type", labelOptions(RECORD_TYPE_LABELS), filters.record_type);
-  recordType.addEventListener("change", () => {
-    filters.record_type = recordType.value as RecordType;
-    filters.offset = 0;
-    syncRecordType();
-    void refreshData();
-  });
-
-  const incomeForm = renderIncomeForm(selectedSpace, accounts, incomeCategoryTree, beneficiaries, deps, async (message) => {
-    deps.onReviewQueueChanged();
-    filters.offset = 0;
-    await refreshData(message);
-  });
   const ledgerRegion = node("div");
-  ledgerToolbar.append(labeled("流水视图", recordType), incomeForm);
-  ledgerPanel.append(ledgerToolbar, ledgerRegion);
-  container.append(ledgerPanel);
+  dashboardHost.append(filterPanel, resultsRegion, ledgerRegion);
 
-  function syncRecordType() {
-    incomeForm.hidden = filters.record_type !== "incomes";
-    searchInput.placeholder = filters.record_type === "expenses" ? "商品 / 商户 / 备注"
-      : filters.record_type === "incomes" ? "标题 / 对方" : "退款单号 / 对方";
-  }
-
-  syncRecordType();
   const accountNames = new Map(accounts.map((entry) => [entry.id, entry.name]));
   const beneficiaryNames = new Map(beneficiaries.map((entry) => [entry.id, entry.name]));
 
-  const base = `/api/spaces/${selectedSpace.id}`;
   let requestSeq = 0;
+
+  async function spaceHasAnyRecords(summary: SpendingSummaryResponse, ledger: QueryLedgerResponse): Promise<boolean> {
+    if (
+      summary.item_count > 0 ||
+      summary.total_income_base_cents > 0 ||
+      summary.income_by_category.length > 0 ||
+      summary.refund_count > 0 ||
+      summary.unmatched_refunds_base_cents > 0 ||
+      ledger.total_count > 0
+    ) {
+      return true;
+    }
+    const [allExp, allInc, allRef, allTrf] = await Promise.all([
+      deps.api<{ total_count: number }>(`${base}/ledger?record_type=expenses&limit=1`).catch(() => ({ total_count: 0 })),
+      deps.api<{ total_count: number }>(`${base}/ledger?record_type=incomes&limit=1`).catch(() => ({ total_count: 0 })),
+      deps.api<{ total_count: number }>(`${base}/ledger?record_type=orphan_refunds&limit=1`).catch(() => ({ total_count: 0 })),
+      deps.api<{ transfers: unknown[] }>(`${base}/transfers?limit=1`).catch(() => ({ transfers: [] })),
+    ]);
+    return allExp.total_count > 0 || allInc.total_count > 0 || allRef.total_count > 0 || allTrf.transfers.length > 0;
+  }
 
   async function refreshData(message?: string): Promise<void> {
     const seq = ++requestSeq;
-    deps.inform("");
     applyBtn.disabled = true;
     resultsRegion.setAttribute("aria-busy", "true");
     ledgerRegion.setAttribute("aria-busy", "true");
@@ -1584,53 +1448,61 @@ export async function buildOverviewPage(params: {
       ]);
       if (seq !== requestSeq) return;
 
-      const nodes: HTMLElement[] = [];
-      const banner = renderNeedsReviewBanner(
-        summary,
-        filters,
-        () => {
-          if (filters.reconcile_status === "needs_review") {
-            filters.reconcile_status = "";
-          } else {
-            filters.reconcile_status = "needs_review";
-            filters.exclude_needs_review = false;
-            excludeCheckbox.checked = false;
-          }
-          filters.record_type = "expenses";
-          recordType.value = "expenses";
-          syncRecordType();
-          reconcileSelect.value = filters.reconcile_status;
-          filters.offset = 0;
-          void refreshData();
-        },
-        deps.onOpenReviewQueue,
-      );
-      if (banner) nodes.push(banner);
+      const hasAny = await spaceHasAnyRecords(summary, ledger);
+      if (seq !== requestSeq) return;
 
-      nodes.push(renderMetricsCards(summary));
+      if (!hasAny) {
+        dashboardHost.hidden = true;
+        onboardingHost.hidden = false;
+        onboardingHost.replaceChildren(
+          renderOnboardingCard({
+            api: deps.api,
+            space: selectedSpace,
+            accounts,
+            onAccountsCreated: async (msg) => {
+              await deps.onReloadPage(msg);
+            },
+            onQuickRecord: () => deps.onOpenQuickRecord("expense"),
+            onGoImports: () => void deps.onOpenImports(),
+            inform: deps.inform,
+          }),
+        );
+        if (message) deps.inform(message);
+        return;
+      }
 
-      const split = node("div", undefined, "overview-grid");
-      split.append(
-        renderCategoryAndTypePanel(summary),
-        renderCardsAndDimensionsPanel(summary, isHousehold),
-      );
-      nodes.push(split);
+      onboardingHost.hidden = true;
+      onboardingHost.replaceChildren();
+      dashboardHost.hidden = false;
 
-      nodes.push(renderIncomeSummary(summary), renderExpenseGroups(summary, beneficiaryNames));
+      const nodes: HTMLElement[] = [renderCoreMetrics(summary, deps.onOpenReviewQueue)];
+
+      const hasBreakdown =
+        summary.by_category.length > 0 ||
+        summary.by_funding_account.length > 0 ||
+        summary.credit_card_cycles.length > 0 ||
+        summary.income_by_category.length > 0;
+      if (hasBreakdown) {
+        const split = node("div", undefined, "overview-grid");
+        split.append(renderCategoryPanel(summary), renderSideSummaryPanel(summary, isHousehold));
+        nodes.push(split);
+      }
+
       const onPageChange = (nextOffset: number) => {
         filters.offset = nextOffset;
         void refreshData();
       };
-      const list = view === "expenses"
-        ? renderLedgerList(ledger, selectedSpace.id, isHousehold, accountNames, beneficiaryNames, deps, onPageChange)
-        : renderReceipts(ledger, view, accountNames, beneficiaryNames, deps.onOpenReviewQueue, onPageChange);
+      const listEl =
+        view === "expenses"
+          ? renderLedgerList(ledger, selectedSpace.id, isHousehold, accountNames, beneficiaryNames, deps, onPageChange)
+          : renderReceipts(ledger, view, accountNames, beneficiaryNames, deps.onOpenReviewQueue, onPageChange);
+
       resultsRegion.replaceChildren(...nodes);
-      ledgerRegion.replaceChildren(list);
+      ledgerRegion.replaceChildren(listEl);
       if (message) deps.inform(message);
     } catch (error) {
       if (seq !== requestSeq) return;
-      const msg = error instanceof Error ? error.message : "读取收支总览失败，请稍后重试。";
-      deps.inform(msg, true);
+      deps.inform(error instanceof Error ? error.message : "读取收支总览失败，请稍后重试。", true);
     } finally {
       if (seq === requestSeq) {
         applyBtn.disabled = false;

@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="referrer" content="no-referrer" />
-    <title>Ledger · 收支总览与空间看板</title>
+    <title>Ledger · 个人与家庭账本</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
@@ -14,17 +14,17 @@
           <h1>Ledger<span>.</span></h1>
           <nav id="nav" class="topnav" aria-label="主导航"></nav>
         </div>
-        <div id="account" class="actions"></div>
+        <div id="account" class="actions topbar-right"></div>
       </header>
 
       <p id="notice" role="status" aria-live="polite"></p>
       <main id="content" aria-busy="true">
-        <p>正在读取数据…</p>
+        <p class="muted">正在读取账本…</p>
       </main>
 
       <footer>
         <span id="health-text">正在检测服务状态…</span>
-        <a href="/healthz">GET /healthz</a>
+        <span class="muted">Ledger 自托管账本</span>
       </footer>
     </div>
     <script type="module" src="./main.ts"></script>

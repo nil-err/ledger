@@ -23,7 +23,7 @@ type Evidence = {
   locked?: boolean; split?: boolean; peer_account_id?: string;
 };
 export type Mapping = {
-  space_id: string; source_platform: string; month: string; currency: "CNY";
+  space_id: string; source_platform: string; month: string; currency: string;
   columns: Columns; accounts: Record<string, Account>; events: Record<string, Event>;
   evidence?: Evidence[];
 };
@@ -195,7 +195,7 @@ function statement(account: Account, entries: Entry[], unknown: boolean, running
 function prepare(bytes: Uint8Array, map: Mapping) {
   check(Object.keys(map).every(k => ["space_id","source_platform","month","currency","columns","accounts","events","evidence"].includes(k)));
   check(id(map.space_id) && /^[\w-]{1,128}$/.test(map.space_id) && id(map.source_platform) &&
-    map.source_platform.length <= 64 && map.currency === "CNY" && validDate(map.month + "-01"));
+    map.source_platform.length <= 64 && /^[A-Z]{3}$/.test(map.currency) && validDate(map.month + "-01"));
   const accounts = Object.values(map.accounts);
   check(accounts.length && !Array.isArray(map.accounts) && Object.keys(map.accounts).every(id) &&
     new Set(accounts.map(a => a.source_account_id)).size === accounts.length &&
