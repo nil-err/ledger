@@ -102,11 +102,13 @@ it("stops immediately on revoked access and never sends the second chunk", async
   expect(attempts).toEqual([0]);
 });
 
-it("issues no upload confirmation for untargeted or held statements", async () => {
+it("issues upload confirmation for held statements (as needs_review) but not for untargeted or unmapped-source statements (L-07)", async () => {
   const row = [...ali];
   row[5] = "不计收支";
   const bill = await prepare("alipay", csv(row), source);
-  expect(localPreview(bill, origin, space).upload_confirmation).toBeUndefined();
+  const previewWithHeld = localPreview(bill, origin, space);
+  expect(previewWithHeld.held).toBe(1);
+  expect(previewWithHeld.upload_confirmation).toBeTruthy();
   expect(localPreview(await prepare("alipay", csv(ali))).upload_confirmation).toBeUndefined();
   expect(() => localPreview(bill, "https://ledger.example.com/path", space)).toThrow("站点");
   expect(() => localPreview(bill, origin, "../space")).toThrow("标识");

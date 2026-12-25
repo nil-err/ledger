@@ -1,9 +1,6 @@
-import { FakeObjectStorage } from "./helpers/fake-object-storage";
-import { FakeClock } from "../src/platform/clock";
-import { reset } from "cloudflare:test";
-import { afterEach, expect, it } from "vitest";
+import { writeFileSync } from "node:fs";
+import { expect, it } from "vitest";
 import { computeRequestHash } from "../src/ledger/idempotency";
-import { applyMigrations } from "../src/platform/d1";
 import { createTestSeam } from "./helpers/seam";
 
 const path = "/api/imports/batches";
@@ -12,11 +9,10 @@ const chunks = ["first", "second"].map(source_row_key => [{
   source_row_key, occurred_on: "2026-01-01", direction: "neutral", amount_cents: 0, raw_status: "交易关闭",
 }]);
 
-afterEach(async () => { await reset(); });
-
-async function setup(upgrade = false, manifest: object[][] = chunks, objects?: FakeObjectStorage) {
-  const app = await createTestSeam({ ...(objects ? { objectStorage: objects } : {}), ...(upgrade ? { upToPrefix: "0011" } : {}),
-    envOverrides: { PUBLIC_ORIGIN: origin, BOOTSTRAP_SECRET: "synthetic-bootstrap-for-local-testing" } });
+async function setup(manifest: object[][] = chunks) {
+  const app = await createTestSeam({
+    envOverrides: { PUBLIC_ORIGIN: origin, BOOTSTRAP_SECRET: "synthetic-bootstrap-for-local-testing" },
+  });
   function post(url: string, body: object, headers: Record<string, string> = {}) {
     return app.fetch(url, { method: "POST", body: JSON.stringify(body),
       headers: { Origin: origin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json", ...headers } });
@@ -38,12 +34,6 @@ async function setup(upgrade = false, manifest: object[][] = chunks, objects?: F
     return { id, headers: { Authorization: "Bearer " + token } };
   }
   const full = (await issue({ name: "示例" })).headers;
-  if (upgrade) {
-    expect((await post(path, meta, full)).status).toBe(201);
-    expect((await applyMigrations(app.db, app.migrations, { upToPrefix: "0012" })).applied)
-      .toEqual(["0012_import_draft_grants.sql"]);
-    expect((await app.db.prepare("PRAGMA foreign_key_check").all()).results).toEqual([]);
-  }
   const issued = await issue(grant);
   const draft = { ...issued.headers, "Idempotency-Key": "demo-create" };
   function original(id: string, auth = issued.headers, value = "synthetic statement", space = space_id) {
@@ -58,20 +48,16 @@ async function setup(upgrade = false, manifest: object[][] = chunks, objects?: F
   return { ...app, body, meta, web, grant, full, draft, original, create, post, issue, space_id, other, issued };
 }
 
-it("upgrades populated 0011 and persists one approved batch through concurrent creates and rollback", async () => {
-  const a = await setup(true);
+it("persists one approved batch through concurrent creates and rollback on clean baseline schema", async () => {
+  const a = await setup();
+  expect((await a.post(path, a.meta, a.full)).status).toBe(201);
   const [one, two] = await Promise.all([a.create(), a.create()]);
   expect(two.id).toBe(one.id);
-  const grants = () => a.db.prepare("SELECT * FROM import_draft_grants").all().then(result => result.results);
-  const before = await grants();
+  const grants = () => a.db.all("SELECT * FROM import_draft_grants");
+  const before = grants();
   expect(before).toMatchObject([{ batch_id: one.id, request_hash: a.grant.request_hash }]);
-  expect((await applyMigrations(a.db, a.migrations, { upToPrefix: "0013" })).applied).toEqual(["0013_source_versions.sql"]);
-  expect((await applyMigrations(a.db, a.migrations, { upToPrefix: "0014" })).applied).toEqual(["0014_monthly_reports.sql"]);
-  expect((await applyMigrations(a.db, a.migrations, { upToPrefix: "0019" })).applied).toEqual(["0019_review_center.sql"]);
-  expect((await applyMigrations(a.db, a.migrations)).applied).toEqual(["0020_reconciliation_day_grants.sql", "0021_import_originals.sql"]);
-  expect((await applyMigrations(a.db, a.migrations)).applied).toEqual([]);
-  expect((await a.db.prepare("PRAGMA foreign_key_check").all()).results).toEqual([]);
-  expect(await grants()).toEqual(before);
+  expect(a.db.all("PRAGMA foreign_key_check")).toEqual([]);
+  expect(grants()).toEqual(before);
   expect((await a.create()).id).toBe(one.id);
   expect((await a.post(path, a.body, a.issued.headers)).status).toBe(400);
   expect((await a.post(path, a.body, { ...a.draft, "Idempotency-Key": "other" })).status).toBe(409);
@@ -82,7 +68,7 @@ it("upgrades populated 0011 and persists one approved batch through concurrent c
   expect((await a.post(path + "/" + one.id + "/rollback", {}, a.full)).status).toBe(200);
   a.clock.advanceByDays(8);
   expect(await a.create()).toMatchObject({ id: one.id, status: "rolled_back" });
-  expect(await a.db.prepare("SELECT count(*) AS n FROM import_batches").first("n")).toBe(2);
+  expect(a.db.value<number>("SELECT count(*) AS n FROM import_batches", "n")).toBe(2);
 });
 
 it("restricts draft PAT to the approved upload, including retries, MCP and missing chunks", async () => {
@@ -97,7 +83,7 @@ it("restricts draft PAT to the approved upload, including retries, MCP and missi
       params: { name: "manage_import_batch", arguments: { action, batch_id: id } } }, a.draft)).status).toBe(403);
   }
   expect((await a.fetch(path, { headers: a.draft })).status).toBe(403);
-  expect((await a.post("/api/files/presign", {}, a.draft)).status).toBe(403);
+  expect((await a.post("/api/web/files", {}, a.draft)).status).toBe(403);
   const chunk = (chunk_index: number, rows = chunks[chunk_index], headers = a.issued.headers) =>
     a.post(url + "/chunks", { space_id: a.space_id, chunk_index, rows }, headers);
   expect((await chunk(0)).status).toBe(409);
@@ -137,17 +123,16 @@ it("denies mixed grants, removed membership, and revoked create and chunk retrie
   }
   const { id } = await a.create();
   const upload = () => a.post(path + "/" + id + "/chunks", { space_id: a.space_id, chunk_index: 0, rows: chunks[0] }, a.draft);
-  await a.db.prepare("UPDATE users SET default_space_id = ?").bind(a.other).run();
-  await a.db.prepare("DELETE FROM space_members WHERE space_id = ?").bind(a.space_id).run();
+  a.db.run("UPDATE users SET default_space_id = ?", a.other);
+  a.db.run("DELETE FROM space_members WHERE space_id = ?", a.space_id);
   expect((await upload()).status).toBe(403);
   expect((await a.post(path, a.body, a.draft)).status).toBe(403);
-  await a.db.prepare("INSERT INTO space_members SELECT id, created_by_user_id, 'owner', created_at FROM spaces WHERE id = ?")
-    .bind(a.space_id).run();
+  a.db.run("INSERT INTO space_members SELECT id, created_by_user_id, 'owner', created_at FROM spaces WHERE id = ?", a.space_id);
   expect((await a.fetch("/api/tokens/" + a.issued.id, { method: "DELETE",
     headers: { ...a.web, Origin: origin, "Sec-Fetch-Site": "same-origin" } })).status).toBe(204);
   expect((await upload()).status).toBe(401);
   expect((await a.post(path, a.body, a.draft)).status).toBe(401);
-  expect(await a.db.prepare("SELECT chunk_count FROM import_batches").first("chunk_count")).toBe(0);
+  expect(a.db.value<number>("SELECT chunk_count FROM import_batches", "chunk_count")).toBe(0);
 });
 
 it("supports keyed regular PAT retries and rejects changing the request under one key", async () => {
@@ -158,12 +143,11 @@ it("supports keyed regular PAT retries and rejects changing the request under on
   expect(await (await a.post(path, a.meta, headers)).json()).toEqual(await first.json());
   expect((await a.post(path, { ...a.meta, filename: "changed.csv" }, headers)).status).toBe(409);
   const second = await a.issue({ name: "另一成员" });
-  await a.db.batch([
-    a.db.prepare("INSERT INTO users (id, display_name, created_at, updated_at) VALUES ('second', '示例', ?, ?)")
-      .bind(a.clock.nowIso(), a.clock.nowIso()),
-    a.db.prepare("INSERT INTO space_members VALUES (?, 'second', 'member', ?)").bind(a.space_id, a.clock.nowIso()),
-    a.db.prepare("UPDATE personal_access_tokens SET user_id = 'second' WHERE id = ?").bind(second.id),
-  ]);
+  a.db.tx(() => {
+    a.db.run("INSERT INTO users (id, display_name, created_at, updated_at) VALUES ('second', '示例', ?, ?)", a.clock.nowIso(), a.clock.nowIso());
+    a.db.run("INSERT INTO space_members VALUES (?, 'second', 'member', ?)", a.space_id, a.clock.nowIso());
+    a.db.run("UPDATE personal_access_tokens SET user_id = 'second' WHERE id = ?", second.id);
+  });
   expect((await a.post(path, a.meta, { ...second.headers, "Idempotency-Key": "demo" })).status).toBe(403);
 });
 
@@ -185,15 +169,15 @@ it("binds monthly confirmation to the space, evidence and live membership", asyn
   expect((await a.post(url + "/confirm", body, a.web)).status).toBe(409);
   expect((await a.fetch(route(a.other) + "?version=1", { headers: a.web })).status).toBe(404);
   const next = await (await a.post(url + "/preview", {}, a.web)).json<{ preview_hash: string }>();
-  await a.db.prepare("UPDATE users SET default_space_id = ?").bind(a.other).run();
-  await a.db.prepare("DELETE FROM space_members WHERE space_id = ?").bind(a.space_id).run();
+  a.db.run("UPDATE users SET default_space_id = ?", a.other);
+  a.db.run("DELETE FROM space_members WHERE space_id = ?", a.space_id);
   expect((await a.post(url + "/confirm", { preview_hash: next.preview_hash }, a.web)).status).toBe(403);
   expect((await a.fetch(url + "?version=1", { headers: a.web })).status).toBe(403);
-  expect(await a.db.prepare("SELECT COUNT(*) FROM monthly_reports").raw()).toEqual([[1]]);
+  expect(a.db.value<number>("SELECT COUNT(*) AS n FROM monthly_reports", "n")).toBe(1);
 });
 
 async function daySetup(manifest: object[][] = chunks) {
-  const a = await setup(false, manifest);
+  const a = await setup(manifest);
   const root = "/api/spaces/" + a.space_id;
   const base = root + "/reconciliation";
   const day = base + "/day/2026-01-01";
@@ -232,7 +216,7 @@ it("isolates the day grant from Web, PAT, MCP, other spaces and other credential
   for (const url of [path, "/api/tokens", "/api/web/me", a.root + "/monthly/2026-01", "/api/auth/options"]) {
     expect((await a.fetch(url, { headers })).status).toBe(403);
   }
-  for (const url of ["/mcp", "/api/files/presign", path, grants, day]) {
+  for (const url of ["/mcp", "/api/web/files", path, grants, day]) {
     expect((await a.post(url, {}, { ...headers, ...a.web })).status).toBe(403);
   }
   for (const body of [{}, { expires_in_days: 0 }, { expires_in_days: 1, scopes: ["ledger:read"] }]) {
@@ -251,11 +235,11 @@ it("isolates the day grant from Web, PAT, MCP, other spaces and other credential
   a.clock.advanceByDays(1);
   expect((await a.fetch(day, { headers: expiring.headers })).status).toBe(401);
   const removed = await a.issueDay();
-  await a.db.prepare("UPDATE spaces SET status='deleting' WHERE id=?").bind(a.space_id).run();
+  a.db.run("UPDATE spaces SET status='deleting' WHERE id=?", a.space_id);
   expect((await a.fetch(day, { headers: removed.headers })).status).toBe(401);
-  await a.db.prepare("UPDATE spaces SET status='active' WHERE id=?").bind(a.space_id).run();
-  await a.db.prepare("UPDATE users SET default_space_id=?").bind(a.other).run();
-  await a.db.prepare("DELETE FROM space_members WHERE space_id=?").bind(a.space_id).run();
+  a.db.run("UPDATE spaces SET status='active' WHERE id=?", a.space_id);
+  a.db.run("UPDATE users SET default_space_id=?", a.other);
+  a.db.run("DELETE FROM space_members WHERE space_id=?", a.space_id);
   expect((await a.fetch(day, { headers: removed.headers })).status).toBe(401);
   expect((await a.post(grants, { expires_in_days: 1 }, a.web)).status).toBe(403);
 });
@@ -291,11 +275,23 @@ it("separates source-day review from confirmed coverage and refuses incomplete i
   const otherDay = await a.fetch(a.day.replace(a.space_id, a.other), { headers: { Authorization: "Bearer " + token } });
   expect(await otherDay.json()).toEqual({ date: pending.date, coverage: "unknown", has_pending: false });
 
-  // A new draft can contain missing rows for any day. Rolling it back restores coverage.
-  const draft = await a.post(path, a.meta, a.full);
-  const batch = await draft.json<{ id: string }>();
+  // L-09: A draft batch in another month (2026-02) does NOT break 2026-01's confirmed coverage;
+  // a draft batch containing a row in 2026-01 DOES downgrade 2026-01 until rolled back.
+  const otherMonthDraft = await (await a.post(path, a.meta, a.full)).json<{ id: string }>();
+  expect((await a.post(path + "/" + otherMonthDraft.id + "/chunks", {
+    space_id: a.space_id, chunk_index: 0,
+    rows: [{ source_row_key: "feb-draft", occurred_on: "2026-02-05", direction: "neutral", amount_cents: 0, raw_status: "交易关闭" }],
+  }, a.full)).status).toBe(200);
+  expect(await a.read()).toEqual({ ...pending, coverage: "complete" });
+  expect((await a.post(path + "/" + otherMonthDraft.id + "/rollback", {}, a.full)).status).toBe(200);
+
+  const sameMonthDraft = await (await a.post(path, a.meta, a.full)).json<{ id: string }>();
+  expect((await a.post(path + "/" + sameMonthDraft.id + "/chunks", {
+    space_id: a.space_id, chunk_index: 0,
+    rows: [{ source_row_key: "jan-draft", occurred_on: "2026-01-15", direction: "neutral", amount_cents: 0, raw_status: "交易关闭" }],
+  }, a.full)).status).toBe(200);
   expect(await a.read()).toEqual(pending);
-  expect((await a.post(path + "/" + batch.id + "/rollback", {}, a.full)).status).toBe(200);
+  expect((await a.post(path + "/" + sameMonthDraft.id + "/rollback", {}, a.full)).status).toBe(200);
   expect(await a.read()).toEqual({ ...pending, coverage: "complete" });
   const queue = a.root + "/review-queue";
   const response = await a.fetch(queue + "?sources=1", { headers: a.web });
@@ -319,47 +315,44 @@ it("separates source-day review from confirmed coverage and refuses incomplete i
     expense_delta_base_cents: 0,
   });
   // An independent item review must survive a reconciled payment.
-  await a.db.prepare("UPDATE order_items SET reconcile_status='needs_review' WHERE import_batch_id=?").bind(id).run();
+  a.db.run("UPDATE order_items SET reconcile_status='needs_review' WHERE import_batch_id=?", id);
   expect(await a.read()).toEqual({ ...pending, coverage: "complete" });
   expect(await (await a.post(monthly + "/preview", evidence, a.web)).json()).toMatchObject({
     after: { pending: true, sources: [{ pending: 1, pending_cents: 99 }] },
   });
-  await a.db.prepare("UPDATE order_items SET reconcile_status='reconciled' WHERE import_batch_id=?").bind(id).run();
+  a.db.run("UPDATE order_items SET reconcile_status='reconciled' WHERE import_batch_id=?", id);
   // Simulate a legacy import without a verified manifest, despite matching monthly totals.
-  await a.db.prepare("DELETE FROM import_draft_grants WHERE batch_id=?").bind(id).run();
+  a.db.run("DELETE FROM import_draft_grants WHERE batch_id=?", id);
   expect(await a.read()).toEqual({ ...pending, has_pending: false });
 });
 
-it("recovers a failed private object write, verifies retries and keeps the original after rollback", async () => {
-  class Objects extends FakeObjectStorage {
-    available = false;
-    async fetch(request: Request) {
-      if (!this.available) return new Response(null, { status: 503 });
-      const { status } = await this.executePresignedPut(request.url, Object.fromEntries(request.headers),
-        new Uint8Array(await request.arrayBuffer()));
-      return new Response(null, { status });
-    }
-  }
-  const objects = new Objects(new FakeClock());
-  const a = await setup(false, chunks, objects);
+it("writes originals atomically to FileObjectStore, detects corruption, and cleans unreferenced originals on rollback (L-10)", async () => {
+  const a = await setup();
   const { id } = await a.create();
   const base = "/api/spaces/" + a.space_id + "/import-batches/" + id;
   const download = () => a.fetch(base + "/original", { headers: a.web });
-  expect((await a.original(id)).status).toBe(503);
   expect((await download()).status).toBe(404);
   expect((await a.post(base + "/commit", {}, a.web)).status).toBe(409);
-  objects.available = true;
   expect((await a.original(id)).status).toBe(204);
   expect((await a.original(id)).status).toBe(204);
-  const key = "spaces/" + a.space_id + "/imports/" + id + "/" + a.body.source_file_sha256;
-  expect(objects.keys()).toEqual([key]);
-  expect((await a.post(base + "/rollback", {}, a.web)).status).toBe(200);
+  expect(a.objects.stat(a.body.source_file_sha256)).not.toBeNull();
   expect((await download()).status).toBe(200);
-  expect(await a.db.prepare("SELECT COUNT(*) AS n FROM file_gc_jobs").first("n")).toBe(0);
-  await objects.putRawObject(key, new TextEncoder().encode("corrupted statement"));
+
+  // Tamper the object on disk -> integrity check rejects corrupted download with 409
+  const objPath = a.objects.pathFor(a.body.source_file_sha256);
+  writeFileSync(objPath, "corrupted statement");
   expect((await download()).status).toBe(409);
-  await a.db.prepare("UPDATE users SET default_space_id = ?").bind(a.other).run();
-  await a.db.prepare("DELETE FROM space_members WHERE space_id = ?").bind(a.space_id).run();
+  writeFileSync(objPath, "synthetic statement");
+  expect((await download()).status).toBe(200);
+
+  // Rollback removes unreferenced object from disk immediately (L-10)
+  expect((await a.post(base + "/rollback", {}, a.web)).status).toBe(200);
+  expect(a.objects.stat(a.body.source_file_sha256)).toBeNull();
+  expect((await download()).status).toBe(404);
+
+  // Non-member is blocked with 403
+  a.db.run("UPDATE users SET default_space_id = ?", a.other);
+  a.db.run("DELETE FROM space_members WHERE space_id = ?", a.space_id);
   expect((await download()).status).toBe(403);
 });
 

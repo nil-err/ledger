@@ -51,10 +51,12 @@ it("distinguishes investment income, internal principal, repayments and ambiguou
   });
   expect(bill.rows[0]).toMatchObject({ direction: "transfer", transfer_type: "investment_purchase", to_account_id: "investment" });
   expect(bill.rows[1]).toMatchObject({ direction: "income", income_type: "investment_income" });
-  expect(bill.rows[2]?.funding_account_id).toBeUndefined();
+  // L-07: Held transfer_mapping row lands in rows as draftable needs_review rather than blocking whole bill
+  expect(bill.rows[2]).toMatchObject({ direction: "neutral", needs_review: true, review_reason: "transfer_mapping" });
+  expect(bill.rows[3]?.funding_account_id).toBeUndefined();
   expect(bill.review.map(r => r.reason)).toEqual(["transfer_mapping", "unsplit_payment"]);
   await expect(client("https://example.com", "demo", "demo", async () => { throw Error("network"); })
-    .upload(bill, undefined, () => {}, undefined)).rejects.toThrow("核对");
+    .upload(bill, undefined, () => {}, undefined)).rejects.toThrow("source_account_id");
 });
 
 it("checks cents and byte limits before creating a draft", async () => {
@@ -94,4 +96,47 @@ it("separates mixed CRLF and LF records while preserving both inside quoted fiel
   const { rows } = await prepare("alipay", mixed);
   expect(rows.map(row => row.raw_payload["交易订单号"])).toEqual([first[9], second[9]]);
   expect(rows.map(row => row.raw_payload["商品说明"])).toEqual([first[4], second[4]]);
+});
+
+it("handles UTF-8 (with BOM) and GB18030 Alipay CSV, truncates footer lines, and unblocks single held/missing-trade rows (L-07)", async () => {
+  // 1) UTF-8 with BOM + trailing dash separator & summary footer
+  const header = "交易时间,交易分类,交易对方,对方账号,商品说明,收/支,金额,收/付款方式,交易状态,交易订单号,商家订单号,备注";
+  const line1 = "2026-05-01 09:00:00,餐饮美食,示例商户,/,早餐,支出,15.50,卡甲,交易成功,utf8_trade_1,m1,";
+  const utf8Csv = Buffer.from(
+    "\uFEFF" +
+      [
+        "支付宝交易记录明细查询",
+        header,
+        line1,
+        "----------------------------------------------------------------",
+        "共1笔记录，支出15.50元",
+        "导出时间：2026-05-02 10:00:00",
+      ].join("\r\n"),
+    "utf8",
+  );
+  const parsedUtf8 = await prepare("alipay", utf8Csv, { ...config, source_account_id: "demo_wallet" });
+  expect(parsedUtf8.rows).toHaveLength(1);
+  expect(parsedUtf8.truncated_footer_lines).toBe(3);
+  expect(parsedUtf8.rows[0]).toMatchObject({ direction: "expense", amount_cents: 1550, external_trade_no: "utf8_trade_1" });
+
+  // 2) Held row WITHOUT 交易订单号 can be uploaded as needs_review OR ignored via source_row_key
+  const missingTrade = [...ali];
+  missingTrade[5] = "不计收支";
+  missingTrade[9] = "";
+  const heldBill = await prepare("alipay", csv(ali, missingTrade), { ...config, source_account_id: "demo_wallet" });
+  expect(heldBill.rows).toHaveLength(2);
+  expect(heldBill.review.some((r) => r.held && r.reason === "unknown_direction")).toBe(true);
+  const heldRow = heldBill.rows[1]!;
+  expect(heldRow).toMatchObject({ direction: "neutral", needs_review: true, review_reason: "unknown_direction" });
+  expect(heldRow.source_row_key).toMatch(/^[0-9a-f]{64}$/);
+
+  // Resolve the trade-less row using its stable source_row_key fingerprint
+  const ignoredBill = await prepare(
+    "alipay",
+    csv(ali, missingTrade),
+    mapping({ ...config, source_account_id: "demo_wallet", decisions: { [heldRow.source_row_key]: "neutral" } }),
+  );
+  expect(ignoredBill.review.filter((r) => r.held)).toHaveLength(0);
+  expect(ignoredBill.rows[1]).toMatchObject({ direction: "neutral" });
+  expect(ignoredBill.rows[1]!.needs_review).toBeUndefined();
 });

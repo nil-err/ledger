@@ -1,6 +1,5 @@
 import { Buffer } from "node:buffer";
-import { reset } from "cloudflare:test";
-import { afterEach, expect, it } from "vitest";
+import { expect, it } from "vitest";
 import { createTestSeam } from "./helpers/seam";
 
 const ORIGIN = "https://ledger.example.com";
@@ -47,8 +46,6 @@ async function setupMcp() {
     return response;
   };
 }
-
-afterEach(async () => { await reset(); });
 
 it("keeps every registered MCP inputSchema below 1800 UTF-8 bytes", async () => {
   const request = await setupMcp();
@@ -114,7 +111,7 @@ it("rejects invalid nested fields, boundaries and combinations after schema comp
     reimbursement_id: reimbursementId,
     idempotency_key: "demo-payout",
   };
-  const payoutLine = { order_item_id: claimItem.order_item_id, cash_payout_base_cents: 100 };
+  const payoutLine = { order_item_id: claimItem.order_item_id, payout_base_cents: 100 };
   const review = { action: "resolve_reimbursement_excess_hint", reimbursement_id: reimbursementId };
   const dictionary = {
     action: "create_account",
@@ -136,21 +133,11 @@ it("rejects invalid nested fields, boundaries and combinations after schema comp
       error: "invalid_arguments",
     },
     { name: "manage_reimbursement", args: { ...payout, payouts: [{ ...payoutLine, ...unknownField }] }, error: "invalid_arguments" },
-    {
-      name: "manage_reimbursement",
-      args: {
-        ...payout,
-        payouts: [{ ...payoutLine, offset_applications: [{ adjustment_id: "adj_demo_01", applied_base_cents: 1, ...unknownField }] }],
-      },
-      error: "invalid_arguments",
-    },
-    {
-      name: "manage_reimbursement",
-      args: { ...payout, ...payoutLine, offset_applications: [{ adjustment_id: "adj_demo_01", applied_base_cents: 0 }] },
-      error: "invalid_amount",
-    },
+    { name: "manage_reimbursement", args: { ...payout, payouts: [{ order_item_id: claimItem.order_item_id, payout_base_cents: 0 }] }, error: "invalid_amount" },
+    { name: "manage_reimbursement", args: { ...payout, paid_on: "2026-02-29", payout_base_cents: 100 }, error: "invalid_calendar_date" },
     { name: "manage_reimbursement", args: { ...payout, payouts: [] }, error: "invalid_arguments" },
     { name: "manage_reimbursement", args: { ...payout, ...payoutLine, payouts: [payoutLine] }, error: "invalid_arguments" },
+    { name: "manage_import_batch", args: { action: "commit", batch_id: "batch_demo_01" }, error: "mcp_import_commit_forbidden" },
     { name: "resolve_review_item", args: { ...review, ...unknownField }, error: "invalid_arguments" },
     { name: "resolve_review_item", args: { ...review, items: [{ ...claimItem, ...unknownField }] }, error: "invalid_arguments" },
     { name: "resolve_review_item", args: { ...review, items: [{ ...claimItem, claimed_base_cents: 0 }] }, error: "invalid_amount" },

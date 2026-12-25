@@ -1,77 +1,139 @@
-import { env } from "cloudflare:workers";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach } from "vitest";
 import { createApp } from "../../src/app";
-import type { LedgerEnv } from "../../src/env";
+import type { LedgerEnv, StaticAssetHandler } from "../../src/env";
 import { FakeClock } from "../../src/platform/clock";
-import { applyMigrations, type ApplyMigrationsResult, type MigrationFile } from "../../src/platform/d1";
-import type { ObjectStoragePort } from "../../src/platform/object-storage";
+import { FileObjectStore } from "../../src/platform/object-store";
+import {
+  applyMigrations,
+  LedgerDb,
+  loadMigrationsFromDir,
+  type ApplyMigrationsResult,
+  type MigrationFile,
+} from "../../src/platform/sqlite";
+
+export interface TestResponse extends Response {
+  json<T = unknown>(): Promise<T>;
+  clone(): TestResponse;
+}
 
 export interface TestSeam {
-  readonly db: D1Database;
+  readonly db: LedgerDb;
+  readonly objects: FileObjectStore;
+  readonly dataDir: string;
   readonly env: LedgerEnv;
   readonly clock: FakeClock;
   readonly migrations: readonly MigrationFile[];
   readonly migrationResult: ApplyMigrationsResult | null;
-  fetch(input: string | Request, init?: RequestInit): Promise<Response>;
+  fetch(input: string | Request, init?: RequestInit): Promise<TestResponse>;
+  cleanup(): void;
 }
 
 export interface CreateTestSeamOptions {
   readonly initialTime?: Date | number | string;
   readonly applyMigrations?: boolean;
-  readonly upToPrefix?: string;
-  readonly objectStorage?: ObjectStoragePort;
+  readonly fileBacked?: boolean;
   readonly envOverrides?: Partial<LedgerEnv>;
 }
 
 const DEFAULT_TEST_ORIGIN = "https://ledger.example.com";
+const MIGRATIONS_DIR = resolve(import.meta.dirname, "../../migrations");
+const DIST_CLIENT_INDEX = resolve(import.meta.dirname, "../../dist/client/index.html");
+
+const activeCleanups = new Set<() => void>();
+
+export function cleanupTestSeams(): void {
+  for (const fn of [...activeCleanups]) {
+    activeCleanups.delete(fn);
+    try {
+      fn();
+    } catch {
+      // Best-effort temp cleanup.
+    }
+  }
+}
+
+afterEach(() => {
+  cleanupTestSeams();
+});
+
+function defaultTestAssets(): StaticAssetHandler | undefined {
+  if (!existsSync(DIST_CLIENT_INDEX)) return undefined;
+  const html = readFileSync(DIST_CLIENT_INDEX);
+  return {
+    async fetch(request: Request): Promise<Response> {
+      const path = new URL(request.url).pathname;
+      if (path === "/" || path === "/index.html") {
+        return new Response(html, {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    },
+  };
+}
 
 /**
  * Primary external test seam running `createApp(deps).fetch(request, env)`
- * against the real local workerd/Miniflare D1 binding and deterministic FakeClock.
+ * against real `node:sqlite` (`LedgerDb`), real filesystem `FileObjectStore`, and deterministic `FakeClock`.
  */
 export async function createTestSeam(options: CreateTestSeamOptions = {}): Promise<TestSeam> {
   const clock = new FakeClock(options.initialTime ?? "2026-06-15T16:30:00.000Z");
+  const dataDir = mkdtempSync(join(tmpdir(), "ledger-seam-"));
+  const objectsDir = join(dataDir, "objects");
+  const dbPath = options.fileBacked ? join(dataDir, "ledger.sqlite") : ":memory:";
+  const db = LedgerDb.open(dbPath);
+  const objects = new FileObjectStore(objectsDir);
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    activeCleanups.delete(cleanup);
+    try {
+      db.close();
+    } catch {}
+    try {
+      rmSync(dataDir, { recursive: true, force: true });
+    } catch {}
+  };
+  activeCleanups.add(cleanup);
+
+  const migrations = loadMigrationsFromDir(MIGRATIONS_DIR);
+  let migrationResult: ApplyMigrationsResult | null = null;
+  if (options.applyMigrations !== false) {
+    migrationResult = applyMigrations(db, migrations);
+  }
+
+  const assets = defaultTestAssets();
   const testEnv: LedgerEnv = {
-    DB: env.DB,
-    ...(env.IMPORT_ORIGINALS ? { IMPORT_ORIGINALS: env.IMPORT_ORIGINALS } : {}),
-    ...(env.ASSETS ? { ASSETS: env.ASSETS } : {}),
-    ...(env.PUBLIC_ORIGIN ? { PUBLIC_ORIGIN: env.PUBLIC_ORIGIN } : {}),
+    DB: db,
+    OBJECTS: objects,
+    PUBLIC_ORIGIN: DEFAULT_TEST_ORIGIN,
+    ...(assets ? { ASSETS: assets } : {}),
     ...options.envOverrides,
   };
 
-  const migrations = env.TEST_MIGRATIONS;
-  let migrationResult: ApplyMigrationsResult | null = null;
-
-  if (options.applyMigrations !== false) {
-    migrationResult = await applyMigrations(
-      testEnv.DB,
-      migrations,
-      options.upToPrefix !== undefined ? { upToPrefix: options.upToPrefix } : {},
-    );
-  }
-
-  // Historical ledger fixtures still need the independent login tables.
-  if (options.upToPrefix && options.upToPrefix >= "0002" &&
-      (options.envOverrides?.BOOTSTRAP_INVITE_CODE || options.envOverrides?.BOOTSTRAP_SECRET)) {
-    await applyMigrations(testEnv.DB, migrations.filter(m => m.name.startsWith("0022_")));
-  }
-
-  const app = createApp({
-    clock,
-    ...(options.objectStorage ? { objectStorage: options.objectStorage } : {}),
-  });
+  const app = createApp({ clock });
 
   return {
-    db: testEnv.DB,
+    db,
+    objects,
+    dataDir,
     env: testEnv,
     clock,
     migrations,
     migrationResult,
-    async fetch(input: string | Request, init?: RequestInit): Promise<Response> {
+    cleanup,
+    async fetch(input: string | Request, init?: RequestInit): Promise<TestResponse> {
       const request =
         typeof input === "string"
           ? new Request(new URL(input, DEFAULT_TEST_ORIGIN).toString(), init)
           : input;
-      return app.fetch(request, testEnv);
+      return (await app.fetch(request, testEnv)) as TestResponse;
     },
   };
 }

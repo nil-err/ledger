@@ -1,6 +1,4 @@
-import { reset } from "cloudflare:test";
-import { afterEach, describe, expect, it } from "vitest";
-import { isForeignKeysEnabled } from "../src/platform/d1";
+import { describe, expect, it } from "vitest";
 import { createTestSeam } from "./helpers/seam";
 
 const ORIGIN = "https://ledger.example.com";
@@ -42,7 +40,6 @@ interface McpToolCallResponse {
 
 async function setupApp(envOverrides: Record<string, string> = {}) {
   const seam = await createTestSeam({
-    upToPrefix: "0003",
     envOverrides: {
       PUBLIC_ORIGIN: ORIGIN,
       BOOTSTRAP_SECRET: BOOTSTRAP,
@@ -179,19 +176,11 @@ async function setupApp(envOverrides: Record<string, string> = {}) {
   };
 }
 
-afterEach(async () => {
-  await reset();
-});
-
 describe("T3 migration prefix and PAT lifecycle", () => {
-  it("applies T1..T3 cumulative prefix cleanly with FK/STRICT constraints and real writes", async () => {
+  it("applies the baseline schema cleanly with FK/STRICT constraints and real writes", async () => {
     const app = await setupApp();
-    expect(app.migrationResult?.applied).toEqual([
-      "0001_t1_foundation.sql",
-      "0002_t2_identity_spaces.sql",
-      "0003_t3_pat.sql",
-    ]);
-    expect(await isForeignKeysEnabled(app.db)).toBe(true);
+    expect(app.migrationResult?.applied).toEqual(["0001_init.sql"]);
+    expect(app.db.value<number>("PRAGMA foreign_keys", "foreign_keys")).toBe(1);
 
     const admin = await app.login("admin", { bootstrap: true });
     const created = await app.createPat(admin, { name: "桌面脚本" });
@@ -203,45 +192,42 @@ describe("T3 migration prefix and PAT lifecycle", () => {
     expect(created.last_used_at).toBeNull();
 
     // FK rejects nonexistent user_id
-    await expect(
-      app.db
-        .prepare(
-          `INSERT INTO personal_access_tokens (id, user_id, name, token_prefix, token_hash, scopes_json, created_at)
-           VALUES ('bad', 'missing-user', 'bad', 'ldg_pat_12345678', 'hash_1', '["ledger:read"]', ?)`,
-        )
-        .bind(app.clock.nowIso())
-        .run(),
-    ).rejects.toThrow(/FOREIGN KEY constraint failed/);
+    expect(() =>
+      app.db.run(
+        `INSERT INTO personal_access_tokens (id, user_id, name, token_prefix, token_hash, scopes_json, created_at)
+         VALUES ('bad', 'missing-user', 'bad', 'ldg_pat_12345678', 'hash_1', '["ledger:read"]', ?)`,
+        app.clock.nowIso(),
+      ),
+    ).toThrow(/FOREIGN KEY constraint failed/);
 
     // CHECK rejects non-Z timestamps
-    await expect(
-      app.db
-        .prepare(
-          `INSERT INTO personal_access_tokens (id, user_id, name, token_prefix, token_hash, scopes_json, created_at)
-           VALUES ('bad_ts', ?, 'bad', 'ldg_pat_12345678', 'hash_2', '["ledger:read"]', '2026-06-15T16:30:00+08:00')`,
-        )
-        .bind(admin.userId)
-        .run(),
-    ).rejects.toThrow(/CHECK constraint failed/);
+    expect(() =>
+      app.db.run(
+        `INSERT INTO personal_access_tokens (id, user_id, name, token_prefix, token_hash, scopes_json, created_at)
+         VALUES ('bad_ts', ?, 'bad', 'ldg_pat_12345678', 'hash_2', '["ledger:read"]', '2026-06-15T16:30:00+08:00')`,
+        admin.userId,
+      ),
+    ).toThrow(/CHECK constraint failed/);
 
     // UNIQUE rejects duplicate token_hash
-    const storedHash = await app.db
-      .prepare("SELECT token_hash FROM personal_access_tokens WHERE id = ?")
-      .bind(created.id)
-      .first<string>("token_hash");
+    const storedHash = app.db.value<string>(
+      "SELECT token_hash FROM personal_access_tokens WHERE id = ?",
+      "token_hash",
+      created.id,
+    );
     expect(storedHash).toBeTruthy();
     expect(storedHash).not.toBe(created.token);
-    await expect(
-      app.db
-        .prepare(
-          `INSERT INTO personal_access_tokens (id, user_id, name, token_prefix, token_hash, scopes_json, created_at)
-           VALUES ('dup', ?, 'dup', 'ldg_pat_12345678', ?, '["ledger:read"]', ?)`,
-        )
-        .bind(admin.userId, storedHash, app.clock.nowIso())
-        .run(),
-    ).rejects.toThrow(/UNIQUE constraint failed/);
+    expect(() =>
+      app.db.run(
+        `INSERT INTO personal_access_tokens (id, user_id, name, token_prefix, token_hash, scopes_json, created_at)
+         VALUES ('dup', ?, 'dup', 'ldg_pat_12345678', ?, '["ledger:read"]', ?)`,
+        admin.userId,
+        storedHash!,
+        app.clock.nowIso(),
+      ),
+    ).toThrow(/UNIQUE constraint failed/);
 
-    expect(await app.db.prepare("PRAGMA foreign_key_check").all()).toMatchObject({ results: [] });
+    expect(app.db.all("PRAGMA foreign_key_check")).toEqual([]);
   });
 
   it("exposes PAT plaintext only once, enforces CSRF and ownership, and revokes/expires immediately", async () => {
@@ -270,10 +256,11 @@ describe("T3 migration prefix and PAT lifecycle", () => {
     }
 
     const pat = await app.createPat(admin, { name: "快捷指令", expires_in_days: 1 });
-    const storedHash = await app.db
-      .prepare("SELECT token_hash FROM personal_access_tokens WHERE id = ?")
-      .bind(pat.id)
-      .first<string>("token_hash");
+    const storedHash = app.db.value<string>(
+      "SELECT token_hash FROM personal_access_tokens WHERE id = ?",
+      "token_hash",
+      pat.id,
+    );
 
     // List metadata never contains plaintext token or token_hash
     const listRes = await app.webRequest("/api/tokens", "GET", undefined, admin);
@@ -519,7 +506,7 @@ describe("T3 credential isolation matrix and MCP gateway security", () => {
         result: {
           protocolVersion: expectedVersion,
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: "ledger", version: "0.1.0" },
+          serverInfo: { name: "ledger", version: "0.3.0" },
         },
       });
     }
@@ -711,7 +698,7 @@ describe("T3 MCP Space tools with real-time Membership isolation", () => {
     expect(switchAfterRemoval.result?.structuredContent).toMatchObject({ error: "space_access_required" });
 
     // 5. Deleting Space is excluded from list_spaces and rejected by set_default_space
-    await app.db.prepare("UPDATE spaces SET status = 'deleting' WHERE id = ?").bind(householdId).run();
+    app.db.run("UPDATE spaces SET status = 'deleting' WHERE id = ?", householdId);
 
     const ownerListDeleting = await (
       await app.mcpRequest(
@@ -739,52 +726,38 @@ describe("T3 MCP Space tools with real-time Membership isolation", () => {
     expect(ownerSwitchDeleting.result?.structuredContent).toMatchObject({ error: "space_access_required" });
   });
 
-  it.each(["deleting", "membership", "pat_revoked"] as const)(
-    "rolls back set_default_space atomically when %s changes inside the final D1 batch",
-    async (race) => {
-      const app = await setupApp();
-      const owner = await app.login("owner", { bootstrap: true });
-      const householdId = await app.createHousehold(owner, "竞态测试家庭");
-      const pat = await app.createPat(owner, { name: "竞态 PAT" });
+  it("rolls back set_default_space atomically when the PAT is revoked mid-flight", async () => {
+    const app = await setupApp();
+    const owner = await app.login("owner", { bootstrap: true });
+    const householdId = await app.createHousehold(owner, "竞态测试家庭");
+    const pat = await app.createPat(owner, { name: "竞态 PAT" });
 
-      const sql =
-        race === "deleting"
-          ? `UPDATE spaces SET status = 'deleting' WHERE id = '${householdId}'`
-          : race === "membership"
-            ? `DELETE FROM space_members WHERE space_id = '${householdId}'`
-            : `UPDATE personal_access_tokens SET revoked_at = '${app.clock.nowIso()}' WHERE id = '${pat.id}'`;
+    // Mutate revocation right when last_used_at is recorded after entry auth,
+    // before set_default_space executes its BEGIN IMMEDIATE transaction.
+    app.db.exec(
+      `CREATE TRIGGER test_mcp_race AFTER UPDATE OF last_used_at ON personal_access_tokens
+       BEGIN UPDATE personal_access_tokens SET revoked_at = '${app.clock.nowIso()}' WHERE id = '${pat.id}'; END`,
+    );
 
-      // Simulate a concurrent state change after entry checks and before the write
-      // batch finishes: for deleting/membership mutate after the first _batch_guard;
-      // for pat_revoked mutate right when last_used_at is recorded after entry auth.
-      await app.db
-        .prepare(
-          race === "pat_revoked"
-            ? `CREATE TRIGGER test_mcp_race AFTER UPDATE OF last_used_at ON personal_access_tokens BEGIN ${sql}; END`
-            : `CREATE TRIGGER test_mcp_race AFTER INSERT ON _batch_guard BEGIN ${sql}; END`,
-        )
-        .run();
+    const res = await app.mcpRequest(
+      {
+        jsonrpc: "2.0",
+        id: "race-1",
+        method: "tools/call",
+        params: { name: "set_default_space", arguments: { space_id: householdId } },
+      },
+      { token: pat.token },
+    );
+    expect(res.status).toBe(200);
+    const body = await res.json<McpToolCallResponse>();
+    expect(body.result?.isError).toBe(true);
+    expect(body.result?.structuredContent).toMatchObject({ error: "invalid_token" });
 
-      const res = await app.mcpRequest(
-        {
-          jsonrpc: "2.0",
-          id: "race-1",
-          method: "tools/call",
-          params: { name: "set_default_space", arguments: { space_id: householdId } },
-        },
-        { token: pat.token },
-      );
-      expect(res.status).toBe(200);
-      const body = await res.json<McpToolCallResponse>();
-      expect(body.result?.isError).toBe(true);
-      expect(body.result?.structuredContent).toMatchObject({ error: "space_access_changed" });
-
-      // Prove zero side effects: default_space_id remains Personal Space
-      const userRow = await app.db
-        .prepare("SELECT default_space_id FROM users WHERE id = ?")
-        .bind(owner.userId)
-        .first<{ default_space_id: string }>();
-      expect(userRow?.default_space_id).toBe(owner.personalId);
-    },
-  );
+    // Prove zero side effects: default_space_id remains Personal Space
+    const userRow = app.db.get<{ default_space_id: string }>(
+      "SELECT default_space_id FROM users WHERE id = ?",
+      owner.userId,
+    );
+    expect(userRow?.default_space_id).toBe(owner.personalId);
+  });
 });

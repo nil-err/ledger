@@ -5,12 +5,23 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 
-for (const [mode, name] of [["Git", "demo\nprivate.csv"], ["archive", ".env.demo\nprivate"]]) {
-  test(mode + " rejects private filenames containing a newline without printing them",
-    { skip: process.platform === "win32" }, t => {
+function copyTemplate(cwd) {
+  mkdirSync(join(cwd, "selfhost"), { recursive: true });
+  copyFileSync("selfhost/.env.example", join(cwd, "selfhost/.env.example"));
+  copyFileSync("Dockerfile", join(cwd, "Dockerfile"));
+}
+
+for (const [mode, name] of [
+  ["Git", "demo\nprivate.csv"],
+  ["archive", ".env.demo\nprivate"],
+]) {
+  test(
+    mode + " rejects private filenames containing a newline without printing them",
+    { skip: process.platform === "win32" },
+    (t) => {
       const cwd = mkdtempSync(join(tmpdir(), "ledger-newline-"));
       t.after(() => rmSync(cwd, { recursive: true, force: true }));
-      copyFileSync("wrangler.example.jsonc", join(cwd, "wrangler.example.jsonc"));
+      copyTemplate(cwd);
       writeFileSync(join(cwd, name), "fixture-content");
       if (mode === "Git") {
         assert.equal(spawnSync("git", ["init", "-q"], { cwd }).status, 0);
@@ -21,15 +32,20 @@ for (const [mode, name] of [["Git", "demo\nprivate.csv"], ["archive", ".env.demo
       assert.match(blocked.stderr, /私有配置/);
       assert.equal(blocked.stdout, "");
       assert.doesNotMatch(blocked.stderr, /demo|private|fixture-content/);
-    });
+    },
+  );
 }
 
-test("source archives check private filenames without falling back on Git errors", t => {
+test("source archives check private filenames without falling back on Git errors", (t) => {
   const cwd = mkdtempSync(join(tmpdir(), "ledger-archive-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  const run = (...args) => spawnSync(process.execPath, [resolve("scripts/check-install.mjs"), ...args],
-    { cwd, encoding: "utf8", env: { PATH: "" } });
-  copyFileSync("wrangler.example.jsonc", join(cwd, "wrangler.example.jsonc"));
+  const run = (...args) =>
+    spawnSync(process.execPath, [resolve("scripts/check-install.mjs"), ...args], {
+      cwd,
+      encoding: "utf8",
+      env: { PATH: "" },
+    });
+  copyTemplate(cwd);
   assert.equal(run().status, 0);
   assert.match(run("--deployment").stderr, /部署检查需要/);
   mkdirSync(join(cwd, "nested"));
@@ -42,12 +58,15 @@ test("source archives check private filenames without falling back on Git errors
   assert.match(run().stderr, /git ENOENT/);
 });
 
-test("the Workers bootstrap invite code must be a secret", t => {
-  const cwd = mkdtempSync(join(tmpdir(), "ledger-archive-"));
+test("selfhost/.env.example must keep secrets empty", (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "ledger-env-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  const template = readFileSync("wrangler.example.jsonc", "utf8");
-  writeFileSync(join(cwd, "wrangler.example.jsonc"), template.replace('"vars": {',
-    '"vars": {"BOOTSTRAP_INVITE_CODE": "synthetic-test-placeholder",'));
+  copyTemplate(cwd);
+  const template = readFileSync(join(cwd, "selfhost/.env.example"), "utf8");
+  writeFileSync(
+    join(cwd, "selfhost/.env.example"),
+    template.replace("BOOTSTRAP_INVITE_CODE=", "BOOTSTRAP_INVITE_CODE=synthetic-test-placeholder"),
+  );
   const blocked = spawnSync(process.execPath, [resolve("scripts/check-install.mjs")], { cwd, encoding: "utf8" });
   assert.equal(blocked.status, 1);
   assert.match(blocked.stderr, /敏感字段/);

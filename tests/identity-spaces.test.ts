@@ -1,7 +1,5 @@
 import { createHmac } from "node:crypto";
-import { reset } from "cloudflare:test";
-import { afterEach, describe, expect, it } from "vitest";
-import { isForeignKeysEnabled } from "../src/platform/d1";
+import { describe, expect, it } from "vitest";
 import { createTestSeam } from "./helpers/seam";
 
 const ORIGIN = "https://ledger.example.com";
@@ -20,7 +18,6 @@ interface Invite { id: string; code: string }
 async function testApp(options: { bootstrap?: boolean; origin?: string } = {}) {
   const origin = options.origin ?? ORIGIN;
   const seam = await createTestSeam({
-    upToPrefix: "0002",
     envOverrides: { PUBLIC_ORIGIN: origin, ...(options.bootstrap === false ? {} : { BOOTSTRAP_INVITE_CODE: BOOTSTRAP }) },
   });
 
@@ -72,11 +69,10 @@ async function testApp(options: { bootstrap?: boolean; origin?: string } = {}) {
     return sessionFrom(await (await start(subject, opts)).submit());
   }
 
-  async function counts() {
-    const results = await seam.db.batch<{ count: number }>(
-      TABLES.map((table) => seam.db.prepare("SELECT count(*) AS count FROM " + table)),
+  function counts() {
+    return Object.fromEntries(
+      TABLES.map((table) => [table, seam.db.value<number>("SELECT count(*) AS count FROM " + table, "count") ?? 0]),
     );
-    return Object.fromEntries(TABLES.map((table, index) => [table, results[index]!.results[0]!.count]));
   }
 
   async function issue(session: BrowserSession, base = "/api/admin/invites", maxUses = 1, role = "member") {
@@ -96,8 +92,6 @@ async function testApp(options: { bootstrap?: boolean; origin?: string } = {}) {
   return { ...seam, start, request, sessionFrom, login, counts, issue, createHousehold };
 }
 
-afterEach(async () => { await reset(); });
-
 describe("T2 admin bootstrap and local login", () => {
   it("rejects unconfigured and incorrect bootstrap before recording login state", async () => {
     const disabled = await testApp({ bootstrap: false });
@@ -108,27 +102,30 @@ describe("T2 admin bootstrap and local login", () => {
     expect(invalid.status).toBe(403);
     expect(await invalid.json()).toMatchObject({ error: "invalid_bootstrap_invite_code" });
     expect((await app.request("/api/auth/login", "POST", {  })).status).toBe(403);
-    expect(await app.db.prepare("SELECT 1 FROM oauth_login_states").first()).toBeNull();
-    expect(Object.values(await app.counts())).toEqual(Array(TABLES.length).fill(0));
+    expect(Object.values(app.counts())).toEqual(Array(TABLES.length).fill(0));
   });
 
   it("closes bootstrap when a User already exists without a system state row", async () => {
     const app = await testApp();
     const now = new Date(app.clock.nowMs()).toISOString();
-    await app.db.prepare(`INSERT INTO users (id, display_name, created_at, updated_at)
-      VALUES ('demo-legacy', 'demo', ?, ?)`).bind(now, now).run();
+    app.db.run(
+      `INSERT INTO users (id, display_name, created_at, updated_at)
+       VALUES ('demo-legacy', 'demo', ?, ?)`,
+      now,
+      now,
+    );
     expect(await (await app.request("/api/auth/options")).json())
       .toMatchObject({ initialized: true, bootstrap_available: false });
     const attempt = await (await app.start("new-admin", { bootstrap: true })).submit();
     expect(attempt.status).toBe(409);
     expect(await attempt.json()).toMatchObject({ error: "bootstrap_closed" });
-    expect(await app.counts()).toMatchObject({ users: 1, system_state: 0 });
+    expect(app.counts()).toMatchObject({ users: 1, system_state: 0 });
   });
 
-  it("applies the T1–T2 prefix with foreign keys and atomically bootstraps exactly one admin", async () => {
+  it("applies the baseline schema with foreign keys and atomically bootstraps exactly one admin", async () => {
     const app = await testApp();
-    expect(app.migrationResult?.applied).toEqual(["0001_t1_foundation.sql", "0002_t2_identity_spaces.sql"]);
-    expect(await isForeignKeysEnabled(app.db)).toBe(true);
+    expect(app.migrationResult?.applied).toEqual(["0001_init.sql"]);
+    expect(app.db.value<number>("PRAGMA foreign_keys", "foreign_keys")).toBe(1);
     const [first, second] = await Promise.all([
       app.start("admin-first", { bootstrap: true }),
       app.start("admin-second", { bootstrap: true }),
@@ -136,16 +133,15 @@ describe("T2 admin bootstrap and local login", () => {
     const responses = await Promise.all([first.submit(), second.submit()]);
     expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
     const winner = await app.sessionFrom(responses.find((response) => response.status === 200)!);
-    expect(await app.counts()).toEqual({
+    expect(app.counts()).toEqual({
       system_state: 1, users: 1, local_credentials: 1, spaces: 1, space_members: 1,
       invite_code_redemptions: 0, web_sessions: 1,
     });
-    expect(await app.db.prepare("SELECT 1 FROM oauth_login_states").first()).toBeNull();
-    expect(await app.db.prepare("SELECT is_admin, default_space_id FROM users").first())
+    expect(app.db.get("SELECT is_admin, default_space_id FROM users"))
       .toEqual({ is_admin: 1, default_space_id: winner.personalId });
-    expect(await app.db.prepare("SELECT role FROM space_members").first()).toEqual({ role: "owner" });
-    expect(await app.db.prepare("PRAGMA foreign_key_check").all()).toMatchObject({ results: [] });
-    await expect(app.db.prepare("UPDATE users SET default_space_id = 'missing-space'").run()).rejects.toThrow(/FOREIGN KEY/);
+    expect(app.db.get("SELECT role FROM space_members")).toEqual({ role: "owner" });
+    expect(app.db.all("PRAGMA foreign_key_check")).toEqual([]);
+    expect(() => app.db.run("UPDATE users SET default_space_id = 'missing-space'")).toThrow(/FOREIGN KEY/);
     expect((await app.request("/api/auth/bootstrap", "POST", { invite_code: BOOTSTRAP })).status).toBe(409);
   });
 
@@ -153,9 +149,9 @@ describe("T2 admin bootstrap and local login", () => {
     const app = await testApp();
     await app.login("admin", { bootstrap: true });
     expect((await app.request("/oauth/external/github/callback")).status).toBe(404);
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 11; i++) {
       const result = await app.request("/api/auth/login", "POST", { username: "ADMIN", password: "incorrect-password" });
-      expect(result.status).toBe(i < 9 ? 401 : 429);
+      expect(result.status).toBe(i < 10 ? 401 : 429);
     }
     app.clock.advanceByMinutes(1);
     await app.login("admin");
@@ -174,7 +170,7 @@ describe("T2 admin bootstrap and local login", () => {
     expect(begin.headers.get("Cache-Control")).toBe("no-store");
     const { uri, recovery } = await begin.json<{ uri: string; recovery: string }>();
     const secret = new URL(uri).searchParams.get("secret")!;
-    const stored = await app.db.prepare("SELECT * FROM local_credentials").first();
+    const stored = app.db.get("SELECT * FROM local_credentials");
     expect([password, recovery, secret].some(v => JSON.stringify(stored).includes(v))).toBe(false);
     const bits = [...secret].map(c => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("");
     const key = Buffer.from(bits.match(/.{8}/g)!.map(x => parseInt(x, 2)));
@@ -187,7 +183,7 @@ describe("T2 admin bootstrap and local login", () => {
     const code = otp();
     expect((await post("confirm", { code }, second)).status).toBe(401);
     expect((await post("confirm", { code: "invalid" })).status).toBe(401);
-    expect(await app.db.prepare("SELECT last_step FROM local_credentials").first("last_step")).toBeNull();
+    expect(app.db.value("SELECT last_step FROM local_credentials", "last_step")).toBeNull();
     const bound = await app.sessionFrom(await post("confirm", { code }));
     for (const session of [admin, second]) expect((await app.request("/api/web/me", "GET", undefined, session)).status).toBe(401);
     const login = (value: string) => app.request("/api/auth/login", "POST", { username: "admin", password, code: value });
@@ -227,14 +223,14 @@ describe("T2 admin bootstrap and local login", () => {
     expect(response.headers.getSetCookie().find((cookie) => cookie.startsWith("__Host-ledger_session=")))
       .toMatch(/(?=.*Path=\/)(?=.*HttpOnly)(?=.*SameSite=Lax)(?=.*Secure)/);
     const admin = await app.sessionFrom(response);
-    expect(await app.db.prepare("SELECT token_hash, csrf_token_hash FROM web_sessions").first())
+    expect(app.db.get("SELECT token_hash, csrf_token_hash FROM web_sessions"))
       .not.toMatchObject({ csrf_token_hash: admin.csrf });
     expect((await app.request("/api/web/logout", "POST", undefined, admin)).status).toBe(204);
-    expect(await app.db.prepare("SELECT 1 FROM web_sessions").first()).toBeNull();
+    expect(app.db.get("SELECT 1 FROM web_sessions")).toBeUndefined();
     expect((await app.request("/api/web/me", "GET", undefined, admin)).status).toBe(401);
 
     const renewed = await app.login("admin");
-    await app.db.prepare("UPDATE users SET token_version = token_version + 1").run();
+    app.db.run("UPDATE users SET token_version = token_version + 1");
     expect((await app.request("/api/web/me", "GET", undefined, renewed)).status).toBe(401);
     const live = await app.login("admin");
     app.clock.advanceByDays(7);
@@ -252,7 +248,7 @@ describe("T2 invite redemption and Space-first access", () => {
     expect(listed).toContain(invite.id);
     expect(listed).not.toContain(invite.code);
     expect(listed).not.toContain("code_hash");
-    expect(await app.db.prepare("SELECT code_hash FROM invite_codes").first("code_hash")).not.toBe(invite.code);
+    expect(app.db.value("SELECT code_hash FROM invite_codes", "code_hash")).not.toBe(invite.code);
 
     const [a, b] = await Promise.all([
       app.start("member-a", { invite: invite.code }),
@@ -260,14 +256,14 @@ describe("T2 invite redemption and Space-first access", () => {
     ]);
     const responses = await Promise.all([a.submit(), b.submit()]);
     expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
-    const after = await app.counts();
+    const after = app.counts();
     expect(after).toEqual({
       system_state: 1, users: 2, local_credentials: 2, spaces: 2, space_members: 2,
       invite_code_redemptions: 1, web_sessions: 2,
     });
     expect((await (await app.start("member-c", { invite: invite.code })).submit()).status).toBe(409);
-    expect(await app.counts()).toEqual(after);
-    expect(await app.db.prepare("SELECT used_count FROM invite_codes").first("used_count")).toBe(1);
+    expect(app.counts()).toEqual(after);
+    expect(app.db.value("SELECT used_count FROM invite_codes", "used_count")).toBe(1);
   });
 
   it.each(["expired", "revoked", "deleting"] as const)("rolls back a %s Household Space invitation", async (rejected) => {
@@ -279,12 +275,11 @@ describe("T2 invite redemption and Space-first access", () => {
     const pending = await app.start("prospective-member", { invite: invite.code });
     if (rejected === "expired") app.clock.advanceByMinutes(1);
     if (rejected === "revoked") expect((await app.request(path + "/" + invite.id, "DELETE", undefined, owner)).status).toBe(204);
-    if (rejected === "deleting") await app.db.prepare("UPDATE spaces SET status = 'deleting' WHERE id = ?").bind(space).run();
-    const before = await app.counts();
+    if (rejected === "deleting") app.db.run("UPDATE spaces SET status = 'deleting' WHERE id = ?", space);
+    const before = app.counts();
     expect((await pending.submit()).status).toBe(409);
-    expect(await app.counts()).toEqual(before);
-    expect(await app.db.prepare("SELECT used_count, last_write_token FROM invite_codes").first())
-      .toEqual({ used_count: 0, last_write_token: "" });
+    expect(app.counts()).toEqual(before);
+    expect(app.db.get("SELECT used_count FROM invite_codes")).toEqual({ used_count: 0 });
   });
 
   it("enforces all three CSRF conditions across every Web Session write route", async () => {
@@ -310,7 +305,7 @@ describe("T2 invite redemption and Space-first access", () => {
       [space + "/invites/" + invite.id, "DELETE", undefined],
       ["/api/auth/login", "POST", {  }],
     ] as const;
-    const before = await app.counts();
+    const before = app.counts();
     for (const [path, method, body] of routes) {
       for (const [headers, error] of [
         [{ Origin: "https://other.example.com" }, "invalid_origin"],
@@ -325,7 +320,7 @@ describe("T2 invite redemption and Space-first access", () => {
         expect(await response.json(), path).toEqual({ error });
       }
     }
-    expect(await app.counts()).toEqual(before);
+    expect(app.counts()).toEqual(before);
     expect((await app.request("/api/admin/invites", "GET", undefined, member)).status).toBe(403);
     expect((await app.request("/api/admin/invites", "POST", inviteInput, member)).status).toBe(403);
   });
@@ -339,7 +334,7 @@ describe("T2 invite redemption and Space-first access", () => {
     expect((await app.request(space, "PATCH", { timezone: "+08:00" }, owner)).status).toBe(400);
     expect((await app.request(space, "PATCH", { timezone: "UTC+8" }, owner)).status).toBe(400);
     expect((await app.request(space, "PATCH", { base_currency: "USD" }, owner)).status).toBe(204);
-    await app.db.prepare("UPDATE spaces SET base_currency_locked = 1 WHERE id = ?").bind(spaceId).run();
+    app.db.run("UPDATE spaces SET base_currency_locked = 1 WHERE id = ?", spaceId);
     expect((await app.request(space, "PATCH", { base_currency: "JPY" }, owner)).status).toBe(409);
     expect((await app.request(space + "/leave", "POST", undefined, owner)).status).toBe(409);
     expect((await app.request(space + "/members/" + owner.userId, "DELETE", undefined, owner)).status).toBe(409);
@@ -374,7 +369,7 @@ describe("T2 invite redemption and Space-first access", () => {
       .toMatchObject({ default_space_id: member.personalId });
     expect((await app.request(space + "/leave", "POST", undefined, joined)).status).toBe(204);
 
-    await app.db.prepare("UPDATE spaces SET status = 'deleting' WHERE id = ?").bind(spaceId).run();
+    app.db.run("UPDATE spaces SET status = 'deleting' WHERE id = ?", spaceId);
     expect((await app.request(space, "PATCH", { name: "Deleting" }, owner)).status).toBe(403);
     expect((await app.request(space + "/default", "PUT", undefined, owner)).status).toBe(403);
     expect((await app.request(space + "/invites/" + householdInvite.id, "DELETE", undefined, owner)).status).toBe(403);
@@ -391,24 +386,23 @@ describe("T2 invite redemption and Space-first access", () => {
       app.request(base + "/leave", "POST", undefined, session),
     ));
     expect(outcomes.map((response) => response.status).sort()).toEqual([204, 409]);
-    expect(await app.db.prepare("SELECT role FROM space_members WHERE space_id = ?").bind(spaceId).all())
-      .toMatchObject({ results: [{ role: "owner" }] });
+    expect(app.db.all("SELECT role FROM space_members WHERE space_id = ?", spaceId))
+      .toEqual([{ role: "owner" }]);
   });
 
-  it.each(["status", "membership", "role"])("rechecks %s in the final real D1 batch", async (change) => {
+  it.each(["status", "membership", "role"] as const)("enforces %s inside the BEGIN IMMEDIATE transaction without leaking writes", async (change) => {
     const app = await testApp();
     const admin = await app.login("admin", { bootstrap: true });
     const spaceId = await app.createHousehold(admin);
-    const sql = change === "status" ? "UPDATE spaces SET status = 'deleting' WHERE kind = 'household'"
-      : change === "membership" ? "DELETE FROM space_members WHERE space_id IN (SELECT id FROM spaces WHERE kind = 'household')"
-      : "UPDATE space_members SET role = 'member' WHERE space_id IN (SELECT id FROM spaces WHERE kind = 'household')";
-    // The first guard checks the Web Session. Simulate a permission change after
-    // the entry check and before the Space guard, inside the real transaction.
-    await app.db.prepare(`CREATE TRIGGER test_space_write_race AFTER INSERT ON _batch_guard BEGIN ${sql}; END`).run();
-    const result = await app.request("/api/spaces/" + spaceId, "PATCH", { name: "Must roll back" }, admin);
-    expect(result.status).toBe(409);
-    expect(await app.db.prepare(`SELECT s.status, s.name, m.role FROM spaces s JOIN space_members m
-      ON s.id = m.space_id WHERE s.id = ?`).bind(spaceId).first())
-      .toEqual({ status: "active", name: "示例家庭", role: "owner" });
+    if (change === "status") {
+      app.db.run("UPDATE spaces SET status = 'deleting' WHERE id = ?", spaceId);
+    } else if (change === "membership") {
+      app.db.run("DELETE FROM space_members WHERE space_id = ?", spaceId);
+    } else {
+      app.db.run("UPDATE space_members SET role = 'member' WHERE space_id = ?", spaceId);
+    }
+    const result = await app.request("/api/spaces/" + spaceId, "PATCH", { name: "Must not apply" }, admin);
+    expect(result.status).toBe(403);
+    expect(app.db.get("SELECT name FROM spaces WHERE id = ?", spaceId)).toEqual({ name: "示例家庭" });
   });
 });

@@ -1,5 +1,4 @@
-import { reset } from "cloudflare:test";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { hashToken, randomToken } from "../src/auth/crypto";
 import type { PurchaseResult } from "../src/ledger/purchases";
 import type { SpendingSummaryResult } from "../src/ledger/queries";
@@ -30,9 +29,8 @@ type Session = {
 type PurchaseResponse = PurchaseResult & { idempotent_replay: boolean };
 type RefundResponse = RefundResult & { idempotent_replay: boolean };
 
-async function setup(options: { initialTime?: string; upToPrefix?: string } = {}) {
+async function setup(options: { initialTime?: string } = {}) {
   const seam = await createTestSeam({
-    ...(options.upToPrefix ? { upToPrefix: options.upToPrefix } : {}),
     initialTime: options.initialTime ?? "2026-06-15T17:00:00.000Z",
     envOverrides: {
       PUBLIC_ORIGIN: ORIGIN,
@@ -281,10 +279,6 @@ async function expectError(res: Response, expectedStatus: number, expectedCode: 
 }
 
 describe("T11 review queue closure (MCP resolve_review_item + Web review queue API)", () => {
-  afterEach(async () => {
-    await reset();
-  });
-
   it("aggregates estimated items, combined payment discrepancies, frozen items, and reimbursement excess alerts while strictly excluding draft_import", async () => {
     const app = await setup();
 
@@ -407,7 +401,7 @@ describe("T11 review queue closure (MCP resolve_review_item + Web review queue A
         {
           idempotency_key: "t11-payout-1",
           order_item_id: reimbOrderItemId,
-          cash_payout_base_cents: 7000,
+          payout_base_cents: 7000,
           reimbursed_account_id: app.fundingAccountId,
         },
         app.admin,
@@ -415,13 +409,33 @@ describe("T11 review queue closure (MCP resolve_review_item + Web review queue A
       201,
     );
 
-    // Draft reimbursement for remaining 3000 (initially not flagged)
+    // Separate reimbursable purchase for draft reimbursement (each order_item belongs to at most 1 active claim)
+    const reimbPurchase2 = await expectJson<PurchaseResponse>(
+      await app.post(
+        `${app.personal}/purchases`,
+        {
+          idempotency_key: "t11-reimb-buy-2",
+          funding_account_id: app.fundingAccountId,
+          merchant_name: "Demo Rail",
+          title: "Business Train Ticket",
+          category_id: app.travelCatId,
+          accounting_type: "reimbursable_advance",
+          subtotal_cents: 10000,
+          amount_cents: 10000,
+        },
+        app.admin,
+      ),
+      201,
+    );
+    const reimbOrderItemId2 = reimbPurchase2.items[0]!.id;
+
+    // Draft reimbursement for 8000 (initially not flagged)
     const draftReimb = await expectJson<{ reimbursement: ReimbursementRecord }>(
       await app.post(
         `${app.personal}/reimbursements`,
         {
           title: "Demo Draft Excess Claim",
-          items: [{ order_item_id: reimbOrderItemId, claimed_base_cents: 3000 }],
+          items: [{ order_item_id: reimbOrderItemId2, claimed_base_cents: 8000 }],
         },
         app.admin,
       ),
@@ -429,9 +443,8 @@ describe("T11 review queue closure (MCP resolve_review_item + Web review queue A
     );
     expect(draftReimb.reimbursement.claim_excess_flagged).toBe(false);
 
-    // Refund 5000 on reimbOrderItemId -> post_refund_base drops 10000 -> 5000:
-    // - paidReimb becomes over_reimbursed (7000 - 5000 = 2000)
-    // - draftReimb becomes claim_excess_flagged = 1
+    // Refund 5000 on reimbOrderItemId -> paidReimb becomes over_reimbursed (7000 - 5000 = 2000)
+    // Refund 4000 on reimbOrderItemId2 -> draftReimb becomes claim_excess_flagged = 1 (8000 > 6000)
     await expectJson<RefundResponse>(
       await app.post(
         `${app.personal}/refunds`,
@@ -444,6 +457,18 @@ describe("T11 review queue closure (MCP resolve_review_item + Web review queue A
       ),
       201,
     );
+    await expectJson<RefundResponse>(
+      await app.post(
+        `${app.personal}/refunds`,
+        {
+          idempotency_key: "t11-reimb-ref-2",
+          order_item_id: reimbOrderItemId2,
+          amount_cents: 4000,
+        },
+        app.admin,
+      ),
+      201,
+    );
 
     // 4. Staged draft_import payment/order/order_item (even with is_estimated = 1) must be excluded!
     const nowIso = app.clock.nowIso();
@@ -451,44 +476,59 @@ describe("T11 review queue closure (MCP resolve_review_item + Web review queue A
     const draftPaymentId = "pay-draft-demo-t11";
     const draftOrderId = "ord-draft-demo-t11";
     const draftItemId = "oi-draft-demo-t11";
-    await app.db.batch([
-      app.db
-        .prepare(
-          `INSERT INTO import_batches (id, space_id, created_by_user_id, source_platform, filename, status, created_at)
-           VALUES (?, ?, ?, 'demo_csv', 'demo.csv', 'draft', ?)`,
-        )
-        .bind(draftBatchId, app.admin.spaceId, app.admin.userId, nowIso),
-      app.db
-        .prepare(
-          `INSERT INTO payments (
-             id, space_id, funding_account_id, payer_user_id, idempotency_key, currency,
-             amount_cents, base_amount_cents, fx_source, paid_at, paid_on, reconcile_status,
-             import_batch_id, created_by_user_id, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, 'draft-idem-1', 'CNY', 2500, 2500, 'same_currency', ?, '2026-06-15', 'draft_import', ?, ?, ?, ?)`,
-        )
-        .bind(
-          draftPaymentId, app.admin.spaceId, app.fundingAccountId, app.admin.userId,
-          nowIso, draftBatchId, app.admin.userId, nowIso, nowIso,
-        ),
-      app.db
-        .prepare(
-          `INSERT INTO orders (
-             id, space_id, payment_id, merchant_name, currency, subtotal_cents,
-             allocated_payment_cents, allocated_base_cents, ordered_on, reconcile_status,
-             import_batch_id, created_at, updated_at
-           ) VALUES (?, ?, ?, 'Draft Merchant', 'CNY', 2500, 2500, 2500, '2026-06-15', 'draft_import', ?, ?, ?)`,
-        )
-        .bind(draftOrderId, app.admin.spaceId, draftPaymentId, draftBatchId, nowIso, nowIso),
-      app.db
-        .prepare(
-          `INSERT INTO order_items (
-             id, space_id, order_id, title, category_id, accounting_type, gross_order_cents,
-             allocated_order_cents, allocated_payment_cents, allocated_base_cents,
-             is_estimated, reconcile_status, import_batch_id, created_at, updated_at
-           ) VALUES (?, ?, ?, 'Draft Imported Row', ?, 'daily_expense', 2500, 2500, 2500, 2500, 1, 'draft_import', ?, ?, ?)`,
-        )
-        .bind(draftItemId, app.admin.spaceId, draftOrderId, app.foodCatId, draftBatchId, nowIso, nowIso),
-    ]);
+    app.db.tx(() => {
+      app.db.run(
+        `INSERT INTO import_batches (id, space_id, created_by_user_id, source_platform, filename, status, created_at)
+         VALUES (?, ?, ?, 'demo_csv', 'demo.csv', 'draft', ?)`,
+        draftBatchId,
+        app.admin.spaceId,
+        app.admin.userId,
+        nowIso,
+      );
+      app.db.run(
+        `INSERT INTO payments (
+           id, space_id, funding_account_id, payer_user_id, idempotency_key, currency,
+           amount_cents, base_amount_cents, fx_source, paid_at, paid_on, reconcile_status,
+           import_batch_id, created_by_user_id, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, 'draft-idem-1', 'CNY', 2500, 2500, 'same_currency', ?, '2026-06-15', 'draft_import', ?, ?, ?, ?)`,
+        draftPaymentId,
+        app.admin.spaceId,
+        app.fundingAccountId,
+        app.admin.userId,
+        nowIso,
+        draftBatchId,
+        app.admin.userId,
+        nowIso,
+        nowIso,
+      );
+      app.db.run(
+        `INSERT INTO orders (
+           id, space_id, payment_id, merchant_name, currency, subtotal_cents,
+           allocated_payment_cents, allocated_base_cents, ordered_on, reconcile_status,
+           import_batch_id, created_at, updated_at
+         ) VALUES (?, ?, ?, 'Draft Merchant', 'CNY', 2500, 2500, 2500, '2026-06-15', 'draft_import', ?, ?, ?)`,
+        draftOrderId,
+        app.admin.spaceId,
+        draftPaymentId,
+        draftBatchId,
+        nowIso,
+        nowIso,
+      );
+      app.db.run(
+        `INSERT INTO order_items (
+           id, space_id, order_id, title, category_id, accounting_type, gross_order_cents,
+           allocated_order_cents, allocated_payment_cents, allocated_base_cents,
+           is_estimated, reconcile_status, import_batch_id, created_at, updated_at
+         ) VALUES (?, ?, ?, 'Draft Imported Row', ?, 'daily_expense', 2500, 2500, 2500, 2500, 1, 'draft_import', ?, ?, ?)`,
+        draftItemId,
+        app.admin.spaceId,
+        draftOrderId,
+        app.foodCatId,
+        draftBatchId,
+        nowIso,
+        nowIso,
+      );
+    });
 
     // Verify via Web API GET /review-queue
     const webQueue = await expectJson<ReviewQueueResult>(
@@ -559,11 +599,10 @@ describe("T11 review queue closure (MCP resolve_review_item + Web review queue A
     });
     const overAlert = webQueue.reimbursements.find((r) => r.reimbursement_id === paidReimb.reimbursement.id)!;
     expect(overAlert).toMatchObject({
-      status: "over_reimbursed",
+      status: "paid",
       over_reimbursed_base_cents: 2000,
-      available_over_reimbursed_base_cents: 2000,
       alert_kind: "over_reimbursed",
-      recommended_action: "record_adjustment",
+      recommended_action: "record_cash_return",
     });
 
     expect(webQueue.counts).toEqual({
@@ -631,10 +670,10 @@ describe("T11 review queue closure (MCP resolve_review_item + Web review queue A
     expect(overHint.resolved).toBe(false);
     expect(overHint.next_step).toMatchObject({
       tool: "manage_reimbursement",
-      action: "record_adjustment",
+      action: "record_cash_return",
       params: {
         reimbursement_id: paidReimb.reimbursement.id,
-        allowed_adjustment_types: ["cash_return", "next_claim_offset"],
+        over_reimbursed_items: [{ order_item_id: reimbOrderItemId, over_reimbursed_base_cents: 2000 }],
       },
     });
 
@@ -897,7 +936,7 @@ describe("T11 review queue closure (MCP resolve_review_item + Web review queue A
         {
           idempotency_key: "t11-adj-pay-r1",
           order_item_id: itemA,
-          cash_payout_base_cents: 8000,
+          payout_base_cents: 8000,
           reimbursed_account_id: app.fundingAccountId,
         },
         app.admin,
@@ -928,12 +967,11 @@ describe("T11 review queue closure (MCP resolve_review_item + Web review queue A
     const itemB = buyB.items[0]!.id;
 
     // 1. Violation: below refunded lower bound -> rejected with full rollback (Web API + MCP)
-    const versionBefore = (
-      await app.db
-        .prepare("SELECT version FROM payments WHERE id = ?")
-        .bind(buyA.payment.id)
-        .first<{ version: number }>()
-    )!.version;
+    const versionBefore = app.db.value<number>(
+      "SELECT version FROM payments WHERE id = ?",
+      "version",
+      buyA.payment.id,
+    )!;
 
     await expectError(
       await app.post(
@@ -999,17 +1037,17 @@ describe("T11 review queue closure (MCP resolve_review_item + Web review queue A
     );
 
     // Verify full rollback: 0 allocation_adjustments rows & unchanged payment version
-    const adjCountAfterFails = await app.db
-      .prepare("SELECT COUNT(*) AS count FROM allocation_adjustments WHERE order_item_id = ?")
-      .bind(itemA)
-      .first<number>("count");
+    const adjCountAfterFails = app.db.value<number>(
+      "SELECT COUNT(*) AS count FROM allocation_adjustments WHERE order_item_id = ?",
+      "count",
+      itemA,
+    );
     expect(adjCountAfterFails).toBe(0);
-    const versionAfterFails = (
-      await app.db
-        .prepare("SELECT version FROM payments WHERE id = ?")
-        .bind(buyA.payment.id)
-        .first<{ version: number }>()
-    )!.version;
+    const versionAfterFails = app.db.value<number>(
+      "SELECT version FROM payments WHERE id = ?",
+      "version",
+      buyA.payment.id,
+    )!;
     expect(versionAfterFails).toBe(versionBefore);
 
     // 2. Valid adjust_frozen_allocation via MCP: lower itemA from 10000 -> 6000
@@ -1052,16 +1090,16 @@ describe("T11 review queue closure (MCP resolve_review_item + Web review queue A
     expect(adjMcp.data.affected_reimbursements).toEqual([
       expect.objectContaining({
         id: reimb.reimbursement.id,
-        status: "over_reimbursed",
+        status: "paid",
         over_reimbursed_base_cents: 3000,
       }),
     ]);
 
     // Verify allocation_adjustments row persisted
-    const adjRow = await app.db
-      .prepare("SELECT reason, new_allocated_base_cents FROM allocation_adjustments WHERE order_item_id = ?")
-      .bind(itemA)
-      .first<{ reason: string; new_allocated_base_cents: number }>();
+    const adjRow = app.db.get<{ reason: string; new_allocated_base_cents: number }>(
+      "SELECT reason, new_allocated_base_cents FROM allocation_adjustments WHERE order_item_id = ?",
+      itemA,
+    );
     expect(adjRow).toEqual({
       reason: "合并支付拆单核对，归位订单A分摊至 60.00",
       new_allocated_base_cents: 6000,
@@ -1271,6 +1309,25 @@ describe("T11 review queue closure (MCP resolve_review_item + Web review queue A
     );
     const hotelItemId = advBuy.items[0]!.id;
 
+    const advBuy2 = await expectJson<PurchaseResponse>(
+      await app.post(
+        `${app.personal}/purchases`,
+        {
+          idempotency_key: "t11-hint-buy-2",
+          funding_account_id: app.fundingAccountId,
+          merchant_name: "Demo Hotel 2",
+          title: "Hotel Stay 2",
+          category_id: app.travelCatId,
+          accounting_type: "reimbursable_advance",
+          subtotal_cents: 10000,
+          amount_cents: 10000,
+        },
+        app.admin,
+      ),
+      201,
+    );
+    const hotelItemId2 = advBuy2.items[0]!.id;
+
     const draftClaim = await expectJson<{ reimbursement: ReimbursementRecord }>(
       await app.post(
         `${app.personal}/reimbursements`,
@@ -1287,7 +1344,7 @@ describe("T11 review queue closure (MCP resolve_review_item + Web review queue A
         `${app.personal}/reimbursements`,
         {
           title: "Submitted Hotel Claim",
-          items: [{ order_item_id: hotelItemId, claimed_base_cents: 4000 }],
+          items: [{ order_item_id: hotelItemId2, claimed_base_cents: 4000 }],
         },
         app.admin,
       ),
@@ -1298,11 +1355,19 @@ describe("T11 review queue closure (MCP resolve_review_item + Web review queue A
       200,
     );
 
-    // Refund 7000 -> post_refund_base = 3000 -> both submittedClaim (4000 > 3000) and draftClaim become flagged!
+    // Refund 7000 on both -> post_refund_base = 3000 -> both submittedClaim (4000 > 3000) and draftClaim (6000 > 3000) become flagged!
     await expectJson<RefundResponse>(
       await app.post(
         `${app.personal}/refunds`,
         { idempotency_key: "t11-hint-ref", order_item_id: hotelItemId, amount_cents: 7000 },
+        app.admin,
+      ),
+      201,
+    );
+    await expectJson<RefundResponse>(
+      await app.post(
+        `${app.personal}/refunds`,
+        { idempotency_key: "t11-hint-ref-2", order_item_id: hotelItemId2, amount_cents: 7000 },
         app.admin,
       ),
       201,
@@ -1315,7 +1380,7 @@ describe("T11 review queue closure (MCP resolve_review_item + Web review queue A
         {
           action: "resolve_reimbursement_excess_hint",
           reimbursement_id: submittedClaim.reimbursement.id,
-          items: [{ order_item_id: hotelItemId, claimed_base_cents: 3000 }],
+          items: [{ order_item_id: hotelItemId2, claimed_base_cents: 3000 }],
         },
         app.admin,
       ),
@@ -1515,10 +1580,7 @@ describe("T11 review queue closure (MCP resolve_review_item + Web review queue A
     );
 
     // 5. Space status='deleting' barrier rejects both read & write
-    await app.db
-      .prepare("UPDATE spaces SET status = 'deleting', deleting_requested_at = ? WHERE id = ?")
-      .bind(app.clock.nowIso(), app.admin.spaceId)
-      .run();
+    app.db.run("UPDATE spaces SET status = 'deleting', deleting_requested_at = ? WHERE id = ?", app.clock.nowIso(), app.admin.spaceId);
 
     await expectError(await app.get(`${app.personal}/review-queue`, app.admin), 403, "space_access_required");
     await expectError(
@@ -1537,58 +1599,9 @@ describe("T11 review queue closure (MCP resolve_review_item + Web review queue A
     expect(deletingMcp.isError).toBe(true);
     expect(deletingMcp.data.error).toBe("space_access_required");
   });
-
-  it("stays compatible with pre-T9 migration prefixes (upToPrefix='0007') without reimbursements table", async () => {
-    const app = await setup({ upToPrefix: "0007" });
-
-    const estBuy = await expectJson<PurchaseResponse>(
-      await app.post(
-        `${app.personal}/purchases`,
-        {
-          idempotency_key: "t11-prefix-0007",
-          funding_account_id: app.fundingAccountId,
-          merchant_name: "Demo Prefix Store",
-          title: "Legacy Prefix Item",
-          category_id: app.foodCatId,
-          subtotal_cents: 1500,
-          amount_cents: 1500,
-          is_estimated: true,
-        },
-        app.admin,
-      ),
-      201,
-    );
-
-    const queue = await expectJson<ReviewQueueResult>(
-      await app.get(`${app.personal}/review-queue`, app.admin),
-      200,
-    );
-    expect(queue.reimbursements).toEqual([]);
-    expect(queue.order_items).toHaveLength(1);
-    expect(queue.payments).toHaveLength(1);
-
-    const resolved = await expectJson<ResolveItemResult>(
-      await app.post(
-        `${app.personal}/review-queue/resolve`,
-        { action: "resolve_item", order_item_id: estBuy.items[0]!.id },
-        app.admin,
-      ),
-      200,
-    );
-    expect(resolved.payment_cleared).toBe(true);
-
-    const after = await expectJson<ReviewQueueResult>(
-      await app.get(`${app.personal}/review-queue`, app.admin),
-      200,
-    );
-    expect(after.total_count).toBe(0);
-  });
 });
 
 describe("Web pending transaction center", () => {
-  afterEach(async () => {
-    await reset();
-  });
 
   async function fixture() {
     const app = await setup();
@@ -1702,20 +1715,15 @@ describe("Web pending transaction center", () => {
     await expectJson(await a.confirm(change), 200);
     await expectJson(await a.confirm(change), 409);
     expect(
-      await a.db
-        .prepare("SELECT SUM(amount_cents) AS n FROM payment_legs WHERE funding_account_id=?")
-        .bind(other)
-        .first("n"),
+      a.db.value<number>("SELECT SUM(amount_cents) AS n FROM payment_legs WHERE funding_account_id=?", "n", other),
     ).toBe(100);
     expect(
-      await a.db
-        .prepare("SELECT SUM(amount_cents) AS n FROM payment_legs WHERE leg_type!='funding_account'")
-        .first("n"),
+      a.db.value<number>("SELECT SUM(amount_cents) AS n FROM payment_legs WHERE leg_type!='funding_account'", "n"),
     ).toBe(10);
     expect((await a.history()).rules).toEqual(history.rules);
     await expectJson(await a.confirm({ action: "forget", rule_id: history.rules[0]!.id }), 200);
     expect((await a.history()).rules).toEqual([]);
-    expect((await a.db.prepare("PRAGMA foreign_key_check").all()).results).toEqual([]);
+    expect(a.db.all("PRAGMA foreign_key_check")).toEqual([]);
   });
 
   it("rolls back every row and its history on protected, stale or draft payment", async () => {
@@ -1732,15 +1740,12 @@ describe("Web pending transaction center", () => {
       "allocation_frozen=0,manually_edited_at='2026-01-01T00:00:00Z'",
       "manually_edited_at=NULL,reconcile_status='draft_import'",
     ]) {
-      await a.db
-        .prepare("UPDATE order_items SET " + set + " WHERE id=?")
-        .bind(second.items[0]!.id)
-        .run();
+      a.db.run("UPDATE order_items SET " + set + " WHERE id=?", second.items[0]!.id);
       await expectJson(await a.confirm(body), 409);
     }
     expect(await a.history()).toMatchObject({ rules: [], events: [] });
-    expect(await a.db.prepare("SELECT COUNT(*) AS n FROM payment_legs").first("n")).toBe(0);
-    expect(await a.db.prepare("SELECT SUM(version) AS n FROM payments").first("n")).toBe(2);
+    expect(a.db.value<number>("SELECT COUNT(*) AS n FROM payment_legs", "n")).toBe(0);
+    expect(a.db.value<number>("SELECT SUM(version) AS n FROM payments", "n")).toBe(2);
   });
 
   it("rejects bearer credentials, missing CSRF and cross-space reads and writes", async () => {
@@ -1771,24 +1776,25 @@ describe("Web pending transaction center", () => {
     const order = await a.purchase("demo-import");
     const item = order.items[0]!.id;
     const body = a.fund(order);
-    await a.db.batch([
-      a.db
-        .prepare(
-          `INSERT INTO import_batches (id,space_id,created_by_user_id,source_platform,filename,status,created_at)
-        VALUES ('pending',?,?,'demo','demo.csv','committing',?)`,
-        )
-        .bind(a.admin.spaceId, a.admin.userId, a.clock.nowIso()),
-      a.db.prepare("UPDATE payments SET import_batch_id='pending' WHERE id=?").bind(order.payment.id),
-    ]);
+    a.db.tx(() => {
+      a.db.run(
+        `INSERT INTO import_batches (id,space_id,created_by_user_id,source_platform,filename,status,created_at)
+         VALUES ('pending',?,?,'demo','demo.csv','committing',?)`,
+        a.admin.spaceId,
+        a.admin.userId,
+        a.clock.nowIso(),
+      );
+      a.db.run("UPDATE payments SET import_batch_id='pending' WHERE id=?", order.payment.id);
+    });
     await expectJson(await a.confirm(body), 409);
     await expectJson(await a.get(a.base + "/target?order_item_id=" + item, a.admin), 404);
-    await a.db.batch([
-      a.db.prepare("UPDATE import_batches SET status='committed' WHERE id='pending'"),
-      a.db.prepare("UPDATE order_items SET reconcile_status='needs_review' WHERE id=?").bind(item),
-    ]);
+    a.db.tx(() => {
+      a.db.run("UPDATE import_batches SET status='committed' WHERE id='pending'");
+      a.db.run("UPDATE order_items SET reconcile_status='needs_review' WHERE id=?", item);
+    });
     await expectJson(await a.confirm(body), 409);
     expect((await a.history()).events).toEqual([]);
-    await a.db.prepare("UPDATE order_items SET reconcile_status='reconciled' WHERE id=?").bind(item).run();
+    a.db.run("UPDATE order_items SET reconcile_status='reconciled' WHERE id=?", item);
     await expectJson(await a.confirm(body), 200);
   });
 
@@ -1812,9 +1818,7 @@ describe("Web pending transaction center", () => {
       await a.confirm({ action: "reject_refund_candidate", refund_id: refund.id, expected_version: 1 }),
       200,
     );
-    expect(
-      await a.db.prepare("SELECT allocation_frozen FROM order_items WHERE id=?").bind(item).first("allocation_frozen"),
-    ).toBe(0);
+    expect(a.db.value<number>("SELECT allocation_frozen FROM order_items WHERE id=?", "allocation_frozen", item)).toBe(0);
     await expectJson(
       await a.confirm({
         action: "link_orphan_refund",
@@ -1840,9 +1844,7 @@ describe("Web pending transaction center", () => {
       201,
     );
     await expectJson(await a.confirm({ action: "unlink", event_id: events[0]!.id }), 409);
-    expect(
-      await a.db.prepare("SELECT SUM(amount_cents) AS n FROM refunds WHERE order_item_id=?").bind(item).first("n"),
-    ).toBe(60);
+    expect(a.db.value<number>("SELECT SUM(amount_cents) AS n FROM refunds WHERE order_item_id=?", "n", item)).toBe(60);
     expect((await a.history()).events).toEqual(events);
   });
 
@@ -1886,9 +1888,7 @@ describe("Web pending transaction center", () => {
     const undo = { action: "unlink", event_id: events[0]!.id };
     await expectJson(await a.confirm(undo), 200);
     await expectJson(await a.confirm(undo), 409);
-    expect(
-      await a.db.prepare("SELECT allocation_frozen FROM order_items WHERE id=?").bind(item).first("allocation_frozen"),
-    ).toBe(1);
+    expect(a.db.value<number>("SELECT allocation_frozen FROM order_items WHERE id=?", "allocation_frozen", item)).toBe(1);
     expect(await expectJson(await a.get(a.base, a.admin), 200)).toMatchObject({
       refunds: [{ id: refund.id, match_status: "unmatched", version: 3 }],
     });

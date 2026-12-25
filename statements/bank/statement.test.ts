@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import iconv from "iconv-lite";
 import { test } from "vitest";
 import { draft, preview, type Mapping } from "./statement.ts";
 import { requestHash } from "../batches.ts";
@@ -116,4 +117,12 @@ test("scoped local confirmation binds raw file, mapping, operation and ordered c
   assert.throws(() => draft(Buffer.concat([bytes,Buffer.from("\n")]),map,code));
   map.accounts.A.funding_account_id = "other";
   assert.throws(() => draft(bytes,map,code));
+});
+
+test("decodes GB18030 bank CSV automatically via shared decodeCsvText (L-07)", () => {
+  const gbkBytes = iconv.encode(["日,户,借,贷,余,号,类,共同,原,对端,币,注", charge].join("\r\n"), "gb18030");
+  const jan = preview(gbkBytes, mapping);
+  assert.equal(jan.entries[0]?.row.bank_ref_no, "001");
+  assert.equal(jan.summary.balances[0]?.movement_cents, 20000);
+  assert.ok(jan.confirmation);
 });
