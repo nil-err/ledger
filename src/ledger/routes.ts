@@ -169,6 +169,7 @@ export function registerLedgerRoutes(app: Hono<WebEnv>, { clock }: AppDeps): voi
     return c.json(
       upsertMonthlyEvidenceDraft(ingestOrWebActorOf(c), c.req.param("spaceId")!, c.req.param("month")!, body, {
         minimalReceipt: Boolean(c.get("patPrincipal")),
+        idempotencyKey: c.get("patPrincipal") ? c.req.header("Idempotency-Key") : undefined,
       }),
     );
   });

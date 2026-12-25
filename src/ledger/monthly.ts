@@ -3,7 +3,7 @@ import { assertSpaceWrite } from "../auth/spaces";
 import type { LedgerDb } from "../platform/sqlite";
 import { assertKeys } from "./bill-model";
 import { resolveActiveSpace, type ActorContext } from "./dictionaries";
-import { computeRequestHashSync } from "./idempotency";
+import { computeRequestHashSync, executeIdempotentCommand, parseIdempotencyKey } from "./idempotency";
 import { object, requiredText } from "./import-rows";
 import { safeSignedMinorUnits as cents } from "./purchase-amounts";
 import { getSpendingSummary } from "./queries";
@@ -568,7 +568,7 @@ export function upsertMonthlyEvidenceDraft(
   spaceId: string,
   month: string,
   input: Record<string, unknown>,
-  options: { minimalReceipt?: boolean } = {},
+  options: { minimalReceipt?: boolean; idempotencyKey?: string | undefined } = {},
 ): { space_id: string; month: string; draft: MonthlyEvidenceDraft } | MonthlyEvidenceDraftReceipt {
   period(month);
   assertKeys(input, ["sources", "statements"]);
@@ -587,9 +587,11 @@ export function upsertMonthlyEvidenceDraft(
     input.statements !== undefined ? parseStatementEvidence(accounts, input.statements) : undefined;
 
   const nowIso = ctx.clock.nowIso();
-  const saved = ctx.db.tx(() => {
+  const verifyAccess = () => {
     ctx.assertCredential();
     assertSpaceWrite(ctx.db, space.id, ctx.userId);
+  };
+  function save() {
     const existing = ctx.db.get<DraftRow>(
       `SELECT space_id, month, sources_json, statements_json, updated_by_user_id, created_at, updated_at
        FROM monthly_evidence_drafts WHERE space_id = ? AND month = ?`,
@@ -628,18 +630,30 @@ export function upsertMonthlyEvidenceDraft(
       space.id,
       month,
     )!;
-  });
-
-  if (minimalReceipt) {
-    return {
-      ok: true,
-      space_id: space.id,
-      month,
-      updated_at: saved.updated_at,
-      ...(parsedSources !== undefined ? { sources: parsedSources } : {}),
-      ...(parsedStatements !== undefined ? { statements: parsedStatements } : {}),
-    };
   }
+
+  const receipt = (updated_at: string): MonthlyEvidenceDraftReceipt => ({
+    ok: true, space_id: space.id, month, updated_at,
+    ...(parsedSources !== undefined ? { sources: parsedSources } : {}),
+    ...(parsedStatements !== undefined ? { statements: parsedStatements } : {}),
+  });
+  if (minimalReceipt && options.idempotencyKey !== undefined) {
+    // Use the durable draft namespace. A comma is forbidden in batch keys,
+    // so evidence receipts cannot alias a batch. Never cache account data.
+    const { result } = executeIdempotentCommand({
+      db: ctx.db, clock: ctx.clock, spaceId: space.id, actorUserId: ctx.userId,
+      credentialNamespace: ctx.credentialNamespace, scope: "import_batch_draft",
+      idempotencyKey: "evidence," + parseIdempotencyKey(options.idempotencyKey, 288),
+      canonicalPayload: { month, input }, verifyAccess,
+      run: () => ({ resourceId: month, result: { updated_at: save().updated_at } }),
+    });
+    return receipt(result.updated_at);
+  }
+  const saved = ctx.db.tx(() => {
+    verifyAccess();
+    return save();
+  });
+  if (minimalReceipt) return receipt(saved.updated_at);
 
   return {
     space_id: space.id,

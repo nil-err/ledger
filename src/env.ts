@@ -11,6 +11,7 @@ export interface LedgerEnv {
   OBJECTS?: FileObjectStore;
   ASSETS?: StaticAssetHandler | undefined;
   PUBLIC_ORIGIN?: string;
+  LETTERROOST_BASE_URL?: string;
   RECONCILIATION_DAY_ENABLED?: string;
   MCP_ALLOWED_ORIGINS?: string;
   JWT_SIGNING_SECRET?: string;
