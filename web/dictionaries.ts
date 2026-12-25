@@ -1,15 +1,21 @@
 import {
   buildAccountUpdatePayload,
-  centsToDecimalString,
-  parseDecimalToCents,
   parseOptionalDay,
   type AccountKind,
   type FundingSubtype,
 } from "./account-payload";
+import { centsToYuanInput, formatMoney, parseOptionalYuanToCents, parseYuanToCents } from "./format";
+import { field, node, textInput } from "./ui";
 
 export type { AccountKind, FundingSubtype };
-export type TransferType = "bank_transfer" | "credit_repayment" | "top_up" | "withdrawal"
-  | "investment_purchase" | "investment_redeem" | "other";
+export type TransferType =
+  | "bank_transfer"
+  | "credit_repayment"
+  | "top_up"
+  | "withdrawal"
+  | "investment_purchase"
+  | "investment_redeem"
+  | "other";
 export type CategoryDirection = "expense" | "income";
 
 export interface SpaceSummary {
@@ -87,39 +93,39 @@ export const DICTIONARY_ERRORS: Readonly<Record<string, string>> = {
   invalid_funding_subtype: "资金账户必须选择子类型，支付渠道不可设置子类型。",
   invalid_currency: "币种需为三个大写字母，例如 CNY。",
   invalid_billing_schedule: "账单日和还款日仅信用卡可用，须为 1–31 的整数。",
-  invalid_balance_snapshot: "余额校准快照仅资金账户可用，请输入最多两位小数的有效金额。",
+  invalid_balance_snapshot: "余额快照仅资金账户可用，请输入最多两位小数的有效金额。",
   account_not_found: "未找到该账户。",
   account_name_exists: "同一空间同类型下已存在同名账户。",
-  account_in_use: "该账户已被历史流转或记账记录引用，无法硬删除，请使用归档。",
+  account_in_use: "该账户已有历史记账或流转记录，无法删除，请改为归档。",
   account_archived: "已归档的资金账户不可用于新建内部流转。",
-  funding_account_required: "内部流转仅允许选择同空间的两个资金账户（不可选支付渠道）。",
+  funding_account_required: "内部流转只能在两个资金账户之间进行。",
   same_transfer_account: "转出账户与转入账户不能相同。",
   invalid_category_name: "请输入 1–120 个字符的分类名称。",
-  invalid_category_level: "分类仅支持一级或二级，且创建后不可更改层级。",
-  invalid_category_parent: "二级分类必须归属于同一空间下的一级分类。",
-  category_max_depth_exceeded: "分类最多仅支持两层，不可在二级分类下继续建子分类。",
+  invalid_category_level: "分类仅支持一级或二级，创建后不可变更层级。",
+  invalid_category_parent: "二级分类必须选择所属的一级分类。",
+  category_max_depth_exceeded: "分类最多两层，不能在二级分类下再建子分类。",
   invalid_sort_order: "排序值必须为整数。",
   category_not_found: "未找到该分类。",
-  category_name_exists: "同一父级下已存在同名分类。",
-  category_in_use: "该分类下存在子分类或历史记录引用，无法硬删除，请使用归档。",
+  category_name_exists: "同级分类下已存在同名项。",
+  category_in_use: "该分类下仍有子分类或历史记录，无法删除，请改为归档。",
   invalid_direction: "请选择支出或收入分类。",
   invalid_archive_flag: "归档状态无效。",
   invalid_beneficiary_id: "请选择当前空间的受益人。",
   invalid_beneficiary_name: "请输入有效的受益人名称。",
   invalid_linked_user_id: "请选择当前空间的成员。",
   invalid_default_category_id: "请选择当前空间的支出分类。",
-  beneficiaries_unavailable: "当前空间暂不支持受益人字典。",
+  beneficiaries_unavailable: "当前空间暂不支持受益人设置。",
   beneficiary_not_found: "未找到该受益人。",
   beneficiary_already_exists: "当前空间已有同名受益人。",
-  beneficiary_in_use: "该受益人已被历史记录引用，请使用归档。",
-  missing_beneficiary_updates: "请至少填写一项受益人变更。",
-  invalid_transfer_type: "请选择有效的内部流转类型。",
-  invalid_amount: "金额必须为正数（最多两位小数）。",
-  invalid_fx_conversion: "跨币种流转需提供本位币实结金额或整数汇率比率。",
-  invalid_calendar_date: "请输入有效的公历日期（YYYY-MM-DD）。",
-  invalid_idempotency_key: "幂等键无效。",
-  idempotency_conflict: "幂等键已被不同请求内容占用，请勿复用。",
-  idempotency_forbidden: "无权复用其他用户或凭证的幂等键。",
+  beneficiary_in_use: "该受益人已被历史记录引用，无法删除，请改为归档。",
+  missing_beneficiary_updates: "请至少填写一项变更内容。",
+  invalid_transfer_type: "请选择有效的流转类型。",
+  invalid_amount: "金额必须大于 0（最多两位小数）。",
+  invalid_fx_conversion: "跨币种流转请填写折合本位币金额或汇率。",
+  invalid_calendar_date: "请输入有效日期（YYYY-MM-DD）。",
+  invalid_idempotency_key: "请求标识无效，请重试。",
+  idempotency_conflict: "重复提交的参数不一致，请刷新后重试。",
+  idempotency_forbidden: "无权复用该请求标识。",
 };
 
 const ACCOUNT_KIND_LABEL: Record<AccountKind, string> = {
@@ -146,27 +152,6 @@ const TRANSFER_TYPE_LABEL: Record<TransferType, string> = {
   other: "其他",
 };
 
-function node<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) {
-  const el = document.createElement(tag);
-  if (text !== undefined) el.textContent = text;
-  if (className) el.className = className;
-  return el;
-}
-
-function field(label: string, control: HTMLInputElement | HTMLSelectElement) {
-  const wrapper = node("label", label);
-  wrapper.append(control);
-  return wrapper;
-}
-
-function textInput(name: string, value = "", type = "text") {
-  const input = node("input");
-  input.type = type;
-  input.name = name;
-  input.value = value;
-  return input;
-}
-
 function selectInput<T extends string>(name: string, entries: readonly (readonly [T, string])[], selected?: T) {
   const select = node("select");
   select.name = name;
@@ -179,37 +164,19 @@ function selectInput<T extends string>(name: string, entries: readonly (readonly
   return select;
 }
 
-function formatCents(cents: number, currency: string): string {
-  const negative = cents < 0;
-  const abs = Math.abs(cents);
-  const whole = Math.floor(abs / 100);
-  const frac = String(abs % 100).padStart(2, "0");
-  return `${currency} ${negative ? "-" : ""}${whole.toLocaleString("en-US")}.${frac}`;
-}
-
-async function runButton(
-  button: HTMLButtonElement,
-  deps: DictionaryUiDeps,
-  task: () => Promise<void>,
-) {
+async function runButton(button: HTMLButtonElement, deps: DictionaryUiDeps, task: () => Promise<void>) {
   deps.inform("");
   button.disabled = true;
   try {
     await task();
   } catch (error) {
-    const message = error instanceof Error ? error.message : "操作失败，请稍后重试。";
-    deps.inform(message, true);
+    deps.inform(error instanceof Error ? error.message : "操作失败，请稍后重试。", true);
   } finally {
     button.disabled = false;
   }
 }
 
-function actionButton(
-  label: string,
-  deps: DictionaryUiDeps,
-  task: () => Promise<void>,
-  className?: string,
-) {
+function actionButton(label: string, deps: DictionaryUiDeps, task: () => Promise<void>, className?: string) {
   const btn = node("button", label, className);
   btn.type = "button";
   btn.addEventListener("click", () => void runButton(btn, deps, task));
@@ -241,27 +208,26 @@ export function accountsPanel(
 ): HTMLElement {
   const panel = node("section", undefined, "panel");
   panel.append(
-    node("h2", "账户字典（资金账户与支付渠道）"),
-    node(
-      "p",
-      "区分资金来源（Funding Account，支持余额校准快照与信用卡账单日/还款日）与支付通道（Payment Channel）。已被历史记录引用的账户请归档以保留完整引用。",
-      "muted",
-    ),
+    node("h2", "账户管理"),
+    node("p", "资金账户记录银行卡、现金或零钱余额；支付渠道记录微信支付、支付宝等付款入口。有流水的账户可归档停用。", "muted"),
   );
 
   const base = `/api/spaces/${space.id}/accounts`;
-  let accounts = [...initialAccounts];
-  let showArchived = true;
+  const accounts = [...initialAccounts];
+  let showArchived = false;
 
   const kindSelect = selectInput<AccountKind>("account_kind", [
-    ["funding_account", "资金账户（Funding Account）"],
-    ["payment_channel", "支付渠道（Payment Channel）"],
+    ["funding_account", "资金账户（银行卡 / 零钱 / 现金）"],
+    ["payment_channel", "支付渠道（微信支付 / 支付宝）"],
   ]);
-  const subtypeSelect = selectInput("funding_subtype", Object.entries(FUNDING_SUBTYPE_LABEL));
+  const subtypeSelect = selectInput(
+    "funding_subtype",
+    Object.entries(FUNDING_SUBTYPE_LABEL) as [FundingSubtype, string][],
+  );
   const nameInput = textInput("name", "");
   nameInput.required = true;
   nameInput.maxLength = 120;
-  nameInput.placeholder = "例如：示例借记卡 / 示例支付渠道";
+  nameInput.placeholder = "例如：日常储蓄卡 / 微信零钱";
 
   const currencyInput = textInput("currency", space.base_currency);
   currencyInput.required = true;
@@ -275,12 +241,13 @@ export function accountsPanel(
   dueInput.min = "1";
   dueInput.max = "31";
   const snapshotInput = textInput("balance_snapshot", "");
+  snapshotInput.inputMode = "decimal";
   snapshotInput.placeholder = "可选，如 1250.00";
 
-  const subtypeField = field("资金子类型", subtypeSelect);
+  const subtypeField = field("账户子类型", subtypeSelect);
   const billingField = field("账单日 (1-31)", billingInput);
   const dueField = field("还款日 (1-31)", dueInput);
-  const snapshotField = field("初始余额快照", snapshotInput);
+  const snapshotField = field("初始余额（元，可选）", snapshotInput);
 
   function syncCreateVisibility() {
     const isFunding = kindSelect.value === "funding_account";
@@ -297,7 +264,7 @@ export function accountsPanel(
   const createForm = formBlock(
     "新增账户",
     [
-      field("账户层级", kindSelect),
+      field("账户类型", kindSelect),
       subtypeField,
       field("账户名称", nameInput),
       field("币种", currencyInput),
@@ -322,7 +289,7 @@ export function accountsPanel(
           if (b !== null) payload.billing_day = b;
           if (d !== null) payload.due_day = d;
         }
-        const cents = parseDecimalToCents(String(values.get("balance_snapshot") ?? ""), true);
+        const cents = parseOptionalYuanToCents(String(values.get("balance_snapshot") ?? ""), true);
         if (cents !== null) payload.balance_snapshot_cents = cents;
       }
       await deps.api(base, "POST", payload);
@@ -330,13 +297,16 @@ export function accountsPanel(
     },
   );
 
+  const archivedCount = accounts.filter((a) => a.is_archived).length;
   const filterBar = node("div", undefined, "toolbar");
-  const toggleBtn = actionButton("隐藏已归档", deps, async () => {
-    showArchived = !showArchived;
-    toggleBtn.textContent = showArchived ? "隐藏已归档" : "显示已归档";
-    renderList();
-  });
-  filterBar.append(toggleBtn);
+  if (archivedCount > 0) {
+    const toggleBtn = actionButton(`显示已归档（${archivedCount}）`, deps, async () => {
+      showArchived = !showArchived;
+      toggleBtn.textContent = showArchived ? "隐藏已归档" : `显示已归档（${archivedCount}）`;
+      renderList();
+    });
+    filterBar.append(toggleBtn);
+  }
 
   const list = node("ul", undefined, "record-list");
 
@@ -344,7 +314,7 @@ export function accountsPanel(
     list.replaceChildren();
     const visible = showArchived ? accounts : accounts.filter((a) => !a.is_archived);
     if (!visible.length) {
-      list.append(node("li", "暂无账户，请先新增资金账户或支付渠道。", "muted"));
+      list.append(node("li", "暂无可用账户，请先在上方新增。", "muted"));
       return;
     }
 
@@ -361,36 +331,39 @@ export function accountsPanel(
       }
       if (acct.balance_snapshot_cents !== null) {
         const snapTime = acct.balance_snapshot_at ? ` (${deps.formatDateTime(acct.balance_snapshot_at)})` : "";
-        metaParts.push(`余额快照 ${formatCents(acct.balance_snapshot_cents, acct.currency)}${snapTime}`);
+        metaParts.push(`余额快照 ${formatMoney(acct.balance_snapshot_cents, acct.currency)}${snapTime}`);
       }
       if (acct.is_archived) metaParts.push("已归档");
 
       info.append(node("strong", acct.name), node("span", metaParts.join(" · "), "muted detail"));
 
-      const id = textInput("account_id", acct.id);
-      id.readOnly = true;
-      id.size = 38;
-      info.append(field("账户 ID", id));
       const controls = node("div", undefined, "actions");
-      controls.append(
-        actionButton("复制账户 ID", deps, async () => {
-          try {
+      const copyBtn = actionButton(
+        "复制 ID",
+        deps,
+        async () => {
+          if (navigator.clipboard) {
             await navigator.clipboard.writeText(acct.id);
-            deps.inform("账户 ID 已复制。");
-          } catch {
-            id.select();
-            deps.inform("已选中账户 ID，请手动复制。");
+            deps.inform(`已复制「${acct.name}」的账户 ID。`);
+          } else {
+            window.prompt("请复制账户 ID：", acct.id);
           }
-        }),
+        },
+        "ghost-btn",
+      );
+      copyBtn.title = "复制账户 ID 供外部工具使用";
+
+      controls.append(
+        copyBtn,
         actionButton(acct.is_archived ? "恢复" : "归档", deps, async () => {
           await deps.api(`${base}/${acct.id}`, "PATCH", { is_archived: !acct.is_archived });
-          await deps.reload(acct.is_archived ? "账户已恢复。" : "账户已归档（历史引用已保留）。");
+          await deps.reload(acct.is_archived ? "账户已恢复。" : "账户已归档（历史记录已保留）。");
         }),
         actionButton(
           "删除",
           deps,
           async () => {
-            if (!window.confirm(`删除账户「${acct.name}」？若已被历史记录引用，请改为归档。`)) return;
+            if (!window.confirm(`删除账户「${acct.name}」？删除后不可恢复；已有流水请改为归档。`)) return;
             await deps.api(`${base}/${acct.id}`, "DELETE");
             await deps.reload("账户已删除。");
           },
@@ -425,14 +398,15 @@ export function accountsPanel(
         editDueInput = textInput("due_day", acct.due_day ? String(acct.due_day) : "", "number");
         editDueInput.min = "1";
         editDueInput.max = "31";
-        const editSnapshotInput = textInput("balance_snapshot", centsToDecimalString(acct.balance_snapshot_cents));
+        const editSnapshotInput = textInput("balance_snapshot", centsToYuanInput(acct.balance_snapshot_cents));
+        editSnapshotInput.inputMode = "decimal";
         editSnapshotInput.placeholder = "留空则清除快照";
         const recalibrateInput = node("input");
         recalibrateInput.type = "checkbox";
         recalibrateInput.name = "recalibrate_snapshot";
         recalibrateInput.value = "1";
         const recalibrateLabel = node("label", undefined, "checkbox-field");
-        recalibrateLabel.append(recalibrateInput, document.createTextNode("重新校准快照时间"));
+        recalibrateLabel.append(recalibrateInput, document.createTextNode("更新快照校准时间"));
 
         const editBillField = field("账单日", editBillingInput);
         const editDueField = field("还款日", editDueInput);
@@ -448,7 +422,7 @@ export function accountsPanel(
           field("子类型", editSubtypeSelect),
           editBillField,
           editDueField,
-          field("余额校准快照", editSnapshotInput),
+          field("余额快照（元）", editSnapshotInput),
           recalibrateLabel,
         );
       }
@@ -480,7 +454,9 @@ export function accountsPanel(
     }
   }
 
-  panel.append(createForm, filterBar, list);
+  panel.append(createForm);
+  if (filterBar.childElementCount > 0) panel.append(filterBar);
+  panel.append(list);
   renderList();
   return panel;
 }
@@ -494,14 +470,17 @@ export function categoriesPanel(
 ): HTMLElement {
   const panel = node("section", undefined, "panel");
   panel.append(
-    node("h2", "二级分类（Category）"),
-    node("p", "每个空间自动初始化默认中文二级分类，数据库严格限制最多两层无环且同父级不重名。", "muted"),
+    node("h2", "收支分类"),
+    node("p", "支持一级和二级分类，同级不能重名。点击一级分类可展开管理子分类。", "muted"),
   );
 
   const base = `/api/spaces/${space.id}/categories`;
   const tabs = node("div", undefined, "toolbar");
   const region = node("div");
-  for (const [value, label] of [["expense", "支出分类"], ["income", "收入分类"]] as const) {
+  for (const [value, label] of [
+    ["expense", "支出分类"],
+    ["income", "收入分类"],
+  ] as const) {
     const tab = node("button", label, value === direction ? "primary" : "");
     tab.type = "button";
     tab.setAttribute("aria-pressed", String(value === direction));
@@ -517,21 +496,27 @@ export function categoriesPanel(
     tab.dataset.direction = value;
     tabs.append(tab);
   }
-  tabs.append(actionButton("初始化默认分类", deps, async () => {
-    const { seeded_count } = await deps.api<{ seeded_count: number }>(`${base}/seed-defaults`, "POST", {});
-    await deps.reload(seeded_count > 0 ? `已补齐 ${seeded_count} 条默认分类。` : "默认分类已完整，无需补齐。");
-  }));
+  tabs.append(
+    actionButton("补齐默认分类", deps, async () => {
+      const { seeded_count } = await deps.api<{ seeded_count: number }>(`${base}/seed-defaults`, "POST", {});
+      await deps.reload(seeded_count > 0 ? `已补齐 ${seeded_count} 条默认分类。` : "默认分类已完整，无需补齐。");
+    }),
+  );
   region.append(categoryTreeEditor(base, direction, trees[direction], deps));
   panel.append(tabs, region);
   return panel;
 }
 
 function categoryTreeEditor(
-  base: string, direction: CategoryDirection, initialTree: CategoryTreeItem[], deps: DictionaryUiDeps,
+  base: string,
+  direction: CategoryDirection,
+  initialTree: CategoryTreeItem[],
+  deps: DictionaryUiDeps,
 ): HTMLElement {
   const editor = node("div");
   const query = `?direction=${direction}`;
-  let showArchived = true;
+  let showArchived = false;
+  let allExpanded = false;
   const level1Options = initialTree.map((root) => [root.id, root.name] as const);
 
   const levelSelect = selectInput<"1" | "2">("level", [
@@ -577,22 +562,33 @@ function categoryTreeEditor(
   );
 
   const toolbar = node("div", undefined, "toolbar");
-  const toggleBtn = actionButton("隐藏已归档", deps, async () => {
-    showArchived = !showArchived;
-    toggleBtn.textContent = showArchived ? "隐藏已归档" : "显示已归档";
-    renderTree();
+  const expandAllBtn = node("button", "展开全部子分类");
+  expandAllBtn.type = "button";
+  expandAllBtn.addEventListener("click", () => {
+    allExpanded = !allExpanded;
+    expandAllBtn.textContent = allExpanded ? "折叠全部子分类" : "展开全部子分类";
+    for (const el of treeContainer.querySelectorAll<HTMLDetailsElement>("details.category-group")) {
+      el.open = allExpanded;
+    }
   });
-  toolbar.append(toggleBtn);
+  toolbar.append(expandAllBtn);
 
-  const list = node("ul", undefined, "record-list category-tree");
+  const archivedCount = initialTree.reduce(
+    (sum, root) => sum + (root.is_archived ? 1 : 0) + root.children.filter((c) => c.is_archived).length,
+    0,
+  );
+  if (archivedCount > 0) {
+    const toggleBtn = actionButton(`显示已归档（${archivedCount}）`, deps, async () => {
+      showArchived = !showArchived;
+      toggleBtn.textContent = showArchived ? "隐藏已归档" : `显示已归档（${archivedCount}）`;
+      renderTree();
+    });
+    toolbar.append(toggleBtn);
+  }
 
-  function renderCategoryItem(cat: CategoryItem, isChild: boolean) {
-    const li = node("li", undefined, `${isChild ? "category-child" : "category-parent"}${cat.is_archived ? " archived-row" : ""}`);
-    const info = node("div");
-    const meta = [`${cat.level === 1 ? "一级" : "二级"}`, `排序 ${cat.sort_order}`];
-    if (cat.is_archived) meta.push("已归档");
-    info.append(node("strong", cat.name), node("span", meta.join(" · "), "muted detail"));
+  const treeContainer = node("div", undefined, "category-accordion");
 
+  function renderCategoryActions(cat: CategoryItem) {
     const controls = node("div", undefined, "actions");
     controls.append(
       actionButton(cat.is_archived ? "恢复" : "归档", deps, async () => {
@@ -603,16 +599,19 @@ function categoryTreeEditor(
         "删除",
         deps,
         async () => {
-          if (!window.confirm(`删除分类「${cat.name}」？若存在子分类或历史引用，请改为归档。`)) return;
+          if (!window.confirm(`删除分类「${cat.name}」？删除后不可恢复；有子分类或历史记录请改为归档。`)) return;
           await deps.api(`${base}/${cat.id}${query}`, "DELETE");
           await deps.reload("分类已删除。");
         },
         "danger",
       ),
     );
+    return controls;
+  }
 
-    const editor = node("details", undefined, "inline-edit");
-    editor.append(node("summary", "编辑"));
+  function renderEditDetails(cat: CategoryItem) {
+    const editorDetails = node("details", undefined, "inline-edit");
+    editorDetails.append(node("summary", "编辑"));
     const editName = textInput("name", cat.name);
     editName.required = true;
     editName.maxLength = 120;
@@ -624,7 +623,7 @@ function categoryTreeEditor(
       editFields.push(field("所属一级分类", editParent));
     }
 
-    editor.append(
+    editorDetails.append(
       formBlock("保存", editFields, deps, async (values) => {
         const payload: Record<string, unknown> = {
           name: String(values.get("name") ?? "").trim(),
@@ -637,41 +636,82 @@ function categoryTreeEditor(
         await deps.reload("分类已更新。");
       }),
     );
-
-    const rowMain = node("div", undefined, "row-main");
-    rowMain.append(info, controls);
-    li.append(rowMain, editor);
-    return li;
+    return editorDetails;
   }
 
   function renderTree() {
-    list.replaceChildren();
+    treeContainer.replaceChildren();
     const visibleRoots = showArchived
       ? initialTree
       : initialTree.filter((root) => !root.is_archived || root.children.some((c) => !c.is_archived));
     if (!visibleRoots.length) {
-      list.append(node("li", "暂无分类。", "muted"));
+      treeContainer.append(node("p", "暂无分类。", "muted empty-hint"));
       return;
     }
+
     for (const root of visibleRoots) {
-      list.append(renderCategoryItem(root, false));
       const children = showArchived ? root.children : root.children.filter((c) => !c.is_archived);
-      for (const child of children) {
-        list.append(renderCategoryItem(child, true));
+      const group = node(
+        "details",
+        undefined,
+        `category-group${root.is_archived ? " archived-row" : ""}`,
+      );
+      group.open = allExpanded;
+
+      const summary = node("summary", undefined, "category-group-summary");
+      const titleGroup = node("div", undefined, "category-group-title");
+      titleGroup.append(
+        node("strong", root.name),
+        node(
+          "span",
+          `${children.length} 个子分类${root.is_archived ? " · 已归档" : ""}`,
+          "muted detail",
+        ),
+      );
+      summary.append(titleGroup);
+      group.append(summary);
+
+      const groupBody = node("div", undefined, "category-group-body");
+      const rootControlsRow = node("div", undefined, "row-main category-root-bar");
+      rootControlsRow.append(node("span", `一级分类 · 排序 ${root.sort_order}`, "muted detail"), renderCategoryActions(root));
+      groupBody.append(rootControlsRow, renderEditDetails(root));
+
+      if (children.length > 0) {
+        const subList = node("ul", undefined, "record-list category-sub-list");
+        for (const child of children) {
+          const li = node("li", undefined, child.is_archived ? "archived-row" : "");
+          const rowMain = node("div", undefined, "row-main");
+          const info = node("div");
+          info.append(
+            node("strong", child.name),
+            node("span", `排序 ${child.sort_order}${child.is_archived ? " · 已归档" : ""}`, "muted detail"),
+          );
+          rowMain.append(info, renderCategoryActions(child));
+          li.append(rowMain, renderEditDetails(child));
+          subList.append(li);
+        }
+        groupBody.append(subList);
+      } else {
+        groupBody.append(node("p", "暂无二级分类。", "muted detail"));
       }
+
+      group.append(groupBody);
+      treeContainer.append(group);
     }
   }
 
-  editor.append(createForm, toolbar, list);
+  editor.append(createForm, toolbar, treeContainer);
   renderTree();
   return editor;
 }
 
 export function categoryOptions(tree: CategoryTreeItem[], includeArchived = false) {
-  return tree.flatMap((root) => [
-    root,
-    ...root.children.map((child) => ({ ...child, name: `${root.name} / ${child.name}` })),
-  ]).filter((category) => includeArchived || !category.is_archived)
+  return tree
+    .flatMap((root) => [
+      root,
+      ...root.children.map((child) => ({ ...child, name: `${root.name} / ${child.name}` })),
+    ])
+    .filter((category) => includeArchived || !category.is_archived)
     .map((category) => ({
       value: category.id,
       label: category.name + (category.is_archived ? "（已归档）" : ""),
@@ -686,35 +726,50 @@ export function beneficiariesPanel(
   deps: DictionaryUiDeps,
 ): HTMLElement {
   const panel = node("section", undefined, "panel");
-  panel.append(node("h2", "受益人 / 消费人"));
+  panel.append(
+    node("h2", "消费人 / 受益人"),
+    node("p", "用于区分亲属卡、代付或家庭消费的实际消费人。", "muted"),
+  );
   const base = `/api/spaces/${space.id}/beneficiaries`;
   const memberOptions = members.map((member) => [member.user_id, member.display_name] as const);
   const expenseOptions = categoryOptions(expenseTree, true).map(({ value, label }) => [value, label] as const);
 
   function editForm(entry?: BeneficiaryItem) {
-    const name = textInput("name", entry?.name);
+    const name = textInput("name", entry?.name ?? "");
     name.required = true;
     name.maxLength = 128;
-    const member = selectInput("linked_user_id", [
-      ["", "不关联"],
-      ...memberOptions,
-      ...(entry?.linked_user_id && !memberOptions.some(([id]) => id === entry.linked_user_id)
-        ? [[entry.linked_user_id, "当前关联成员（已退出）"] as const] : []),
-    ], entry?.linked_user_id ?? "");
-    const category = selectInput("default_category_id", [["", "不指定"], ...expenseOptions],
-      entry?.default_category_id ?? "");
-    return formBlock(entry ? "保存" : "新增受益人", [
-      field("名称", name), field("关联空间成员", member), field("默认支出分类", category),
-    ], deps, async (values) => {
-      const linkedUserId = values.get("linked_user_id") || null;
-      const payload = {
-        name: String(values.get("name") ?? "").trim(),
-        ...(!entry || linkedUserId !== entry.linked_user_id ? { linked_user_id: linkedUserId } : {}),
-        default_category_id: values.get("default_category_id") || null,
-      };
-      await deps.api(entry ? `${base}/${entry.id}` : base, entry ? "PATCH" : "POST", payload);
-      await deps.reload(entry ? "受益人已更新。" : "受益人已创建。");
-    });
+    name.placeholder = "例如：家人 / 伴侣";
+    const member = selectInput(
+      "linked_user_id",
+      [
+        ["", "不关联"],
+        ...memberOptions,
+        ...(entry?.linked_user_id && !memberOptions.some(([id]) => id === entry.linked_user_id)
+          ? [[entry.linked_user_id, "原关联成员（已退出）"] as const]
+          : []),
+      ],
+      entry?.linked_user_id ?? "",
+    );
+    const category = selectInput(
+      "default_category_id",
+      [["", "不指定"], ...expenseOptions],
+      entry?.default_category_id ?? "",
+    );
+    return formBlock(
+      entry ? "保存" : "新增受益人",
+      [field("名称", name), field("关联成员", member), field("默认支出分类", category)],
+      deps,
+      async (values) => {
+        const linkedUserId = values.get("linked_user_id") || null;
+        const payload = {
+          name: String(values.get("name") ?? "").trim(),
+          ...(!entry || linkedUserId !== entry.linked_user_id ? { linked_user_id: linkedUserId } : {}),
+          default_category_id: values.get("default_category_id") || null,
+        };
+        await deps.api(entry ? `${base}/${entry.id}` : base, entry ? "PATCH" : "POST", payload);
+        await deps.reload(entry ? "受益人已更新。" : "受益人已创建。");
+      },
+    );
   }
 
   const list = node("ul", undefined, "record-list");
@@ -726,22 +781,28 @@ export function beneficiariesPanel(
     info.append(node("strong", entry.name));
     const linkedMember = memberOptions.find(([id]) => id === entry.linked_user_id);
     const defaultCategory = expenseOptions.find(([id]) => id === entry.default_category_id);
-    info.append(node("span", [
+    const details = [
       ...(entry.is_archived ? ["已归档"] : []),
       ...(linkedMember ? [linkedMember[1]] : []),
       ...(defaultCategory ? [defaultCategory[1]] : []),
-    ].join(" · "), "muted detail"));
+    ];
+    if (details.length) info.append(node("span", details.join(" · "), "muted detail"));
     const controls = node("div", undefined, "actions");
     controls.append(
-      actionButton(entry.is_archived ? "取消归档" : "归档", deps, async () => {
+      actionButton(entry.is_archived ? "恢复" : "归档", deps, async () => {
         await deps.api(`${base}/${entry.id}`, "PATCH", { is_archived: !entry.is_archived });
         await deps.reload(entry.is_archived ? "受益人已恢复。" : "受益人已归档。");
       }),
-      actionButton("删除", deps, async () => {
-        if (!window.confirm(`删除受益人「${entry.name}」？若已被历史记录引用，请改为归档。`)) return;
-        await deps.api(`${base}/${entry.id}`, "DELETE");
-        await deps.reload("受益人已删除。");
-      }, "danger"),
+      actionButton(
+        "删除",
+        deps,
+        async () => {
+          if (!window.confirm(`删除受益人「${entry.name}」？删除后不可恢复；已有历史引用请改为归档。`)) return;
+          await deps.api(`${base}/${entry.id}`, "DELETE");
+          await deps.reload("受益人已删除。");
+        },
+        "danger",
+      ),
     );
     heading.append(info, controls);
     const edit = node("details", undefined, "inline-edit");
@@ -761,8 +822,8 @@ export function transfersPanel(
 ): HTMLElement {
   const panel = node("section", undefined, "panel");
   panel.append(
-    node("h2", "内部资金流转（Transfer）"),
-    node("p", "记录同空间两个活跃资金账户之间的内部流转（如信用卡还款、银行互转、充值提现），不计入收支汇总。", "muted"),
+    node("h2", "最近内部流转"),
+    node("p", "银行互转、信用卡还款、充值提现均不计入收支汇总；也可随时在顶栏点「+ 记一笔」录入。", "muted"),
   );
 
   const activeFunding = accounts.filter((a) => a.account_kind === "funding_account" && !a.is_archived);
@@ -772,24 +833,27 @@ export function transfersPanel(
     const accountOpts = activeFunding.map((a) => [a.id, `${a.name} (${a.currency})`] as const);
     const fromSelect = selectInput("from_account_id", accountOpts, accountOpts[0]?.[0]);
     const toSelect = selectInput("to_account_id", accountOpts, accountOpts[1]?.[0]);
-    const typeSelect = selectInput("transfer_type", Object.entries(TRANSFER_TYPE_LABEL));
+    const typeSelect = selectInput("transfer_type", Object.entries(TRANSFER_TYPE_LABEL) as [TransferType, string][]);
     const amountInput = textInput("amount", "");
     amountInput.required = true;
+    amountInput.inputMode = "decimal";
     amountInput.placeholder = "例如 500.00";
     const dateInput = textInput("transferred_on", "", "date");
     const noteInput = textInput("note", "");
     noteInput.maxLength = 500;
     noteInput.placeholder = "可选备注";
 
-    panel.append(
+    const createDetails = node("details", undefined, "inline-edit");
+    createDetails.append(
+      node("summary", "+ 记录内部流转"),
       formBlock(
-        "记录内部流转",
+        "保存流转",
         [
-          field("转出资金账户", fromSelect),
-          field("转入资金账户", toSelect),
+          field("转出账户", fromSelect),
+          field("转入账户", toSelect),
           field("流转类型", typeSelect),
-          field(`金额 (${space.base_currency})`, amountInput),
-          field("日期（留空按空间时区今日）", dateInput),
+          field(`金额（${space.base_currency}）`, amountInput),
+          field("日期（留空为今日）", dateInput),
           field("备注", noteInput),
         ],
         deps,
@@ -797,8 +861,10 @@ export function transfersPanel(
           const fromId = String(values.get("from_account_id") ?? "");
           const toId = String(values.get("to_account_id") ?? "");
           if (fromId === toId) throw new Error("转出账户与转入账户不能相同。");
-          const amountCents = parseDecimalToCents(String(values.get("amount") ?? ""), false);
-          if (!amountCents || amountCents <= 0) throw new Error("金额必须为正数。");
+          const amountCents = parseYuanToCents(String(values.get("amount") ?? ""), {
+            allowNegative: false,
+            allowZero: false,
+          });
           const transferredOn = String(values.get("transferred_on") ?? "").trim();
           const note = String(values.get("note") ?? "").trim();
           await deps.api(base, "POST", {
@@ -811,29 +877,30 @@ export function transfersPanel(
             ...(transferredOn ? { transferred_on: transferredOn } : {}),
             ...(note ? { note } : {}),
           });
-          await deps.reload("内部资金流转已记录。");
+          await deps.reload("内部流转已记录。");
         },
       ),
     );
+    panel.append(createDetails);
   } else {
-    panel.append(node("p", "至少需要两个未归档的资金账户才可记录内部资金流转。", "muted"));
+    panel.append(node("p", "至少需要 2 个活跃资金账户才能记录内部流转。", "muted detail"));
   }
 
   const list = node("ul", undefined, "record-list");
   if (!transfers.length) {
-    list.append(node("li", "暂无内部资金流转记录。", "muted"));
+    list.append(node("li", "暂无内部流转记录。", "muted"));
   } else {
     for (const item of transfers) {
       const li = node("li");
       const info = node("div");
-      const route = `${item.from_account_name ?? item.from_account_id} → ${item.to_account_name ?? item.to_account_id}`;
+      const route = `${item.from_account_name ?? "未知账户"} → ${item.to_account_name ?? "未知账户"}`;
       const detailParts = [
         item.transferred_on,
         TRANSFER_TYPE_LABEL[item.transfer_type],
-        formatCents(item.amount_cents, item.currency),
+        formatMoney(item.amount_cents, item.currency),
       ];
       if (item.currency !== space.base_currency) {
-        detailParts.push(`折合 ${formatCents(item.base_amount_cents, space.base_currency)}`);
+        detailParts.push(`折合 ${formatMoney(item.base_amount_cents, space.base_currency)}`);
       }
       if (item.note) detailParts.push(item.note);
       info.append(node("strong", route), node("span", detailParts.join(" · "), "muted detail"));

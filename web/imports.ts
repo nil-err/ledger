@@ -1,83 +1,143 @@
 import type { LedgerApi } from "./bill-model";
-import { centsToDecimalString } from "./account-payload";
+import { formatMoney } from "./format";
+import { node } from "./ui";
 
 type Batch = {
-  chunk_count: number; id: string; filename: string; source_platform: string; status: keyof typeof statusLabels;
-  row_count: number; processed_count: number; enriched_count: number; ignored_count: number;
-  conflict_count: number; needs_review_count: number; summary_json: string;
-};
-export type ImportConflict = {
-  source_account_id: string | null;
-  id: string; version: number; batch_status: string | null; counterparty_name: string | null; source_platform: string;
-  source_row_key: string; occurred_on: string; currency: string; amount_cents: number;
-  disposition_reason: string | null;
-  targets: { payment_id: string | null; payment_version: number | null; payment_amount_cents: number | null;
-    frozen_items: { id: string; title: string }[] }[];
-};
-const statusLabels = {
-  draft: "草稿", committing: "提交中", committed: "已提交", rolling_back: "撤销中", rolled_back: "已撤销",
-};
-const dispositionLabels = {
-  pending: "待处理", linked: "已关联", enriched: "已补全", ignored: "已忽略", conflict: "冲突",
-};
-export const IMPORT_ERRORS: Record<string, string> = {
-  import_storage_unavailable: "未配置私有账单存储，请联系管理员。",
-  import_original_missing: "缺少账单原件，请重新上传原文件。",
-  import_digest_mismatch: "账单原件摘要不一致，请核对原文件。",
-  import_chunks_missing: "分片不完整，请用原文件和相同映射续传。",
-  import_batch_not_found: "当前空间未找到此批次，请核对空间和批次编号。",
-  import_rollback_conflict: "以下关联或人工编辑阻止撤销。",
-  adjust_frozen_allocation_required: "冻结金额须经审计调整。请核对拟应用的原币、实付和本位币分摊。",
-  payment_version_changed: "支付记录已变化，请刷新后核对。",
-  source_conflict_changed: "冲突已发生变化，请刷新后核对。",
-  draft_refund_missing: "退款草稿已发生变化。",
-  allocation_frozen: "目标明细已冻结，请使用审计调整。",
-  manually_edited: "目标记录已被人工修改",
-  ambiguous_payment_match: "匹配到多种付款组合",
-  incompatible_funding_legs: "付款币种或资金腿不符合校准条件",
-  bank_debit_exceeds_funding: "银行实扣超过原资金腿金额",
-  payment_already_calibrated: "付款已由银行账单校准",
-  order_items_have_dependencies: "现有明细有关联记录",
-  non_financial_source_row: "非财务账单行",
+  chunk_count: number;
+  id: string;
+  filename: string;
+  source_platform: string;
+  status: keyof typeof STATUS_LABELS;
+  row_count: number;
+  processed_count: number;
+  enriched_count: number;
+  ignored_count: number;
+  conflict_count: number;
+  needs_review_count: number;
+  summary_json: string;
 };
 
-function el<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) {
-  const node = document.createElement(tag);
-  if (text) node.textContent = text;
-  if (className) node.className = className;
-  return node;
+export type ImportConflict = {
+  source_account_id: string | null;
+  id: string;
+  version: number;
+  batch_status: string | null;
+  counterparty_name: string | null;
+  source_platform: string;
+  source_row_key: string;
+  occurred_on: string;
+  currency: string;
+  amount_cents: number;
+  disposition_reason: string | null;
+  targets: {
+    payment_id: string | null;
+    payment_version: number | null;
+    payment_amount_cents: number | null;
+    frozen_items: { id: string; title: string }[];
+  }[];
+};
+
+const STATUS_LABELS = {
+  draft: "草稿",
+  committing: "提交中",
+  committed: "已提交",
+  rolling_back: "撤销中",
+  rolled_back: "已撤销",
+};
+
+const DISPOSITION_LABELS = {
+  pending: "待处理",
+  linked: "已关联",
+  enriched: "已补全",
+  ignored: "已忽略",
+  conflict: "待核 / 冲突",
+};
+
+export const IMPORT_ERRORS: Record<string, string> = {
+  import_storage_unavailable: "服务端尚未开启原件存储，请联系管理员。",
+  import_original_missing: "缺少账单原件，请重新上传原文件。",
+  import_digest_mismatch: "账单原件校验不一致，请核对原文件。",
+  import_chunks_missing: "分片不完整，请使用原文件和相同映射重试。",
+  import_batch_not_found: "当前空间未找到此批次，请核对批次编号。",
+  import_rollback_conflict: "以下关联或人工编辑阻止撤销。",
+  adjust_frozen_allocation_required: "该明细已冻结分摊，请填写调整后的金额与原因。",
+  payment_version_changed: "支付记录已变化，请刷新后核对。",
+  source_conflict_changed: "冲突状态已变化，请刷新后核对。",
+  draft_refund_missing: "退款草稿已发生变化。",
+  allocation_frozen: "目标明细已冻结，需进行分摊调整。",
+  manually_edited: "目标记录已被人工修改",
+  ambiguous_payment_match: "匹配到多笔相似付款",
+  incompatible_funding_legs: "付款币种或资金组成不匹配",
+  bank_debit_exceeds_funding: "银行实扣超过原资金金额",
+  payment_already_calibrated: "付款已由银行账单校准",
+  order_items_have_dependencies: "现有明细有关联记录",
+  non_financial_source_row: "非收支账单行",
+  transfer_mapping: "边界流转待核",
+  unknown_direction: "方向待核",
+};
+
+function button(text: string, click: () => void, className?: string) {
+  const el = node("button", text, className);
+  el.type = "button";
+  el.addEventListener("click", click);
+  return el;
 }
-function button(text: string, click: () => void) {
-  const node = el("button", text);
-  node.type = "button";
-  node.addEventListener("click", click);
-  return node;
+
+function statsText(batch: Batch) {
+  let planned: number | undefined;
+  try {
+    planned = (JSON.parse(batch.summary_json) as { planned_enrichment_count?: number }).planned_enrichment_count;
+  } catch {
+    planned = undefined;
+  }
+  const parts = [
+    `共 ${batch.row_count} 行`,
+    `已处理 ${batch.processed_count}`,
+    ...(batch.enriched_count ? [`补全 ${batch.enriched_count}`] : []),
+    ...(batch.ignored_count ? [`忽略 ${batch.ignored_count}`] : []),
+    ...(batch.conflict_count ? [`待核/冲突 ${batch.conflict_count}`] : []),
+    ...(batch.needs_review_count ? [`待核对 ${batch.needs_review_count}`] : []),
+    ...(batch.status === "draft" && planned ? [`预计补全 ${planned}`] : []),
+  ];
+  return parts.join(" · ");
 }
-function stats(batch: Batch) {
-  const planned = JSON.parse(batch.summary_json).planned_enrichment_count as number | undefined;
-  return `总行 ${batch.row_count} · 已处理 ${batch.processed_count} · 已补全 ${batch.enriched_count} ·
-    已忽略 ${batch.ignored_count} · 冲突 ${batch.conflict_count} · 待核对 ${batch.needs_review_count}` +
-    (batch.status === "draft" && planned ? ` · 预计补全 ${planned}` : "");
+
+function statusBadgeClass(status: Batch["status"]): string {
+  if (status === "committed") return "badge badge-gain";
+  if (status === "draft" || status === "committing") return "badge badge-warn";
+  return "badge badge-muted";
 }
-export async function buildImportsPage(api: LedgerApi, spaces: { id: string; name: string; base_currency: string }[], selected: string,
-  switchSpace: (id: string) => Promise<void>, onProgress: () => void) {
-  const base = `/api/spaces/${encodeURIComponent(selected)}/import-batches`;
-  const page = el("div", undefined, "review-page");
-  const head = el("div", undefined, "overview-head");
-  const space = el("select");
-  space.setAttribute("aria-label", "选择空间");
-  for (const entry of spaces) space.add(new Option(entry.name, entry.id, false, entry.id === selected));
-  space.addEventListener("change", () => void switchSpace(space.value));
-  head.append(el("h2", "导入审核", "page-title"), space);
-  const list = el("section", undefined, "panel");
-  const detail = el("section", undefined, "panel");
+
+export async function buildImportsPage(params: {
+  api: LedgerApi;
+  selectedSpace: { id: string; name: string; base_currency: string };
+  initialBatchId?: string;
+  onBatchOpen?: (batchId: string) => void;
+  onProgress: () => void;
+  inform: (text: string, isError?: boolean) => void;
+}) {
+  const { api, selectedSpace, initialBatchId = "", onBatchOpen, onProgress, inform } = params;
+  const base = `/api/spaces/${encodeURIComponent(selectedSpace.id)}/import-batches`;
+  const page = node("div", undefined, "review-page");
+
+  const head = node("div", undefined, "overview-head");
+  const titleBlock = node("div");
+  titleBlock.append(
+    node("h2", "账单导入与审核", "page-title"),
+    node("p", `${selectedSpace.name} · 先传草稿核对，点击「确认提交」后才计入正式账本`, "muted detail"),
+  );
+  head.append(titleBlock);
+
+  const list = node("section", undefined, "panel");
+  const detail = node("section", undefined, "panel");
   detail.hidden = true;
-  const notices = el("div");
+  const notices = node("div");
   notices.setAttribute("role", "status");
-  const lookup = el("form", undefined, "toolbar");
-  const advanced = el("details");
-  advanced.append(el("summary", "按批次编号查找（高级）"), lookup);
-  const input = el("input");
+
+  const lookup = node("form", undefined, "toolbar");
+  const advanced = node("details", undefined, "secondary-details");
+  advanced.append(node("summary", "按批次编号查找（高级）"), lookup);
+  const input = node("input");
   input.setAttribute("aria-label", "批次编号");
   input.placeholder = "输入批次编号";
   input.required = true;
@@ -85,22 +145,27 @@ export async function buildImportsPage(api: LedgerApi, spaces: { id: string; nam
   input.addEventListener("input", () => {
     if (!busy && active && input.value.trim() !== active.id) detail.hidden = true;
   });
-  const find = el("button", "查看批次");
+  const find = node("button", "查看批次");
   find.type = "submit";
   lookup.append(input, find);
-  lookup.addEventListener("submit", event => {
+  lookup.addEventListener("submit", (event) => {
     event.preventDefault();
     run(() => openBatch(input.value.trim()));
   });
+
   const { uploadPanel } = await import("./statement-upload");
-  const current = spaces.find(entry => entry.id === selected)!;
-  const upload = current.base_currency !== "CNY" ? el("p", "账单文件导入仅支持人民币本位币空间。") :
-    await uploadPanel(api, selected, current.name, id => run(async () => {
-    listOffset = 0;
-    await openBatch(id);
-    await batches();
-  }));
-  upload.addEventListener("change", event => {
+  const upload = await uploadPanel({
+    api,
+    space: selectedSpace,
+    opened: (id) =>
+      run(async () => {
+        listOffset = 0;
+        await openBatch(id);
+        await batches();
+      }),
+    onStatus: inform,
+  });
+  upload.addEventListener("change", (event) => {
     if (event.target instanceof HTMLInputElement && event.target.type === "file") {
       detail.hidden = true;
       active = null;
@@ -108,6 +173,7 @@ export async function buildImportsPage(api: LedgerApi, spaces: { id: string; nam
       notices.replaceChildren();
     }
   });
+
   page.append(head, upload, notices, detail, list, advanced);
   let active: Batch | null = null;
   let busy = false;
@@ -116,15 +182,16 @@ export async function buildImportsPage(api: LedgerApi, spaces: { id: string; nam
   let disposition = "";
 
   function report(error: unknown) {
-    const message = error instanceof Error ? error.message : "操作失败。";
+    const message = error instanceof Error ? error.message : "操作失败，请重试。";
     const conflicts = (error as { conflicts?: { type: string; id: string }[] } | null)?.conflicts;
-    notices.replaceChildren(el("p", message));
+    notices.replaceChildren(node("p", message, "review-block-hint"));
     if (conflicts?.length) {
-      const items = el("ul");
-      for (const conflict of conflicts) items.append(el("li", `${conflict.type} · ${conflict.id}`));
+      const items = node("ul", undefined, "record-list");
+      for (const conflict of conflicts) items.append(node("li", `${conflict.type} · ${conflict.id}`));
       notices.append(items);
     }
   }
+
   function run(task: () => Promise<void>) {
     if (busy) return;
     busy = true;
@@ -132,13 +199,16 @@ export async function buildImportsPage(api: LedgerApi, spaces: { id: string; nam
     input.disabled = find.disabled = true;
     notices.replaceChildren();
     page.setAttribute("aria-busy", "true");
-    void task().catch(report).finally(() => {
-      busy = false;
-      upload.inert = false;
-      input.disabled = find.disabled = false;
-      page.setAttribute("aria-busy", "false");
-    });
+    void task()
+      .catch(report)
+      .finally(() => {
+        busy = false;
+        upload.inert = false;
+        input.disabled = find.disabled = false;
+        page.setAttribute("aria-busy", "false");
+      });
   }
+
   async function openBatch(id: string) {
     active = null;
     detail.hidden = true;
@@ -150,88 +220,210 @@ export async function buildImportsPage(api: LedgerApi, spaces: { id: string; nam
     input.value = batch.id;
     recordOffset = 0;
     disposition = "";
+    onBatchOpen?.(batch.id);
     await preview();
     detail.scrollIntoView({ block: "nearest" });
   }
+
   async function batches() {
     const data = await api<{ batches: Batch[] }>(base + `?limit=25&offset=${listOffset}`);
-    list.replaceChildren(el("h3", "导入批次"));
-    for (const batch of data.batches) {
-      const row = el("div", undefined, "ledger-row");
-      const platform = batch.source_platform === "wechat" ? "微信" :
-        batch.source_platform === "alipay" ? "支付宝" : batch.source_platform;
-      row.append(button(batch.filename, () => run(() => openBatch(batch.id))),
-        el("p", `${platform} · ${statusLabels[batch.status]} · ${stats(batch)}`, "muted"));
-      list.append(row);
+    const listHead = node("div", undefined, "bar-header");
+    listHead.append(node("h3", "导入历史"), node("span", `本页 ${data.batches.length} 批`, "muted detail"));
+    const ul = node("ul", undefined, "record-list");
+
+    if (!data.batches.length) {
+      ul.append(node("li", "暂无导入批次，请先在上方上传一份账单。", "muted"));
+    } else {
+      for (const batch of data.batches) {
+        const li = node("li");
+        const platform =
+          batch.source_platform === "wechat"
+            ? "微信"
+            : batch.source_platform === "alipay"
+              ? "支付宝"
+              : batch.source_platform;
+        const left = node("div");
+        const titleLine = node("div", undefined, "ledger-title-line");
+        titleLine.append(
+          node("strong", batch.filename),
+          node("span", STATUS_LABELS[batch.status], statusBadgeClass(batch.status)),
+        );
+        left.append(titleLine, node("span", `${platform} · ${statsText(batch)}`, "muted detail"));
+        const openBtn = button(active?.id === batch.id ? "当前已展开" : "查看详情", () =>
+          run(() => openBatch(batch.id)),
+        );
+        li.append(left, openBtn);
+        ul.append(li);
+      }
     }
-    if (!data.batches.length) list.append(el("p", "这一页暂无导入批次。", "muted"));
-    if (listOffset) list.append(button("上一页", () => run(async () => { listOffset -= 25; await batches(); })));
-    if (data.batches.length === 25) list.append(button("下一页", () => run(async () => { listOffset += 25; await batches(); })));
+
+    list.replaceChildren(listHead, ul);
+    if (listOffset || data.batches.length === 25) {
+      const pager = node("div", undefined, "actions");
+      if (listOffset) {
+        pager.append(
+          button("上一页", () =>
+            run(async () => {
+              listOffset -= 25;
+              await batches();
+            }),
+          ),
+        );
+      }
+      if (data.batches.length === 25) {
+        pager.append(
+          button("下一页", () =>
+            run(async () => {
+              listOffset += 25;
+              await batches();
+            }),
+          ),
+        );
+      }
+      list.append(pager);
+    }
   }
+
   async function preview() {
     if (!active) return;
     const batch = active;
     const url = base + "/" + encodeURIComponent(batch.id);
-    const summary = el("p", `${statusLabels[batch.status]} · ${stats(batch)}`);
-    const controls = el("div", undefined, "actions");
-    const manifest = JSON.parse(batch.summary_json);
+    const summary = node("p", `${STATUS_LABELS[batch.status]} · ${statsText(batch)}`, "muted detail");
+    const controls = node("div", undefined, "actions");
+    const manifest = JSON.parse(batch.summary_json) as { original_size?: number; expected_chunks?: number };
+
     if (manifest.original_size) {
-      const link = el("a", "下载原件");
+      const link = node("a", "下载原件", "button-link");
       link.href = url + "/original";
       link.download = "";
       controls.append(link);
     }
-    const incomplete = manifest.expected_chunks && (!manifest.original_size || batch.chunk_count !== manifest.expected_chunks);
-    if (incomplete) controls.append(el("p", "上传未完成，请重新选择原文件，使用相同映射续传。"));
-    for (const action of ["commit", "rollback"] as const) {
-      const allowed = batch.status === "draft" || batch.status === (action === "commit" ? "committing" : "rolling_back");
-      if (!allowed || (action === "commit" && incomplete)) continue;
-      const control = button(action === "commit" ? "确认提交" : "撤销草稿", () => run(async () => {
-        const terminal = action === "commit" ? "committed" : "rolled_back";
-        control.disabled = true;
-        try {
-          do {
-            active = await api<Batch>(url + "/" + action, "POST", {});
-            summary.textContent = `${statusLabels[active.status]} · ${stats(active)}`;
-          } while (active.status !== terminal && page.isConnected);
-          await batches();
-          await preview();
-          onProgress();
-        } finally {
-          control.disabled = false;
-        }
-      }));
+
+    const incomplete = Boolean(
+      manifest.expected_chunks && (!manifest.original_size || batch.chunk_count !== manifest.expected_chunks),
+    );
+    if (incomplete) {
+      controls.append(node("p", "上传未完成，请重新选择原文件并使用相同映射续传。", "review-block-hint"));
+    }
+
+    for (const act of ["commit", "rollback"] as const) {
+      const allowed = batch.status === "draft" || batch.status === (act === "commit" ? "committing" : "rolling_back");
+      if (!allowed || (act === "commit" && incomplete)) continue;
+      const control = button(
+        act === "commit" ? "确认提交正式入账" : "撤销草稿",
+        () => {
+          if (act === "rollback" && !window.confirm("撤销草稿后将清空本批未提交内容，确认继续？")) return;
+          run(async () => {
+            const terminal = act === "commit" ? "committed" : "rolled_back";
+            control.disabled = true;
+            try {
+              do {
+                active = await api<Batch>(url + "/" + act, "POST", {});
+                summary.textContent = `${STATUS_LABELS[active.status]} · ${statsText(active)}`;
+              } while (active.status !== terminal && page.isConnected);
+              await batches();
+              await preview();
+              onProgress();
+              inform(act === "commit" ? "批次已确认提交并计入正式账本。" : "草稿批次已撤销。");
+            } finally {
+              control.disabled = false;
+            }
+          });
+        },
+        act === "commit" ? "primary" : "danger",
+      );
       controls.append(control);
     }
-    const filter = el("select");
-    filter.setAttribute("aria-label", "按处置状态筛选");
-    filter.add(new Option("全部处置状态", ""));
-    for (const [value, label] of Object.entries(dispositionLabels)) filter.add(new Option(label, value));
+
+    const filter = node("select");
+    filter.setAttribute("aria-label", "按状态筛选账单行");
+    filter.add(new Option("全部状态", ""));
+    for (const [value, label] of Object.entries(DISPOSITION_LABELS)) {
+      filter.add(new Option(label, value));
+    }
     filter.value = disposition;
-    filter.addEventListener("change", () => run(async () => {
-      disposition = filter.value;
-      recordOffset = 0;
-      await preview();
-    }));
+    filter.addEventListener("change", () =>
+      run(async () => {
+        disposition = filter.value;
+        recordOffset = 0;
+        await preview();
+      }),
+    );
+
     const query = new URLSearchParams({ limit: "25", offset: String(recordOffset) });
     if (disposition) query.set("disposition", disposition);
-    const result = await api<{ source_records: (ImportConflict & { disposition: keyof typeof dispositionLabels })[]; total_count: number }>(
-      url + "/records?" + query,
-    );
-    const entries = el("ul");
-    for (const row of result.source_records) {
-      entries.append(el("li", `${row.occurred_on} · ${row.counterparty_name ?? row.source_row_key} ·
-        ${centsToDecimalString(row.amount_cents)} ${row.currency} · ${dispositionLabels[row.disposition]}` +
-        (row.disposition_reason ? " · " + (IMPORT_ERRORS[row.disposition_reason] ?? row.disposition_reason) : "")));
+    const result = await api<{
+      source_records: (ImportConflict & { disposition: keyof typeof DISPOSITION_LABELS })[];
+      total_count: number;
+    }>(url + "/records?" + query);
+
+    const entries = node("ul", undefined, "record-list");
+    if (!result.source_records.length) {
+      entries.append(node("li", "暂无符合筛选条件的账单行。", "muted"));
+    } else {
+      for (const row of result.source_records) {
+        const li = node("li");
+        const left = node("div");
+        const reasonText = row.disposition_reason ? IMPORT_ERRORS[row.disposition_reason] ?? row.disposition_reason : "";
+        left.append(
+          node("strong", `${row.occurred_on} · ${row.counterparty_name ?? "未命名商户"}`),
+          node(
+            "span",
+            `${DISPOSITION_LABELS[row.disposition]}${reasonText ? ` · ${reasonText}` : ""}`,
+            "muted detail",
+          ),
+        );
+        const amt = node("strong", formatMoney(row.amount_cents, row.currency), "bar-amount");
+        li.append(left, amt);
+        entries.append(li);
+      }
     }
-    if (!result.source_records.length) entries.append(el("li", "暂无符合筛选的账单行。"));
+
+    const detailHead = node("div", undefined, "bar-header");
+    detailHead.append(node("h3", batch.filename), filter);
+
     detail.hidden = false;
-    detail.replaceChildren(el("h3", batch.filename), summary, controls, filter, entries);
-    if (recordOffset) detail.append(button("上一页", () => run(async () => { recordOffset -= 25; await preview(); })));
-    if (recordOffset + 25 < result.total_count) {
-      detail.append(button("下一页", () => run(async () => { recordOffset += 25; await preview(); })));
+    detail.replaceChildren(
+      detailHead,
+      summary,
+      ...(batch.status === "draft"
+        ? [node("p", "确认提交后，本批有效账单行将计入正式账本；边界待核行可在待核对队列逐项确认或忽略。", "muted detail")]
+        : []),
+      controls,
+      entries,
+    );
+
+    if (recordOffset || recordOffset + 25 < result.total_count) {
+      const pager = node("div", undefined, "actions");
+      if (recordOffset) {
+        pager.append(
+          button("上一页", () =>
+            run(async () => {
+              recordOffset -= 25;
+              await preview();
+            }),
+          ),
+        );
+      }
+      if (recordOffset + 25 < result.total_count) {
+        pager.append(
+          button("下一页", () =>
+            run(async () => {
+              recordOffset += 25;
+              await preview();
+            }),
+          ),
+        );
+      }
+      detail.append(pager);
     }
   }
+
   await batches();
+  if (initialBatchId) {
+    void openBatch(initialBatchId).catch(() => {
+      // Ignore stale batch IDs from URL history gracefully.
+    });
+  }
   return page;
 }

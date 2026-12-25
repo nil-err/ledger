@@ -230,7 +230,7 @@ function normalize(platform: Platform, { fields }: RecordLine, config: Mapping) 
   if (internal && (!amount || matches.length !== 1 || /失败|处理中|待付款/.test(status))) {
     return heldRow("transfer_mapping");
   }
-  if ((transfer || explicit.length) && decision) {
+  if ((explicit.length > 0 || (transfer && decision !== "neutral")) && decision) {
     return heldRow("conflicting_rules");
   }
   if (!internal && (!classified || (!amount && (classified === "income" || classified === "refund")))) {

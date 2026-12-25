@@ -30,6 +30,39 @@ export function registerDayRead(app: Hono<WebEnv>, clock: ClockPort) {
 
 export function registerDayGrants(app: Hono<WebEnv>, clock: ClockPort) {
   const grants = `${base}/grants` as const;
+  app.get(grants, (c) => {
+    const session = c.get("session");
+    const spaceId = c.req.param("spaceId");
+    const now = clock.nowIso();
+    const member = c.env.DB.get(
+      `SELECT 1 FROM space_members m
+       JOIN spaces s ON s.id = m.space_id AND s.status = 'active'
+       WHERE m.space_id = ? AND m.user_id = ?
+         AND EXISTS (SELECT 1 ${LIVE_WEB_SESSION} AND ws.id = ? AND u.id = m.user_id)`,
+      spaceId,
+      session.user.id,
+      now,
+      session.id,
+    );
+    if (!member) return c.body(null, 403);
+    const rows = c.env.DB.all<{
+      id: string;
+      created_at: string;
+      expires_at: string;
+      revoked_at: string | null;
+    }>(
+      `SELECT id, created_at, expires_at, revoked_at
+       FROM reconciliation_day_grants
+       WHERE space_id = ? AND user_id = ?
+       ORDER BY created_at DESC, id DESC`,
+      spaceId,
+      session.user.id,
+    );
+    return c.json({
+      enabled: c.env.RECONCILIATION_DAY_ENABLED === "true",
+      grants: rows,
+    });
+  });
   app.post(grants, async (c) => {
     if (c.env.RECONCILIATION_DAY_ENABLED !== "true") return c.body(null, 404);
     const body = await input(c);

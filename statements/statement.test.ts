@@ -166,3 +166,28 @@ it("handles UTF-8 (with BOM) and GB18030 Alipay CSV, truncates footer lines, and
   );
   await expect(prepare("alipay", midNoteCsv, { ...config, source_account_id: "demo_wallet" })).rejects.toThrow("防漏账");
 });
+
+it("allows ignoring an unmapped transfer_mapping boundary row via neutral decision", async () => {
+  const transferRow = [...ali];
+  transferRow[1] = "投资理财";
+  transferRow[4] = "余额宝转入";
+  transferRow[5] = "不计收支";
+  transferRow[7] = "卡甲";
+  transferRow[9] = "trade_transfer_ignore_1";
+
+  const before = await prepare("alipay", csv(transferRow), { ...config, source_account_id: "demo_wallet" });
+  expect(before.review[0]).toMatchObject({ held: true, reason: "transfer_mapping" });
+
+  const ignored = await prepare(
+    "alipay",
+    csv(transferRow),
+    mapping({
+      ...config,
+      source_account_id: "demo_wallet",
+      decisions: { trade_transfer_ignore_1: "neutral" },
+    }),
+  );
+  expect(ignored.review.filter((r) => r.held)).toHaveLength(0);
+  expect(ignored.rows[0]).toMatchObject({ direction: "neutral" });
+  expect(ignored.rows[0]?.needs_review).toBeUndefined();
+});

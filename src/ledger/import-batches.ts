@@ -410,7 +410,7 @@ export function ingestImportChunk(
           )
           .map((category) => [category.direction, category.id]),
       );
-      planBankRows(db, space.id, incoming, !!grant || !!manifest.expected_chunks);
+      planBankRows(db, space, incoming, !!grant || !!manifest.expected_chunks);
 
       // Query refund matches BEFORE inserting new draft entities from this chunk so projection matches pre-chunk DB state.
       const preRefundMatches = new Map<number, ReturnType<typeof queryRefundMatches>>();
@@ -553,7 +553,7 @@ function applyPostInTx(
   const reverse = walletCredit(row);
 
   if (reverse && (plan.kind === "income" || plan.kind === "refund")) {
-    if (bankEvidence(db, space.id, row, data)) {
+    if (bankEvidence(db, space, row, data)) {
       db.run(
         `DELETE FROM ${plan.kind}s WHERE space_id=? AND id=? AND import_batch_id=?
          AND reconcile_status='draft_import' AND idempotency_key=?`,
@@ -564,18 +564,18 @@ function applyPostInTx(
       );
       return { disposition: "conflict", needsReview: false, reason: "bank_evidence_changed" };
     }
-    assertNewBankEntryInTx(db, space.id, row, data);
+    assertNewBankEntryInTx(db, space, row, data);
   }
   if (data.bank_csv && plan.kind === "purchase") {
     assertNewBankPaymentInTx(db, space.id, row, data);
   } else if (data.bank_csv && ["transfer", "refund", "income"].includes(plan.kind)) {
-    assertNewBankEntryInTx(db, space.id, row, data);
+    assertNewBankEntryInTx(db, space, row, data);
   }
   if ((data.bank_csv || reverse) && plan.kind === "linked") {
     const current =
       row.direction === "expense"
         ? currentBankPayment(db, space.id, row, data)
-        : bankEvidence(db, space.id, row, data);
+        : bankEvidence(db, space, row, data);
     const hit = current?.targets[0];
     const version = hit && current?.versions?.[hit.id];
     if (
@@ -585,7 +585,7 @@ function applyPostInTx(
     ) {
       return { disposition: "conflict", needsReview: false, reason: "bank_evidence_changed" };
     }
-    applyEvidenceLinkInTx(db, space.id, row, hit, version, now, data);
+    applyEvidenceLinkInTx(db, space, row, hit, version, now, data);
     return { disposition, reason, needsReview };
   }
   if (plan.kind === "revision") {

@@ -161,10 +161,12 @@ export function registerIdentityRoutes(app: Hono<WebEnv>, { clock }: AppDeps) {
   });
 
   app.get("/api/auth/options", (c) => {
-    const initialized = identity(c).initialized();
+    const id = identity(c);
+    const initialized = id.initialized();
     return c.json({
       initialized,
       bootstrap_available: !initialized && (bootstrapInviteCode(c.env)?.trim().length ?? 0) >= 32,
+      authenticated: Boolean(readWebSession(c, id)),
     });
   });
 
