@@ -1,10 +1,13 @@
-// Offline preflight for the root-level Workers configuration. Never print config values.
+// Offline preflight for the self-hosted Node 24 + SQLite configuration. Never print config values or private filenames.
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
-import ts from "typescript";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { parseEnv } from "node:util";
 
 const deployment = process.argv[2] === "--deployment";
-if (process.argv.length !== (deployment ? 3 : 2)) throw Error("Usage: node scripts/check-install.mjs [--deployment]");
+if (process.argv.length !== (deployment ? 3 : 2)) {
+  throw Error("Usage: node scripts/check-install.mjs [--deployment]");
+}
+
 function check(condition, message) {
   if (!condition) {
     console.error(message);
@@ -12,56 +15,81 @@ function check(condition, message) {
   }
 }
 
-// Archives lack an index. Scan even ignored names, except installed dependencies.
+// Archives lack a git index. Scan even ignored names, except installed dependencies and build output.
 function archiveFiles(prefix = "") {
-  return readdirSync(prefix || ".", { withFileTypes: true }).flatMap(entry => {
+  return readdirSync(prefix || ".", { withFileTypes: true }).flatMap((entry) => {
     const path = prefix + entry.name;
-    if (path === "node_modules" && entry.isDirectory()) return [];
+    if ((path === "node_modules" || path === "dist") && entry.isDirectory()) return [];
     return entry.isDirectory() ? archiveFiles(path + "/") : [path];
   });
 }
+
 const checkout = readdirSync(".").includes(".git");
 if (deployment && !checkout) throw Error("部署检查需要在 Git 工作区根目录运行。");
 const files = checkout
-  ? execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-    { encoding: "utf8" }).split("\0")
+  ? execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+      encoding: "utf8",
+    }).split("\0")
   : archiveFiles();
-const privateFile = /^(?:\.env(?:\..*)?|\.dev\.vars(?:\..*)?|wrangler\.(?:local\..+|jsonc?|toml)|.*\.(?:(?:sqlite3?|db)(?:-wal|-shm)?|csv|xlsx?|zip|pem|key|sql\.gz))$/is;
-check(!files.some(path => {
-  const name = path.split("/").at(-1);
-  return (/\.sql$/i.test(name) && !path.startsWith("migrations/")) ||
-    privateFile.test(name) && ![".dev.vars.example", ".env.example"].includes(name);
-}), "发现可能公开的私有配置、数据库、凭据或账单文件，请检查工作目录与 Git 索引（如有）。");
 
-const file = deployment ? "wrangler.jsonc" : "wrangler.example.jsonc";
-const parsed = ts.parseConfigFileTextToJson(file, readFileSync(file, "utf8"));
-if (parsed.error || !parsed.config) throw Error("请检查 Wrangler JSONC 语法。");
-const { assets, d1_databases, vars = {}, main, name } = parsed.config;
-const db = Array.isArray(d1_databases) && d1_databases.find(binding => binding.binding === "DB");
-check(parsed.config.compatibility_flags?.includes("nodejs_compat"), "请启用 nodejs_compat。");
-check(main === "src/index.ts" && assets?.binding === "ASSETS" && assets.directory === "./dist/client",
-  "检查 Worker 入口、ASSETS 与 Web 构建目录。");
-check(["/healthz", "/api/*", "/mcp", "/oauth/*", "/.well-known/*", "/upload"]
-  .every(path => assets?.run_worker_first?.includes(path)), "检查 assets.run_worker_first 路由。");
-check(db && db.migrations_dir === "migrations" && db.database_name, "检查 DB 绑定与迁移目录。");
-check(!Object.keys(vars).some(key => /SECRET|PASSWORD|TOKEN|ACCESS_KEY|PRIVATE_KEY|TOTP_KEY|BOOTSTRAP_INVITE_CODE/i.test(key)),
-  "vars 中有敏感字段，请使用 Worker secrets。");
-const originals = parsed.config.r2_buckets?.find(item => item.binding === "IMPORT_ORIGINALS");
-check(originals?.bucket_name && (deployment ? originals.bucket_name !== "ledger-imports-example" :
-  originals.bucket_name === "ledger-imports-example"), "检查私有账单桶 IMPORT_ORIGINALS 与示例名称。");
-const placeholder = "00000000-0000-0000-0000-000000000000";
-if (deployment) {
-  const url = URL.parse(vars.PUBLIC_ORIGIN);
-  check(url?.protocol === "https:" && url.origin === vars.PUBLIC_ORIGIN && !/(^|\.)example\.com$/.test(url.hostname),
-    "PUBLIC_ORIGIN 必须为实际 HTTPS origin，不能有路径或尾斜杠。");
-  check(name && name !== "ledger-example" && db?.database_name !== "ledger-db-example" &&
-    db?.database_id !== placeholder && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(db?.database_id),
-    "替换 Worker 名称、D1 名称与数据库 ID。");
-  check(!vars.R2_S3_ENDPOINT?.includes("0".repeat(32)) && vars.R2_BUCKET_NAME !== "ledger-attachments-example",
-    "替换 R2 示例配置，或在不用附件时移除这两项。");
-} else {
-  check(db?.database_id === placeholder && vars.PUBLIC_ORIGIN === "https://ledger.example.com",
-    "公开模板应仅保留示例 D1 ID 与站点。");
+const privateFile =
+  /^(?:\.env(?:\..*)?|\.dev\.vars(?:\..*)?|wrangler\.(?:local\..+|jsonc?|toml)|.*\.(?:(?:sqlite3?|db)(?:-wal|-shm)?|csv|xlsx?|zip|pem|key|sql\.gz))$/is;
+check(
+  !files.some((path) => {
+    const name = path.split("/").at(-1);
+    return (
+      (/\.sql$/i.test(name) && !path.startsWith("migrations/")) ||
+      (privateFile.test(name) && ![".dev.vars.example", ".env.example"].includes(name))
+    );
+  }),
+  "发现可能公开的私有配置、数据库、凭据或账单文件，请检查工作目录与 Git 索引（如有）。",
+);
+
+const envTemplatePath = "selfhost/.env.example";
+check(existsSync(envTemplatePath), "缺少自托管环境变量示例模板 selfhost/.env.example。");
+if (existsSync(envTemplatePath)) {
+  const parsed = parseEnv(readFileSync(envTemplatePath, "utf8"));
+  const origin = parsed.PUBLIC_ORIGIN ?? "";
+  const url = URL.parse(origin);
+  check(
+    Boolean(url && url.protocol === "https:" && /(^|\.)example\.com$/.test(url.hostname)),
+    "公开模板 PUBLIC_ORIGIN 应仅保留 example.com 示例站点。",
+  );
+  const secretKeys = ["JWT_SIGNING_SECRET", "BOOTSTRAP_INVITE_CODE", "BOOTSTRAP_SECRET", "TOTP_KEY"];
+  check(
+    secretKeys.every((key) => !parsed[key] || parsed[key].trim() === ""),
+    "公开模板中包含非空敏感字段，请清空密钥与引导码占位值。",
+  );
 }
-if (!process.exitCode) console.log(deployment ? "部署配置静态检查通过，仍需核对远端资源与密钥。" :
-  checkout ? "公开模板与 Git 文件名检查通过。" : "公开模板与源码包文件名检查通过。");
+
+if (existsSync("Dockerfile")) {
+  const dockerfile = readFileSync("Dockerfile", "utf8");
+  check(/\bHEALTHCHECK\b/.test(dockerfile), "Dockerfile 缺少 HEALTHCHECK 指令。");
+}
+
+if (deployment) {
+  const envFile = process.env.LEDGER_CONFIG;
+  check(Boolean(envFile && existsSync(envFile)), "部署检查需通过 LEDGER_CONFIG 指定本地环境配置文件。");
+  if (envFile && existsSync(envFile)) {
+    const parsed = parseEnv(readFileSync(envFile, "utf8"));
+    const origin = parsed.PUBLIC_ORIGIN ?? "";
+    const url = URL.parse(origin);
+    check(
+      Boolean(url && url.protocol === "https:" && url.origin === origin && !/(^|\.)example\.com$/.test(url.hostname)),
+      "PUBLIC_ORIGIN 必须为实际 HTTPS origin，不能有路径、尾斜杠或 example.com。",
+    );
+    const jwt = parsed.JWT_SIGNING_SECRET?.trim() ?? "";
+    const totp = parsed.TOTP_KEY?.trim() ?? "";
+    check(jwt.length >= 32 && totp.length >= 32 && jwt !== totp, "JWT_SIGNING_SECRET 与 TOTP_KEY 必须独立且至少 32 字符。");
+  }
+}
+
+if (!process.exitCode) {
+  console.log(
+    deployment
+      ? "自托管部署配置静态检查通过，仍需核对挂载目录权限与备份策略。"
+      : checkout
+        ? "公开模板与 Git 文件名检查通过。"
+        : "公开模板与源码包文件名检查通过。",
+  );
+}

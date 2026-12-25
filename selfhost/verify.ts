@@ -1,18 +1,18 @@
-import { createHash } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
-import { checkReferences } from "./objects";
+import { dirname, join } from "node:path";
+import { FileObjectStore, verifyActiveObjectReferences } from "../src/platform/object-store";
+import { LedgerDb } from "../src/platform/sqlite";
 
-// Offline only. Do not run migrations or start GC while inspecting a backup.
-export function verifyBackup(filename: string) {
-  using db = new DatabaseSync(filename, { readOnly: true });
-  if (db.prepare("PRAGMA integrity_check").get()?.integrity_check !== "ok" ||
-      db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Invalid SQLite backup");
-  checkReferences(db);
-  // References bind stored digests to batch/file metadata. Recompute the
-  // digest from the bytes as well, including objects staged outside a reference.
-  for (const row of db.prepare("SELECT bytes, etag FROM local_objects").iterate()) {
-    if (createHash("sha256").update(row.bytes as Uint8Array).digest("hex") !== row.etag) {
-      throw new Error("Invalid object digest");
+// Offline only. Do not run migrations or start cleanup while inspecting a backup.
+export function verifyBackup(filename: string, objectsDir = join(dirname(filename), "objects")) {
+  const db = LedgerDb.open(filename, { readOnly: true });
+  try {
+    const integrity = db.get<{ integrity_check?: string }>("PRAGMA integrity_check");
+    if (integrity?.integrity_check !== "ok" || db.get("PRAGMA foreign_key_check")) {
+      throw new Error("Invalid SQLite backup");
     }
+    const store = new FileObjectStore(objectsDir, { readOnly: true });
+    verifyActiveObjectReferences(db, store, { verifyDigests: true });
+  } finally {
+    db.close();
   }
 }
