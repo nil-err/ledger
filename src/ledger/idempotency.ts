@@ -61,12 +61,12 @@ export function serializeSanitizedIdempotencyResponse(value: unknown): string {
   return JSON.stringify(value);
 }
 
-export function parseIdempotencyKey(value: unknown): string {
+export function parseIdempotencyKey(value: unknown, maxLength = 128): string {
   if (typeof value !== "string") {
     throw new AuthError(400, "invalid_idempotency_key");
   }
   const trimmed = value.trim();
-  if (!trimmed || trimmed.length > 128) {
+  if (!trimmed || trimmed.length > maxLength) {
     throw new AuthError(400, "invalid_idempotency_key");
   }
   return trimmed;

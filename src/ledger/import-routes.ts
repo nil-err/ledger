@@ -4,6 +4,7 @@ import { assertPatActive, DRAFT_SCOPE, INGEST_SCOPE } from "../auth/pat";
 import { patOnlyMiddleware } from "../auth/pat-middleware";
 import { input, type WebContext, type WebEnv } from "../auth/routes";
 import type { AppDeps } from "../env";
+import { mailBase } from "../letterroost-url";
 import type { ActorContext } from "./dictionaries";
 import { createImportBatch, importOriginal, ingestImportChunk, manageImportBatch } from "./import-batches";
 
@@ -72,7 +73,8 @@ export function registerImportRoutes(app: Hono<WebEnv>, { clock }: AppDeps) {
     ) {
       throw new AuthError(403, "invalid_origin");
     }
-    return c.json(createImportBatch(actor(c, true), args, draftPatId, c.req.header("Idempotency-Key")), 201);
+    const ingest = c.get("patPrincipal")!.scopes.includes(INGEST_SCOPE);
+    return c.json(createImportBatch(actor(c, true), args, draftPatId, c.req.header("Idempotency-Key"), ingest), 201);
   });
 
   app.post(patPath + "/:batchId/chunks", upload, async (c) => {
@@ -147,16 +149,15 @@ export function registerImportRoutes(app: Hono<WebEnv>, { clock }: AppDeps) {
     app.get(path + "/:batchId/original", (c) =>
       importOriginal(actor(c, pat), c.env.OBJECTS, spaceId(c)!, c.req.param("batchId")!),
     );
-    app.get(path + "/:batchId/records", (c) =>
-      c.json(
-        manageImportBatch(actor(c, pat), {
-          action: "list_records",
-          space_id: spaceId(c),
-          batch_id: c.req.param("batchId"),
-          ...readArgs(c),
-        }),
-      ),
-    );
+    app.get(path + "/:batchId/records", (c) => {
+      const records = manageImportBatch(actor(c, pat), {
+        action: "list_records",
+        space_id: spaceId(c),
+        batch_id: c.req.param("batchId"),
+        ...readArgs(c),
+      });
+      return c.json(pat ? records : { ...records, letterroost_base_url: mailBase(c.env.LETTERROOST_BASE_URL) });
+    });
     const actions = pat ? (["rollback"] as const) : (["commit", "rollback"] as const);
     for (const action of actions) {
       app.post(path + "/:batchId/" + action, async (c) => {

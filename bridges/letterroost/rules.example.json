@@ -1,0 +1,44 @@
+{
+  "allowed_account_ids": ["acc_demo"],
+  "rules": [
+    {
+      "event_type": "mail.collected",
+      "folder": "Statements",
+      "from_contains": "billing@example.com",
+      "subject_regex": "^Statement\\b",
+      "attachment_extensions": ["csv", "pdf"],
+      "target_space_id": "space_demo",
+      "source_platform": "alipay",
+      "source_account_id": "wallet_demo",
+      "parser": "generic-original"
+    },
+    {
+      "event_type": "mail.archived",
+      "from_contains": "notifications@example.com",
+      "attachment_extensions": ["xlsx"],
+      "target_space_id": "space_demo",
+      "source_platform": "wechat",
+      "source_account_id": "wallet_demo",
+      "parser": "generic-original"
+    },
+    {
+      "event_type": "mail.collected",
+      "folder": "Statements",
+      "from_contains": "billing@example.com",
+      "subject_regex": "^Statement\\b",
+      "target_space_id": "space_demo",
+      "source_platform": "bank_demo",
+      "source_account_id": "card_demo",
+      "parser": "credit-card-summary",
+      "funding_account_id": "acct_demo_01",
+      "currency": "CNY",
+      "patterns": {
+        "month": "Period: (\\d{4}-\\d{2})(?:\\r?\\n|$)",
+        "opening": "Opening: ([-\\d.,]+)(?:\\r?\\n|$)",
+        "closing": "Closing: ([-\\d.,]+)(?:\\r?\\n|$)",
+        "debit": "Purchases: ([\\d.,]+)(?:\\r?\\n|$)",
+        "credit": "Repayments: ([\\d.,]+)(?:\\r?\\n|$)"
+      }
+    }
+  ]
+}

@@ -135,6 +135,7 @@ export function createImportBatch(
   args: Record<string, unknown>,
   draftPatId: string | null,
   keyHeader: string | undefined,
+  ingest = false,
 ): Batch {
   assertKeys(args, [
     "space_id",
@@ -158,7 +159,7 @@ export function createImportBatch(
     file &&
     (!hash ||
       !Array.isArray(hashes) ||
-      !hashes.length ||
+      (!hashes.length && !ingest) ||
       hashes.length > MAX_ROWS ||
       hashes.some((value) => typeof value !== "string" || !TOKEN_PATTERN.test(value)))
   ) {
@@ -190,7 +191,7 @@ export function createImportBatch(
     return requireBatch(db, space.id, id);
   }
 
-  const key = parseIdempotencyKey(keyHeader);
+  const key = parseIdempotencyKey(keyHeader, ingest ? 288 : 128);
   if (key.includes(",")) throw new AuthError(400, "invalid_idempotency_key");
   const requestHash = computeRequestHashSync({ ...args, space_id: space.id });
 
@@ -223,7 +224,7 @@ export function createImportBatch(
           JSON.stringify(hashes),
           draftPatId,
         );
-      } else if (file) {
+      } else if (file && Array.isArray(hashes) && hashes.length) {
         insertRow(db, "import_file_manifests", {
           space_id: space.id,
           batch_id: id,
@@ -246,7 +247,8 @@ export async function importOriginal(
   const space = resolveActiveSpace(ctx.db, ctx.userId, requiredText(spaceId));
   const batch = requireBatch(ctx.db, space.id, batchId);
   const summary = JSON.parse(batch.summary_json) as { expected_chunks?: number; original_size?: number };
-  if (!summary.expected_chunks || !batch.source_file_sha256) throw new AuthError(404, "import_original_missing");
+  // Zero is an explicit original-only draft. It never accepts rows.
+  if (summary.expected_chunks === undefined || !batch.source_file_sha256) throw new AuthError(404, "import_original_missing");
   if (!store) throw new AuthError(503, "import_storage_unavailable");
 
   if (upload) {
@@ -302,7 +304,7 @@ export async function importOriginal(
   if (bytes.byteLength !== summary.original_size || sha256Hex(bytes) !== batch.source_file_sha256) {
     throw new AuthError(409, "import_digest_mismatch");
   }
-  const suffix = /\.(zip|csv|xlsx)$/i.exec(batch.filename)?.[1]?.toLowerCase() ?? "bin";
+  const suffix = /\.(zip|csv|xlsx|pdf)$/i.exec(batch.filename)?.[1]?.toLowerCase() ?? "bin";
   return new Response(Buffer.from(bytes), {
     headers: {
       "Content-Type": "application/octet-stream",
@@ -363,7 +365,7 @@ export function ingestImportChunk(
         planned_enrichment_count?: number;
         planned_refund_match_count?: number;
       };
-      if (manifest.expected_chunks) {
+      if (manifest.expected_chunks !== undefined) {
         if (batch.created_by_user_id !== ctx.userId) throw new AuthError(403, "draft_grant_forbidden");
         if (!manifest.original_size) throw new AuthError(409, "import_original_missing");
         if (!grant) {
@@ -657,6 +659,7 @@ function commit(ctx: ActorContext, space: ActiveSpace, batchId: string, size: nu
       commit_cursor?: number;
     };
     if (batch.status === "draft") {
+      if (summary.expected_chunks === 0) throw new AuthError(409, "import_batch_not_committable");
       if (summary.expected_chunks && !summary.original_size) throw new AuthError(409, "import_original_missing");
       if (summary.expected_chunks && batch.chunk_count !== summary.expected_chunks) {
         throw new AuthError(409, "import_chunks_missing");

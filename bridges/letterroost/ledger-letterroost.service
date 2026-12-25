@@ -1,0 +1,20 @@
+[Unit]
+Description=LetterRoost to Ledger draft bridge
+After=network.target
+
+[Service]
+Type=simple
+User=ledger-bridge
+Group=ledger-bridge
+EnvironmentFile=/etc/ledger-bridge/bridge.env
+ExecStart=/usr/bin/node /opt/ledger-bridge/main.mjs
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

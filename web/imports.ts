@@ -1,4 +1,5 @@
 import type { LedgerApi } from "./bill-model";
+import { mailSource } from "../src/letterroost-url";
 import { formatMoney } from "./format";
 import { node } from "./ui";
 
@@ -300,7 +301,7 @@ export async function buildImportsPage(params: {
     }
 
     const incomplete = Boolean(
-      manifest.expected_chunks && (!manifest.original_size || batch.chunk_count !== manifest.expected_chunks),
+      manifest.expected_chunks !== undefined && (!manifest.original_size || batch.chunk_count !== manifest.expected_chunks),
     );
     if (incomplete) {
       controls.append(node("p", "上传未完成，请重新选择原文件并使用相同映射续传。", "review-block-hint"));
@@ -308,7 +309,7 @@ export async function buildImportsPage(params: {
 
     for (const act of ["commit", "rollback"] as const) {
       const allowed = batch.status === "draft" || batch.status === (act === "commit" ? "committing" : "rolling_back");
-      if (!allowed || (act === "commit" && incomplete)) continue;
+      if (!allowed || (act === "commit" && (incomplete || manifest.expected_chunks === 0))) continue;
       const control = button(
         act === "commit" ? "确认提交正式入账" : "撤销草稿",
         () => {
@@ -353,7 +354,8 @@ export async function buildImportsPage(params: {
     const query = new URLSearchParams({ limit: "25", offset: String(recordOffset) });
     if (disposition) query.set("disposition", disposition);
     const result = await api<{
-      source_records: (ImportConflict & { disposition: keyof typeof DISPOSITION_LABELS })[];
+      source_records: (ImportConflict & { disposition: keyof typeof DISPOSITION_LABELS; raw_payload_json: string })[];
+      letterroost_base_url?: string;
       total_count: number;
     }>(url + "/records?" + query);
 
@@ -373,6 +375,18 @@ export async function buildImportsPage(params: {
             "muted detail",
           ),
         );
+        const mail = mailSource(row.raw_payload_json, result.letterroost_base_url);
+        if (mail) {
+          const source = node("div", "来源邮件 · " + mail.title, "muted detail");
+          if (mail.href) {
+            const link = node("a", "下载原邮件");
+            link.href = mail.href;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            source.append(" · ", link);
+          }
+          left.append(source);
+        }
         const amt = node("strong", formatMoney(row.amount_cents, row.currency), "bar-amount");
         li.append(left, amt);
         entries.append(li);
@@ -386,7 +400,9 @@ export async function buildImportsPage(params: {
     detail.replaceChildren(
       detailHead,
       summary,
-      ...(batch.status === "draft"
+      ...(batch.status === "draft" && manifest.expected_chunks === 0
+        ? [node("p", "本批仅保存账单原件，请下载核对。没有可提交的账单行。", "muted detail")]
+        : batch.status === "draft"
         ? [node("p", "确认提交后，本批有效账单行将计入正式账本；边界待核行可在待核对队列逐项确认或忽略。", "muted detail")]
         : []),
       controls,
