@@ -1,58 +1,64 @@
 # Ledger
 
-A personal and household ledger on Cloudflare Workers and D1 with a Web console, browser-based statement import and MCP access. Statement originals and attachments use private R2 storage. For standalone Node.js and SQLite, see [self-hosting](docs/selfhost.md).
+面向个人与小范围家庭的自托管收支台账、轻量垫付报销、月度对账与 MCP 记账系统。单容器运行于 **Node.js 24 + 内置 `node:sqlite`（WAL）+ 本地内容寻址文件对象（`/data/objects/<sha256>`）**，零外部数据库或云存储依赖。
 
-## Try a synthetic ledger offline
-
-Use a clean Git checkout or freshly extracted source archive, Node.js 24.2+ and pnpm 12.26.0 with a populated package store.
+## 5 行 Docker 快速启动
 
 ```sh
-export COREPACK_ENABLE_NETWORK=0 CLOUDFLARE_CF_FETCH_ENABLED=false WRANGLER_SEND_METRICS=false
-pnpm install --offline --frozen-lockfile
+cp selfhost/.env.example /path/to/ledger.env   # 填入 PUBLIC_ORIGIN 与 3 个独立 32 字节随机密钥
+mkdir -m 700 -p /path/to/ledger-data
+export LEDGER_DATA_DIR=/path/to/ledger-data LEDGER_CONFIG_FILE=/path/to/ledger.env LEDGER_IMAGE=ledger:local
+docker buildx build --load -t "$LEDGER_IMAGE" .
+docker compose up -d --no-build --wait && curl -fsS "http://127.0.0.1:${LEDGER_PORT:-8080}/health"
+```
+
+反代将 HTTPS 流量原样转发到 `http://127.0.0.1:8080` 后，打开首页使用 `BOOTSTRAP_INVITE_CODE` 完成首位管理员注册并绑定 TOTP 即可使用。详细部署、离线安装与恢复指南见 [单机自托管指南](docs/selfhost.md)。
+
+## 在线热备份（WAL 模式）
+
+数据库固定运行于 `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;`，可在不中断服务的情况下执行一致性在线热备份：
+
+```sh
+mkdir -m 700 -p "$BACKUP_DIR"
+sqlite3 "$LEDGER_DATA_DIR/ledger.sqlite" ".backup '$BACKUP_DIR/ledger.sqlite'"
+cp -a "$LEDGER_DATA_DIR/objects" "$BACKUP_DIR/objects"
+docker run --rm --network none --read-only \
+  --mount "type=bind,src=$BACKUP_DIR,dst=/data,readonly" \
+  "$LEDGER_IMAGE" node dist/server/main.mjs --verify
+```
+
+## 核心能力
+
+- **多空间隔离与安全认证**：每名用户自动拥有 **Personal Space**，按需创建共享 **Household Space**；支持管理员首启 + 邀请码准入、PBKDF2-HMAC-SHA256 本地密码、AES-256-GCM 加密 TOTP、修改密码与一键吊销全部会话（`token_version` 全局撤权）、OAuth 2.1（PKCE S256 + RFC 8707 资源绑定 + DCR）以及可吊销 PAT（含空间绑定的 `imports:ingest` 与单批 `imports:draft` 受限令牌）。
+- **严谨账务内核**：全链路整数分（`*_cents`）与 `BigInt` 整数比率汇率换算（零浮点误差）、Space-first 复合外键 `(space_id, id)`、`BEGIN IMMEDIATE` 同步事务零竞态、两层账户模型（**Payment Channel** / **Funding Account**）、合并支付分摊与冻结审计、消费明细级（**Order Item**）唯一真相源、分摊退款与独立汇兑损益、不计入收支的内部资金流转。
+- **个人轻量报销闭环**：按明细勾选建单（单条明细最多归属一张有效报销单）→ 提交锁定分摊 → 登记打款入银行卡（计入月度银行资金对账）→ 退款超额提醒与现金退回，全程在 `BEGIN IMMEDIATE` 事务内闭环。
+- **多源账单导入与月度对账**：浏览器本地解密微信 `.xlsx` 与解析支付宝 / 银行 CSV（UTF-8 优先自动回退 GB18030、优雅截断表尾汇总、单行待核不阻断整月账单）、持久化平台映射配置、单步原子落盘原件与发票附件（`tmp -> fsync -> rename` 至 `/data/objects/<sha256>`，回滚或删除后无引用即时清理）、人工 Web 确认入账（MCP 禁止直接 `commit`）、月度钱包与银行双口径对账快照（自动排除零流水已归档卡）。
+- **AI Agent 原生接口**：无状态 Streamable HTTP MCP（`/mcp`，`0.3.0`，13 个精简工具全部 `< 1.8 KiB`），支持日常记账、查询汇总、报销与待核队列处理及一次性 Web 附件上传票据。
+
+## 本地开发与验证
+
+需 Node.js 24.2+ 与 pnpm 12.26.0：
+
+```sh
+pnpm install --frozen-lockfile
+pnpm typecheck
+pnpm build
+pnpm test
 pnpm demo
 ```
 
-The demo builds the Web console and uses in-process API requests to walk through a 120-cent expense, draft approval, monthly reconciliation and recovery from a stopped local database.
+## 文档索引
 
-[安装、升级、恢复与排错](docs/first-run.md) · [首发说明](docs/first-release.md) · [导入与自动化 API](statements/README.md) · [月度对账](docs/monthly.md) · [待核与单日授权](docs/review-center.md)
+- [docs/selfhost.md](./docs/selfhost.md) — 单容器 Docker 部署、HTTPS 反代、在线 WAL 热备与冷备恢复、完整性校验
+- [docs/architecture.md](./docs/architecture.md) — 单容器 Node + SQLite + `/data/objects/<sha256>` 架构蓝图、数据库契约、凭证边界与模块划分
+- [statements/README.md](./statements/README.md) — 账单导入格式、映射配置与自动化 API（`imports:ingest` / `imports:draft`）
+- [GLOSSARY.md](./GLOSSARY.md) — 领域规范词汇表
+- [docs/monthly.md](./docs/monthly.md) · [docs/review-center.md](./docs/review-center.md) — 月度对账与待核处理说明
+- [AGENTS.md](./AGENTS.md) — 公开仓隐私红线与协作规范
 
-## Status
+## 公开仓隐私声明
 
-The Web console supports administrator setup, invite-only sign-up, password sign-in with optional TOTP, and Personal and Household Space settings.
-
-## Web console setup
-
-1. Use the sanitized Wrangler and secret templates to configure the Worker. Set `PUBLIC_ORIGIN` to the exact browser origin, with no trailing slash, for example `https://ledger.example.com`.
-2. Bind a private R2 bucket as `IMPORT_ORIGINALS`. Apply the D1 migrations to the intended environment. For a local check, run `pnpm exec wrangler d1 migrations apply DB --local --config wrangler.test.jsonc`.
-3. Keep `nodejs_compat` enabled. Generate three independent random secrets of 32 bytes each (base64url) for `BOOTSTRAP_INVITE_CODE`, `JWT_SIGNING_SECRET` and `TOTP_KEY`. Store them as Worker secrets. Use a fresh database. Existing user identities are not migrated.
-4. Restrict access to the administrator. Open the [site homepage](docs/selfhost.md#浏览器首次使用), enter the one-time invitation code, and choose a username and password. The code expires upon successful registration. Set up two-step verification under 设置.
-5. In **注册邀请码**, generate a code for registration. Household Space Owners can also issue codes from their space settings. Share the code displayed at creation. New users enter it when signing in, and registered users can redeem a Household Space code from their settings.
-
-## Core Capabilities
-
-- **Multi-Tenant Space Isolation**: Automatic **Personal Space** per user with on-demand shared **Household Space** workspaces, invite-only onboarding, local passwords and optional TOTP, OAuth 2.1 (PKCE S256 + RFC 8707 resource binding + DCR persisted in D1), and revocable Personal Access Tokens (PAT).
-- **Daily Ledger & Reconciliation**: Two-layer account model (**Payment Channel** vs. **Funding Account**), multi-order combined checkout reconciliation with idempotent commands, **Order Item**-level single source of truth, multi-currency integer-ratio conversion with explicit FX gain/loss, per-space timezone dates, item-level refunds, and non-expense internal transfers.
-- **Reimbursements & Decoupled Attachments**: Partial reimbursement splits & partial payouts across **Order Item** lines, deterministic cross-claim post-refund over-reimbursement adjustment (`over_reimbursed → settled`), and direct-to-R2 short-lived Presigned URL receipt/invoice upload & download.
-- **Statement import and monthly review**: Preview statements locally, upload approved drafts, resolve pending transactions and compare monthly totals with wallet and bank evidence.
-
-## Architecture Overview
-
-- **Runtime**: Cloudflare Workers + TypeScript + Hono
-- **Storage**: Cloudflare D1 (SQLite `STRICT`, including OAuth 2.1 / PAT / session state) + Cloudflare R2 (direct presigned attachment storage) + Workers Static Assets
-- **Monetary Precision**: Integer minor units (`*_cents`) with exact integer-ratio FX math, per-space locked base currency, and per-space IANA timezone
-
-## Documentation Index
-
-- [GLOSSARY.md](./GLOSSARY.md) — Canonical domain vocabulary (single bounded context, implementation-agnostic)
-- [docs/architecture.md](./docs/architecture.md) — Full technical blueprint: auth flows, D1 schema, atomic concurrency contract, state machines, deep modules, test seams, MCP tools, Web console, and 4-phase vertical-slice roadmap
-- [docs/adr/0001-space-first-multitenancy-and-d1-auth.md](./docs/adr/0001-space-first-multitenancy-and-d1-auth.md) — Space-first multi-tenancy and D1-only auth state
-- [docs/adr/0002-order-items-as-single-accounting-source.md](./docs/adr/0002-order-items-as-single-accounting-source.md) — **Order Item** as the single accounting and reporting source of truth
-- [docs/adr/0003-decoupled-r2-presigned-attachments.md](./docs/adr/0003-decoupled-r2-presigned-attachments.md) — Decoupled direct-to-R2 presigned attachment transfer
-- [AGENTS.md](./AGENTS.md) — Agent collaboration conventions, privacy redlines, and engineering skill links (`docs/agents/`)
-
-## Privacy Notice
-
-This is a public repository. Never commit real bills, CSV/Excel exports, account or card numbers (including last-4 digits), real deployment domains, real Wrangler/Cloudflare resource IDs, secrets, or personal data. Keep real runtime configuration in gitignored local files (`.dev.vars`, `wrangler.jsonc`, `.env`) derived from committed `*.example.*` templates.
+本仓库为公开仓库，严禁提交任何真实账单、CSV/Excel 导出文件、银行卡号或卡尾号、真实个人域名、服务器路径、密钥或个人身份信息。所有运行配置放在仓库外或 `.gitignore` 覆盖的私有 `.env` 文件中。
 
 ## License
 
