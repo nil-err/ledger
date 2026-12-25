@@ -1,5 +1,6 @@
 import { AuthError } from "../auth/identity";
 import type { LedgerDb, SqlParam } from "../platform/sqlite";
+import type { ActiveSpace } from "./dictionaries";
 import {
   linkSourceRecord,
   optionalText,
@@ -9,6 +10,33 @@ import {
   type SourceRow,
   type Target,
 } from "./import-rows";
+import { resolveReceiptFx } from "./purchase-amounts";
+
+function resolvedBankBaseAmountCents(
+  source: Pick<SourceRow, "currency" | "amount_cents">,
+  data: Record<string, unknown>,
+  baseCurrency: string,
+): number | null {
+  const sameCurrency = source.currency === baseCurrency;
+  if (sameCurrency) {
+    if (data.base_amount_cents == null && data.fx_rate_num == null && data.fx_rate_den == null) {
+      return source.amount_cents;
+    }
+    try {
+      return resolveReceiptFx({ ...data, amount_cents: source.amount_cents }, true).base_amount_cents;
+    } catch {
+      return null;
+    }
+  }
+  if (data.base_amount_cents == null && data.fx_rate_num == null && data.fx_rate_den == null) {
+    return null;
+  }
+  try {
+    return resolveReceiptFx({ ...data, amount_cents: source.amount_cents }, false).base_amount_cents;
+  } catch {
+    return null;
+  }
+}
 
 export function walletCredit(row: SourceRow): boolean {
   return (
@@ -17,7 +45,7 @@ export function walletCredit(row: SourceRow): boolean {
   );
 }
 
-function bankCandidates(space: string, row: SourceRow, data: Record<string, unknown>) {
+function bankCandidates(space: ActiveSpace, row: SourceRow, data: Record<string, unknown>) {
   const transfer = row.direction === "transfer";
   const refund = row.direction === "refund";
   const type = transfer ? "transfer" : refund ? "refund" : "income";
@@ -43,7 +71,7 @@ function bankCandidates(space: string, row: SourceRow, data: Record<string, unkn
       type,
       sql,
       bindings: [
-        space,
+        space.id,
         number,
         (account ?? null) as SqlParam,
         row.amount_cents,
@@ -52,8 +80,13 @@ function bankCandidates(space: string, row: SourceRow, data: Record<string, unkn
       ] as SqlParam[],
     } as const;
   }
+  const expectedBase = resolvedBankBaseAmountCents(row, data, space.base_currency);
+  const sameExpr =
+    row.currency === space.base_currency
+      ? `t.amount_cents=?5 AND t.currency=?6 AND t.${date}=?7`
+      : `t.amount_cents=?5 AND t.currency=?6 AND t.${date}=?7 AND (?11 IS NOT NULL AND t.base_amount_cents=?11)`;
   const sql = `SELECT t.id, t.version, t.manually_edited_at, (${route}) AS route,
-    t.amount_cents=?5 AND t.currency=?6 AND t.${date}=?7 AS same,
+    (${sameExpr}) AS same,
     (${identity} OR EXISTS (SELECT 1 FROM source_record_links l JOIN source_records s
       ON s.space_id=l.space_id AND s.id=l.source_record_id
       WHERE l.space_id=t.space_id AND l.${type}_id=t.id AND l.link_role!='conflict_target'
@@ -65,7 +98,7 @@ function bankCandidates(space: string, row: SourceRow, data: Record<string, unkn
         AND s.source_layer='bank_statement' AND s.source_platform=?8
         AND json_extract(s.source_event_key,'$[1]')=?9 AND s.bank_ref_no!=?10))) ORDER BY exact_match DESC LIMIT 2`;
   const bindings: SqlParam[] = [
-    space,
+    space.id,
     row.external_trade_no,
     (account ?? null) as SqlParam,
     (data.to_account_id ?? null) as SqlParam,
@@ -75,13 +108,14 @@ function bankCandidates(space: string, row: SourceRow, data: Record<string, unkn
     row.source_platform,
     (data.source_account_id ?? null) as SqlParam,
     row.bank_ref_no,
+    ...(row.currency === space.base_currency ? [] : [expectedBase]),
   ];
   return { type, sql, bindings } as const;
 }
 
 export function assertNewBankEntryInTx(
   db: LedgerDb,
-  space: string,
+  space: ActiveSpace,
   row: SourceRow,
   data: Record<string, unknown>,
 ): void {
@@ -93,7 +127,7 @@ export function assertNewBankEntryInTx(
 
 export function bankEvidence(
   db: LedgerDb,
-  space: string,
+  space: ActiveSpace,
   row: SourceRow,
   data: Record<string, unknown>,
 ): Plan | null {
@@ -128,7 +162,7 @@ export function bankEvidence(
 
 export function applyEvidenceLinkInTx(
   db: LedgerDb,
-  space: string,
+  space: ActiveSpace,
   row: SourceRow,
   target: Target,
   version: number,
@@ -148,27 +182,91 @@ export function applyEvidenceLinkInTx(
   } else {
     const ok = db.get(
       `SELECT 1 FROM ${target.type}s WHERE space_id=? AND id=? AND version=?`,
-      space,
+      space.id,
       target.id,
       version,
     );
     if (!ok) throw new AuthError(409, "import_batch_changed");
   }
-  linkSourceRecord(db, space, row.id, target, "primary", now);
+  linkSourceRecord(db, space.id, row.id, target, "primary", now);
+}
+
+function transferPairKey(source: SourceRow, data: Record<string, unknown>): string {
+  return JSON.stringify([
+    source.external_trade_no ?? "",
+    data.from_account_id ?? "",
+    data.to_account_id ?? "",
+    source.occurred_on,
+    source.currency,
+    source.amount_cents,
+  ]);
 }
 
 export function planBankRows(
   db: LedgerDb,
-  space: string,
+  space: ActiveSpace,
   incoming: (DraftRow & { review?: Plan })[],
   restricted: boolean,
 ): void {
   const bankRows = incoming.filter((row) => row.data.bank_csv);
-  if (bankRows.length) validateBankRows(db, space, bankRows, restricted);
+  if (bankRows.length) validateBankRows(db, space.id, bankRows, restricted);
+  const chunkPrimaryTransfers = new Map<string, Array<number | null>>();
+  for (const row of incoming) {
+    if (row.source.direction !== "transfer" || row.data.bank_csv === "counterpart") continue;
+    const key = transferPairKey(row.source, row.data);
+    const list = chunkPrimaryTransfers.get(key) ?? [];
+    list.push(resolvedBankBaseAmountCents(row.source, row.data, space.base_currency));
+    chunkPrimaryTransfers.set(key, list);
+  }
   for (const row of incoming) {
     if (row.review || (!row.data.bank_csv && !walletCredit(row.source))) continue;
     if (row.data.bank_csv === "counterpart" && row.source.direction === "transfer") {
-      row.review = { kind: "linked", targets: [] };
+      const counterpartBase = resolvedBankBaseAmountCents(row.source, row.data, space.base_currency);
+      if (counterpartBase === null) {
+        row.review = { kind: "revision", targets: [], lock: "bank_evidence_conflict" };
+        continue;
+      }
+      const key = transferPairKey(row.source, row.data);
+      const stagedPrimaryBases: Array<number | null> = [...(chunkPrimaryTransfers.get(key) ?? [])];
+      if (row.source.external_trade_no) {
+        const priorRows = db.all<{ amount_cents: number; currency: string; planned_action_json: string | null }>(
+          `SELECT amount_cents, currency, planned_action_json FROM source_records
+           WHERE space_id=? AND import_batch_id=? AND direction='transfer'
+             AND external_trade_no=? AND occurred_on=? AND currency=? AND amount_cents=?
+             AND json_extract(planned_action_json,'$.data.bank_csv') IS NOT 'counterpart'`,
+          space.id,
+          row.source.import_batch_id,
+          row.source.external_trade_no,
+          row.source.occurred_on,
+          row.source.currency,
+          row.source.amount_cents,
+        );
+        for (const prior of priorRows) {
+          if (!prior.planned_action_json) continue;
+          const parsed = JSON.parse(prior.planned_action_json) as { data?: Record<string, unknown> };
+          const priorData = parsed.data;
+          if (
+            priorData &&
+            priorData.from_account_id === row.data.from_account_id &&
+            priorData.to_account_id === row.data.to_account_id
+          ) {
+            stagedPrimaryBases.push(resolvedBankBaseAmountCents(prior, priorData, space.base_currency));
+          }
+        }
+      }
+      if (stagedPrimaryBases.length > 0) {
+        if (stagedPrimaryBases.length === 1 && stagedPrimaryBases[0] === counterpartBase) {
+          row.review = { kind: "linked", targets: [] };
+        } else {
+          row.review = { kind: "revision", targets: [], lock: "bank_evidence_conflict" };
+        }
+      } else {
+        row.review = bankEvidence(db, space, row.source, row.data) ?? {
+          kind: "revision",
+          targets: [],
+          lock: "bank_evidence_conflict",
+        };
+      }
     } else {
       const evidence = bankEvidence(db, space, row.source, row.data);
       if (evidence) row.review = evidence;

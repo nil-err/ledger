@@ -8,12 +8,12 @@ import { digest, draft, requestHash, sendDraft, type FilePlan } from "../stateme
 import { mapRecords, mapping, prepareFile, type Mapping } from "../statements/statement";
 import { field, formatBytes, node, textInput } from "./ui";
 import {
-  extractWalletSavedMapping,
   filterWalletFundingAccounts,
-  mergePersistedMapping,
-  parseDecimalRatio,
   pickLatestProfile,
+  resolveBankFormFx,
   resolveWalletProfileSelection,
+  saveMergedImportMapping,
+  type MergePresentKeys,
   type PersistedWalletMapping,
   type SavedImportMappingProfile,
 } from "./ux-helpers";
@@ -86,6 +86,11 @@ const REASON_LABELS: Record<string, string> = {
   conflicting_rules: "映射冲突",
   invalid_period: "账期不符",
   unknown_event: "交易类型待核",
+  missing_fx_conversion: "缺少本位币实结或备用汇率",
+  invalid_fx_amount: "本位币折算金额无效",
+  fx_mismatch: "双侧本位币折算金额不一致",
+  shared_conflict: "共同编号配对冲突",
+  missing_counterpart: "缺少还款对端流水",
 };
 
 type Wallet = Awaited<ReturnType<typeof prepareFile>>;
@@ -106,6 +111,7 @@ interface PreviewResult {
     readonly source_platform: string;
     readonly source_account_id: string;
     readonly mapping: Record<string, unknown>;
+    readonly presentKeys?: MergePresentKeys;
   };
   readonly exportConfig?: Record<string, unknown>;
 }
@@ -131,6 +137,7 @@ function walletPreview(
   mapped: Wallet,
   space: string,
   config: Mapping,
+  presentKeys?: MergePresentKeys,
 ): PreviewResult {
   const held = mapped.review.filter((r) => r.held).length;
   const missingAccount = mapped.review.length - held;
@@ -160,6 +167,7 @@ function walletPreview(
             source_platform: mapped.platform,
             source_account_id: config.source_account_id,
             mapping: persistMapping as unknown as Record<string, unknown>,
+            ...(presentKeys ? { presentKeys } : {}),
           },
         }
       : {}),
@@ -327,16 +335,17 @@ export async function uploadPanel(params: {
   const base = "/api/spaces/" + encodeURIComponent(space.id);
   const path = base + "/import-batches";
 
-  const [{ accounts: initialAccounts }, { beneficiaries }, mappingRes] = await Promise.all([
+  const [{ accounts: initialAccounts }, { beneficiaries }, mappingLoad] = await Promise.all([
     api<{ accounts: AccountItem[] }>(base + "/accounts?include_archived=false"),
     api<{ beneficiaries: BeneficiaryItem[] }>(base + "/beneficiaries?include_archived=false"),
-    api<{ profiles: SavedImportMappingProfile[] }>(base + "/import-mappings").catch(() => ({
-      profiles: [] as SavedImportMappingProfile[],
-    })),
+    api<{ profiles: SavedImportMappingProfile[] }>(base + "/import-mappings")
+      .then((res) => ({ ok: true as const, profiles: res.profiles }))
+      .catch(() => ({ ok: false as const, profiles: [] as SavedImportMappingProfile[] })),
   ]);
 
   let accounts = [...initialAccounts];
-  let savedProfiles = [...mappingRes.profiles];
+  let savedProfilesLoaded = mappingLoad.ok;
+  let savedProfiles = [...mappingLoad.profiles];
 
   const walletFundingSelects = new Set<HTMLSelectElement>();
   const bankFundingSelects = new Set<HTMLSelectElement>();
@@ -519,33 +528,33 @@ export async function uploadPanel(params: {
   }
   reset();
 
-  async function persistMappingProfile(profile: NonNullable<PreviewResult["persistProfile"]>, silent = false) {
-    const existing = savedProfiles.find(
-      (p) =>
-        p.source_platform === profile.source_platform &&
-        p.source_account_id === profile.source_account_id,
-    );
-    const mergedMapping = mergePersistedMapping(existing?.mapping, profile.mapping);
-    const res = await api<{ profile: SavedImportMappingProfile }>(base + "/import-mappings", "PUT", {
-      source_platform: profile.source_platform,
-      source_account_id: profile.source_account_id,
-      mapping: mergedMapping,
+  async function persistMappingProfile(
+    profile: NonNullable<PreviewResult["persistProfile"]>,
+    silent = false,
+  ): Promise<{ saved: boolean; warning?: string }> {
+    const outcome = await saveMergedImportMapping({
+      profilesLoaded: savedProfilesLoaded,
+      cachedProfiles: savedProfiles,
+      profile,
+      loadProfiles: async () =>
+        (await api<{ profiles: SavedImportMappingProfile[] }>(base + "/import-mappings")).profiles,
+      putProfile: async (body) =>
+        (await api<{ profile: SavedImportMappingProfile }>(base + "/import-mappings", "PUT", body)).profile,
     });
-    savedProfiles = [
-      res.profile,
-      ...savedProfiles.filter(
-        (p) =>
-          !(
-            p.source_platform === res.profile.source_platform &&
-            p.source_account_id === res.profile.source_account_id
-          ),
-      ),
-    ];
-    if (!silent) {
-      const msg = `映射方案「${res.profile.source_account_id}」已保存，下次导入会自动套用。`;
+    savedProfilesLoaded = outcome.profilesLoaded;
+    savedProfiles = outcome.profiles;
+    if (!outcome.saved) {
+      const warning = outcome.warning ?? "未能读取远端历史映射，已跳过保存以避免覆盖原有配置。";
+      status.textContent = warning;
+      onStatus?.(warning, true);
+      return { saved: false, warning };
+    }
+    if (!silent && outcome.savedProfile) {
+      const msg = `映射方案「${outcome.savedProfile.source_account_id}」已保存，下次导入会自动套用。`;
       status.textContent = msg;
       onStatus?.(msg);
     }
+    return { saved: true };
   }
 
   function buildWalletFields(bill: Wallet): () => PreviewResult {
@@ -749,7 +758,11 @@ export async function uploadPanel(params: {
       };
       for (const apply of rules) apply(config);
       const mapped = mapRecords(bill.platform, bill.original, bill.records, mapping(config), bill.truncated_footer_lines);
-      return walletPreview(mapped, space.id, config);
+      return walletPreview(mapped, space.id, config, {
+        channelPresent: true,
+        accounts: [...methods.keys()],
+        beneficiaries: [...beneficiarySelects.keys()],
+      });
     };
   }
 
@@ -768,7 +781,7 @@ export async function uploadPanel(params: {
     const fxRateInput = textInput("bank-fx-rate", "");
     fxRateInput.inputMode = "decimal";
     fxRateInput.placeholder = `1 外币 = ? ${space.base_currency}（如 7.25）`;
-    const fxRateWrap = field(`结算汇率（折合 ${space.base_currency}，无实结列时必填）`, fxRateInput);
+    const fxRateWrap = field(`结算 / 备用汇率（折合 ${space.base_currency}，实结列为空的行使用此汇率）`, fxRateInput);
     const syncFxVisibility = () => {
       const cur = currencyInput.value.trim().toUpperCase();
       fxRateWrap.hidden = !cur || cur === space.base_currency;
@@ -946,22 +959,24 @@ export async function uploadPanel(params: {
           .filter((s) => requiredColumns.includes(s.key) || s.input.value)
           .map(({ key, input }) => [key, required(input)]),
       ) as Bank["columns"];
-      let fxFields: { fx_rate_num: number; fx_rate_den: number } | undefined;
-      if (currency !== space.base_currency && !columns.base_amount) {
-        if (!fxRateInput.value.trim()) {
-          fxRateInput.focus();
-          throw new ImportError(
-            `外币账单（${currency}）与空间本位币（${space.base_currency}）不同，请选择「本位币实结列」或填写结算汇率。`,
-          );
-        }
-        const ratio = parseDecimalRatio(fxRateInput.value);
-        fxFields = { fx_rate_num: ratio.num, fx_rate_den: ratio.den };
+      let fxFields: { readonly fx_rate_num: number; readonly fx_rate_den: number } | undefined;
+      try {
+        fxFields = resolveBankFormFx({
+          currency,
+          baseCurrency: space.base_currency,
+          hasBaseAmountColumn: Boolean(columns.base_amount),
+          fxRateText: fxRateInput.value,
+        });
+      } catch (err) {
+        fxRateInput.focus();
+        throw new ImportError(err instanceof Error ? err.message : "请填写有效的结算汇率。");
       }
       const map: Bank = {
         space_id: space.id,
         source_platform: required(platform),
         month: required(month),
         currency,
+        base_currency: space.base_currency,
         columns,
         accounts: Object.create(null),
         events: Object.create(null),
@@ -982,6 +997,11 @@ export async function uploadPanel(params: {
         source_platform: map.source_platform,
         source_account_id: firstAlias,
         mapping: persistMapping as unknown as Record<string, unknown>,
+        presentKeys: {
+          columns: selectors.map((s) => s.key),
+          accounts: Object.keys(savedAccounts),
+          events: Object.keys(savedEvents),
+        },
       });
     };
   }
@@ -1015,7 +1035,7 @@ export async function uploadPanel(params: {
       const map = parsed as Bank;
       if (map?.space_id !== space.id) throw new ImportError("银行映射与当前空间不匹配。");
       for (const entry of Object.values(map.accounts)) assertAccount(entry.funding_account_id, "funding_account", map.currency);
-      const result = bankPreview(bytes, map);
+      const result = bankPreview(bytes, { ...map, base_currency: map.base_currency ?? space.base_currency });
       return () => result;
     }
     const map = mapping(parsed);
@@ -1155,10 +1175,13 @@ export async function uploadPanel(params: {
     controls.disabled = true;
     status.textContent = "正在创建草稿…";
     try {
+      let mappingWarning = "";
       if (autoSaveCheck.checked && lastPreview?.persistProfile) {
-        await persistMappingProfile(lastPreview.persistProfile, true).catch(() => {
-          // Mapping save failure should not block uploading the statement draft.
-        });
+        const res = await persistMappingProfile(lastPreview.persistProfile, true).catch(() => ({
+          saved: false,
+          warning: "自动保存映射失败，历史映射未改动。",
+        }));
+        if (!res.saved && res.warning) mappingWarning = `（${res.warning}）`;
       }
       const metadata = { ...plan.metadata, filename: selected.name.trim() };
       const key = digest("web", plan.key, requestHash(metadata));
@@ -1174,9 +1197,9 @@ export async function uploadPanel(params: {
       reset();
       configFile.value = file.value = "";
       status.textContent =
-        result.status === "committed"
+        (result.status === "committed"
           ? "该账单此前已提交，无需重复入账。"
-          : "草稿已上传，请在下方核对后点击「确认提交」计入正式账本。";
+          : "草稿已上传，请在下方核对后点击「确认提交」计入正式账本。") + mappingWarning;
       opened(result.id);
     } catch (e) {
       status.textContent = (e instanceof Error ? e.message : "上传中断。") + " 请核对批次后使用原文件重试。";

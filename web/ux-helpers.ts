@@ -415,9 +415,40 @@ function asPlainRecord(value: unknown): Record<string, unknown> {
   return { ...(value as Record<string, unknown>) };
 }
 
+export interface MergePresentKeys {
+  readonly channelPresent?: boolean;
+  readonly accounts?: readonly string[];
+  readonly beneficiaries?: readonly string[];
+  readonly columns?: readonly string[];
+  readonly events?: readonly string[];
+}
+
+export function resolveBankFormFx(params: {
+  readonly currency: string;
+  readonly baseCurrency: string;
+  readonly hasBaseAmountColumn: boolean;
+  readonly fxRateText: string;
+}): { readonly fx_rate_num: number; readonly fx_rate_den: number } | undefined {
+  const cur = params.currency.trim().toUpperCase();
+  const baseCur = params.baseCurrency.trim().toUpperCase();
+  if (cur === baseCur) return undefined;
+  const trimmedRate = params.fxRateText.trim();
+  if (trimmedRate) {
+    const ratio = parseDecimalRatio(trimmedRate);
+    return { fx_rate_num: ratio.num, fx_rate_den: ratio.den };
+  }
+  if (!params.hasBaseAmountColumn) {
+    throw new Error(
+      `外币账单（${cur}）与空间本位币（${baseCur}）不同，请选择「本位币实结列」或填写结算汇率。`,
+    );
+  }
+  return undefined;
+}
+
 export function mergePersistedMapping(
   existing: Record<string, unknown> | undefined,
   incoming: Record<string, unknown>,
+  presentKeys?: MergePresentKeys,
 ): Record<string, unknown> {
   if (!existing) return { ...incoming };
   const kind = incoming.kind ?? existing.kind;
@@ -432,9 +463,17 @@ export function mergePersistedMapping(
     const nextChannel = typeof incoming.channel_account_id === "string" && incoming.channel_account_id
       ? incoming.channel_account_id
       : undefined;
-    const mergedChannel = nextChannel ?? prevChannel;
-    const mergedAccounts = { ...prevAccounts, ...nextAccounts };
-    const mergedBeneficiaries = { ...prevBeneficiaries, ...nextBeneficiaries };
+    const mergedChannel = presentKeys?.channelPresent ? nextChannel : (nextChannel ?? prevChannel);
+    const mergedAccounts: Record<string, string> = { ...prevAccounts };
+    for (const key of presentKeys?.accounts ?? []) {
+      delete mergedAccounts[key];
+    }
+    Object.assign(mergedAccounts, nextAccounts);
+    const mergedBeneficiaries: Record<string, string> = { ...prevBeneficiaries };
+    for (const key of presentKeys?.beneficiaries ?? []) {
+      delete mergedBeneficiaries[key];
+    }
+    Object.assign(mergedBeneficiaries, nextBeneficiaries);
     return {
       kind: "wallet",
       ...(mergedChannel ? { channel_account_id: mergedChannel } : {}),
@@ -443,14 +482,97 @@ export function mergePersistedMapping(
     };
   }
   if (kind === "bank") {
+    const mergedColumns = { ...asStringMap(existing.columns) };
+    for (const key of presentKeys?.columns ?? []) {
+      delete mergedColumns[key];
+    }
+    Object.assign(mergedColumns, asStringMap(incoming.columns));
+    const mergedAccounts = { ...asPlainRecord(existing.accounts) };
+    for (const key of presentKeys?.accounts ?? []) {
+      delete mergedAccounts[key];
+    }
+    Object.assign(mergedAccounts, asPlainRecord(incoming.accounts));
+    const mergedEvents = { ...asStringMap(existing.events) };
+    for (const key of presentKeys?.events ?? []) {
+      delete mergedEvents[key];
+    }
+    Object.assign(mergedEvents, asStringMap(incoming.events));
     return {
       ...existing,
       ...incoming,
       kind: "bank",
-      columns: { ...asStringMap(existing.columns), ...asStringMap(incoming.columns) },
-      accounts: { ...asPlainRecord(existing.accounts), ...asPlainRecord(incoming.accounts) },
-      events: { ...asStringMap(existing.events), ...asStringMap(incoming.events) },
+      columns: mergedColumns,
+      accounts: mergedAccounts,
+      events: mergedEvents,
     };
   }
   return { ...existing, ...incoming };
+}
+
+export interface SaveMergedMappingResult {
+  readonly saved: boolean;
+  readonly profilesLoaded: boolean;
+  readonly profiles: SavedImportMappingProfile[];
+  readonly savedProfile?: SavedImportMappingProfile;
+  readonly warning?: string;
+}
+
+export async function saveMergedImportMapping(params: {
+  readonly profilesLoaded: boolean;
+  readonly cachedProfiles: readonly SavedImportMappingProfile[];
+  readonly profile: {
+    readonly source_platform: string;
+    readonly source_account_id: string;
+    readonly mapping: Record<string, unknown>;
+    readonly presentKeys?: MergePresentKeys;
+  };
+  readonly loadProfiles: () => Promise<readonly SavedImportMappingProfile[]>;
+  readonly putProfile: (body: {
+    source_platform: string;
+    source_account_id: string;
+    mapping: Record<string, unknown>;
+  }) => Promise<SavedImportMappingProfile>;
+}): Promise<SaveMergedMappingResult> {
+  let loaded = params.profilesLoaded;
+  let currentProfiles = [...params.cachedProfiles];
+  if (!loaded) {
+    try {
+      currentProfiles = [...(await params.loadProfiles())];
+      loaded = true;
+    } catch {
+      return {
+        saved: false,
+        profilesLoaded: false,
+        profiles: currentProfiles,
+        warning: "未能读取远端历史映射，为避免覆盖原有配置已跳过本次映射保存，请稍后重试。",
+      };
+    }
+  }
+  const existing = currentProfiles.find(
+    (p) =>
+      p.source_platform === params.profile.source_platform &&
+      p.source_account_id === params.profile.source_account_id,
+  );
+  const mergedMapping = mergePersistedMapping(existing?.mapping, params.profile.mapping, params.profile.presentKeys);
+  const savedProfile = await params.putProfile({
+    source_platform: params.profile.source_platform,
+    source_account_id: params.profile.source_account_id,
+    mapping: mergedMapping,
+  });
+  const nextProfiles = [
+    savedProfile,
+    ...currentProfiles.filter(
+      (p) =>
+        !(
+          p.source_platform === savedProfile.source_platform &&
+          p.source_account_id === savedProfile.source_account_id
+        ),
+    ),
+  ];
+  return {
+    saved: true,
+    profilesLoaded: true,
+    profiles: nextProfiles,
+    savedProfile,
+  };
 }

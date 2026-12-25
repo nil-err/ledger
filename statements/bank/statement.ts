@@ -24,6 +24,7 @@ type Evidence = {
 };
 export type Mapping = {
   space_id: string; source_platform: string; month: string; currency: string;
+  base_currency?: string;
   columns: Columns; accounts: Record<string, Account>; events: Record<string, Event>;
   evidence?: Evidence[];
   fx_rate_num?: number; fx_rate_den?: number;
@@ -103,6 +104,19 @@ function read(bytes: Uint8Array, map: Mapping) {
     const amount = safe(debit + credit);
     const baseAmount = get("base_amount") ? cents(get("base_amount")) : null;
     if (baseAmount !== null && (baseAmount < 0 || (amount > 0 && baseAmount <= 0))) review.push("invalid_fx_amount");
+    if (map.base_currency) {
+      if (map.currency !== map.base_currency) {
+        if (baseAmount === null && (map.fx_rate_num === undefined || map.fx_rate_den === undefined)) {
+          review.push("missing_fx_conversion");
+        }
+      } else if (
+        (baseAmount !== null && baseAmount !== amount) ||
+        map.fx_rate_num !== undefined ||
+        map.fx_rate_den !== undefined
+      ) {
+        review.push("invalid_fx_amount");
+      }
+    }
     const delta = !account || review.includes("invalid_amount_sides") || review.includes("currency_mismatch")
       ? null : out === card ? amount : -amount;
     const balance = get("balance") ? cents(get("balance")) : null;
@@ -132,6 +146,20 @@ function read(bytes: Uint8Array, map: Mapping) {
 }
 type Entry = ReturnType<typeof read>[number];
 
+function resolvedBaseCents(row: {
+  amount_cents: number;
+  base_amount_cents?: number | undefined;
+  fx_rate_num?: number | undefined;
+  fx_rate_den?: number | undefined;
+}): number | null {
+  if (row.base_amount_cents !== undefined) return row.base_amount_cents;
+  if (row.fx_rate_num !== undefined && row.fx_rate_den !== undefined) {
+    const den = BigInt(row.fx_rate_den);
+    return safe(Number((BigInt(row.amount_cents) * BigInt(row.fx_rate_num) + den / 2n) / den));
+  }
+  return null;
+}
+
 function reconcile(entries: Entry[], evidence: Evidence[]) {
   for (const group of index(entries, e => e.key).values()) {
     if (group.length === 1) continue;
@@ -157,7 +185,12 @@ function reconcile(entries: Entry[], evidence: Evidence[]) {
         a.event === "credit_repayment" && a.account !== b.account &&
         a.row.from_account_id === b.row.from_account_id && a.row.to_account_id === b.row.to_account_id &&
         a.row.amount_cents === b.row.amount_cents && a.row.occurred_on === b.row.occurred_on) {
-      (a.account?.kind === "credit_card" ? a : b).disposition = "counterpart";
+      if (resolvedBaseCents(a.row) !== resolvedBaseCents(b.row)) {
+        a.review.push("fx_mismatch");
+        b.review.push("fx_mismatch");
+      } else {
+        (a.account?.kind === "credit_card" ? a : b).disposition = "counterpart";
+      }
     } else for (const e of group) e.review.push("shared_conflict");
   }
   const exact = index(evidence.filter(e => e.shared), e => JSON.stringify([e.event, e.shared]));
@@ -201,7 +234,8 @@ function statement(account: Account, entries: Entry[], unknown: boolean, running
 }
 
 function prepare(bytes: Uint8Array, map: Mapping) {
-  check(Object.keys(map).every(k => ["space_id","source_platform","month","currency","columns","accounts","events","evidence","fx_rate_num","fx_rate_den"].includes(k)));
+  check(Object.keys(map).every(k => ["space_id","source_platform","month","currency","base_currency","columns","accounts","events","evidence","fx_rate_num","fx_rate_den"].includes(k)));
+  check(map.base_currency === undefined || /^[A-Z]{3}$/.test(map.base_currency));
   check((map.fx_rate_num === undefined) === (map.fx_rate_den === undefined) &&
     (map.fx_rate_num === undefined || (safe(map.fx_rate_num) > 0 && safe(map.fx_rate_den!) > 0)));
   check(id(map.space_id) && /^[\w-]{1,128}$/.test(map.space_id) && id(map.source_platform) &&

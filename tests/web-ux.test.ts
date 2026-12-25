@@ -16,7 +16,9 @@ import {
   parseDecimalRatio,
   pickLatestProfile,
   resolveAccountCurrency,
+  resolveBankFormFx,
   resolveWalletProfileSelection,
+  saveMergedImportMapping,
   selectHighSignalRowBadges,
 } from "../web/ux-helpers";
 import { createTestSeam } from "./helpers/seam";
@@ -306,6 +308,169 @@ describe("R1 P1 regression checks — currency sync, partial refund, profile res
         CardB: { source_account_id: "card_b", funding_account_id: "f2", debit: "out" },
       },
       events: { pay: "expense", back: "refund" },
+    });
+  });
+
+  it("removes explicitly cleared keys present in the current form while preserving absent historical keys", () => {
+    const existingWallet = {
+      kind: "wallet",
+      channel_account_id: "ch_alipay",
+      accounts: { 余额宝: "acct_1", 招行卡: "acct_2", 工行卡: "acct_3" },
+      beneficiaries: { 家人: "ben_1", 室友: "ben_2" },
+    };
+    // Current bill has 余额宝, 招行卡, 家人 (does NOT contain 工行卡 or 室友);
+    // user keeps 余额宝, explicitly clears channel, 招行卡, and 家人.
+    const clearedWallet = mergePersistedMapping(
+      existingWallet,
+      {
+        kind: "wallet",
+        accounts: { 余额宝: "acct_1" },
+      },
+      {
+        channelPresent: true,
+        accounts: ["余额宝", "招行卡"],
+        beneficiaries: ["家人"],
+      },
+    );
+    expect(clearedWallet).toEqual({
+      kind: "wallet",
+      accounts: { 余额宝: "acct_1", 工行卡: "acct_3" },
+      beneficiaries: { 室友: "ben_2" },
+    });
+
+    const existingBank = {
+      kind: "bank",
+      currency: "USD",
+      columns: { date: "day", account: "acct", balance: "bal" },
+      accounts: {
+        CardA: { source_account_id: "card_a", funding_account_id: "f1", debit: "out" },
+        CardB: { source_account_id: "card_b", funding_account_id: "f2", debit: "out" },
+      },
+      events: { pay: "expense", back: "refund" },
+    };
+    // User cleared optional "balance" column on current CSV while CardB & back did not appear in this CSV.
+    const clearedBank = mergePersistedMapping(
+      existingBank,
+      {
+        kind: "bank",
+        currency: "USD",
+        columns: { date: "day", account: "acct" },
+        accounts: {
+          CardA: { source_account_id: "card_a", funding_account_id: "f1", debit: "out" },
+        },
+        events: { pay: "expense" },
+      },
+      {
+        columns: ["date", "account", "balance"],
+        accounts: ["CardA"],
+        events: ["pay"],
+      },
+    );
+    expect(clearedBank).toEqual({
+      kind: "bank",
+      currency: "USD",
+      columns: { date: "day", account: "acct" },
+      accounts: {
+        CardA: { source_account_id: "card_a", funding_account_id: "f1", debit: "out" },
+        CardB: { source_account_id: "card_b", funding_account_id: "f2", debit: "out" },
+      },
+      events: { pay: "expense", back: "refund" },
+    });
+  });
+
+  it("preserves fallback FX rate alongside base_amount column in bank form mapping", () => {
+    expect(
+      resolveBankFormFx({
+        currency: "USD",
+        baseCurrency: "CNY",
+        hasBaseAmountColumn: true,
+        fxRateText: "7.25",
+      }),
+    ).toEqual({ fx_rate_num: 29, fx_rate_den: 4 });
+
+    expect(
+      resolveBankFormFx({
+        currency: "CNY",
+        baseCurrency: "CNY",
+        hasBaseAmountColumn: false,
+        fxRateText: "7.25",
+      }),
+    ).toBeUndefined();
+
+    expect(() =>
+      resolveBankFormFx({
+        currency: "USD",
+        baseCurrency: "CNY",
+        hasBaseAmountColumn: false,
+        fxRateText: "",
+      }),
+    ).toThrow(/本位币实结列/);
+  });
+
+  it("retries GET /import-mappings when initial load failed and never overwrites remote history if GET still fails", async () => {
+    let putCount = 0;
+    const failedOutcome = await saveMergedImportMapping({
+      profilesLoaded: false,
+      cachedProfiles: [],
+      profile: {
+        source_platform: "alipay",
+        source_account_id: "main_wallet",
+        mapping: { kind: "wallet", accounts: { 余额宝: "acct_1" } },
+        presentKeys: { channelPresent: true, accounts: ["余额宝"], beneficiaries: [] },
+      },
+      loadProfiles: async () => {
+        throw new Error("network down");
+      },
+      putProfile: async () => {
+        putCount += 1;
+        throw new Error("must not call PUT");
+      },
+    });
+    expect(failedOutcome.saved).toBe(false);
+    expect(failedOutcome.profilesLoaded).toBe(false);
+    expect(failedOutcome.warning).toContain("跳过");
+    expect(putCount).toBe(0);
+
+    let putPayload: Record<string, unknown> | undefined;
+    const recoveredOutcome = await saveMergedImportMapping({
+      profilesLoaded: false,
+      cachedProfiles: [],
+      profile: {
+        source_platform: "alipay",
+        source_account_id: "main_wallet",
+        mapping: { kind: "wallet", accounts: { 余额宝: "acct_1_new" } },
+        presentKeys: { channelPresent: false, accounts: ["余额宝"], beneficiaries: [] },
+      },
+      loadProfiles: async () => [
+        {
+          space_id: "sp_1",
+          source_platform: "alipay",
+          source_account_id: "main_wallet",
+          mapping: {
+            kind: "wallet",
+            channel_account_id: "ch_alipay",
+            accounts: { 余额宝: "acct_1", 历史工行: "acct_3" },
+          },
+          updated_at: "2026-05-01T00:00:00.000Z",
+        },
+      ],
+      putProfile: async (body) => {
+        putPayload = body.mapping;
+        return {
+          space_id: "sp_1",
+          source_platform: body.source_platform,
+          source_account_id: body.source_account_id,
+          mapping: body.mapping,
+          updated_at: "2026-06-01T00:00:00.000Z",
+        };
+      },
+    });
+    expect(recoveredOutcome.saved).toBe(true);
+    expect(recoveredOutcome.profilesLoaded).toBe(true);
+    expect(putPayload).toEqual({
+      kind: "wallet",
+      channel_account_id: "ch_alipay",
+      accounts: { 余额宝: "acct_1_new", 历史工行: "acct_3" },
     });
   });
 });
