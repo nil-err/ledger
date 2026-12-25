@@ -1,5 +1,5 @@
 import { sha } from "../hash.ts";
-import { ImportError } from "../formats.ts";
+import { decodeCsvText, ImportError } from "../formats.ts";
 import { parse } from "csv-parse/browser/esm/sync";
 import { chunks, digest, requestHash, client, target, uploadFailure } from "../batches.ts";
 
@@ -63,7 +63,7 @@ const events = ["expense", "income", "refund", "credit_repayment"];
 
 export function bankTable(bytes: Uint8Array) {
   check(bytes.length <= 32 * 1024 * 1024 && !bytes.includes(0));
-  const [header, ...records]: string[][] = parse(new TextDecoder("utf8", { fatal: true, ignoreBOM: false }).decode(bytes), {
+  const [header, ...records]: string[][] = parse(decodeCsvText(bytes), {
     record_delimiter: ["\r\n", "\n", "\r"], max_record_size: 512 * 1024, to: 50002,
     cast(value, context) { check(context.index < 128); return value; },
   });

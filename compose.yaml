@@ -1,7 +1,6 @@
 services:
   ledger:
     image: ${LEDGER_IMAGE:-ledger:local}
-    platform: linux/arm64
     build: .
     restart: unless-stopped
     stop_grace_period: 75s

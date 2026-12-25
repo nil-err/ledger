@@ -1,7 +1,8 @@
 import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { parseEnv } from "node:util";
+import { formatSanitizedErrorLog, openLedger } from "./server";
 import { verifyBackup } from "./verify";
-import { openLedger } from "./server";
 
 function checkPrivate(path: string, directory = false) {
   const info = lstatSync(path);
@@ -14,11 +15,13 @@ async function main() {
   process.umask(0o077);
   const directory = process.env.LEDGER_DATA ?? "/data";
   const configFile = process.env.LEDGER_CONFIG ?? "/run/ledger.env";
-  const database = directory + "/ledger.sqlite";
+  const database = join(directory, "ledger.sqlite");
+  const objectsDir = join(directory, "objects");
+
   checkPrivate(directory, true);
   if (process.argv[2] === "--verify") {
     checkPrivate(database);
-    verifyBackup(database);
+    verifyBackup(database, objectsDir);
     console.log("Ledger integrity check passed");
     return;
   }
@@ -26,7 +29,8 @@ async function main() {
   checkPrivate(configFile);
   if (existsSync(database)) checkPrivate(database);
   const config = parseEnv(readFileSync(configFile, "utf8"));
-  const ledger = await openLedger(database, config);
+  const ledger = await openLedger(database, config, { objectsDir });
+
   let stopping = false;
   async function stop() {
     if (stopping) return;
@@ -35,18 +39,20 @@ async function main() {
   }
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
-  ledger.server.on("error", () => {
-    console.error("Ledger listener failed");
+  ledger.server.on("error", (error) => {
+    console.error(formatSanitizedErrorLog("listener_failed", error));
     process.exitCode = 1;
     void stop();
   });
   ledger.server.listen(Number(process.env.LEDGER_LISTEN_PORT ?? 8080), process.env.LEDGER_HOST ?? "127.0.0.1", () => {
     const address = ledger.server.address();
-    if (address && typeof address !== "string") console.log("Ledger listening on port " + address.port);
+    if (address && typeof address !== "string") {
+      console.log(JSON.stringify({ level: "info", ts: new Date().toISOString(), event: "listening", port: address.port }));
+    }
   });
 }
 
-main().catch(() => {
-  console.error("Ledger failed. Check private permissions, configuration, migrations and database integrity.");
+main().catch((error) => {
+  console.error(formatSanitizedErrorLog("startup_failed", error));
   process.exitCode = 1;
 });

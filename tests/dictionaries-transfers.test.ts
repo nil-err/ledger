@@ -1,8 +1,6 @@
-import { reset } from "cloudflare:test";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { DEFAULT_CATEGORY_COUNT } from "../src/ledger/default-categories";
 import { serializeSanitizedIdempotencyResponse } from "../src/ledger/idempotency";
-import { isForeignKeysEnabled } from "../src/platform/d1";
 import { buildAccountUpdatePayload, centsToDecimalString } from "../web/account-payload";
 import { createTestSeam } from "./helpers/seam";
 
@@ -83,7 +81,6 @@ interface McpToolCallResponse {
 
 async function setupApp(opts: { initialTime?: string } = {}) {
   const seam = await createTestSeam({
-    upToPrefix: "0005",
     ...(opts.initialTime ? { initialTime: opts.initialTime } : {}),
     envOverrides: {
       PUBLIC_ORIGIN: ORIGIN,
@@ -226,21 +223,11 @@ async function setupApp(opts: { initialTime?: string } = {}) {
   };
 }
 
-afterEach(async () => {
-  await reset();
-});
-
-describe("T5 cumulative migration prefix (0001..0003 + 0005) and schema invariants", () => {
-  it("applies 0001..0003 + 0005 cleanly and completes first real Transfer with NULL import_batch_id", async () => {
+describe("T5 baseline schema and transfer invariants", () => {
+  it("applies the baseline schema cleanly and completes first real Transfer with NULL import_batch_id", async () => {
     const app = await setupApp();
-    expect(app.migrationResult?.applied).toEqual([
-      "0001_t1_foundation.sql",
-      "0002_t2_identity_spaces.sql",
-      "0003_t3_pat.sql",
-      "0004_t4_oauth21.sql",
-      "0005_t5_dictionaries_transfers.sql",
-    ]);
-    expect(await isForeignKeysEnabled(app.db)).toBe(true);
+    expect(app.migrationResult?.applied).toEqual(["0001_init.sql"]);
+    expect(app.db.value<number>("PRAGMA foreign_keys", "foreign_keys")).toBe(1);
 
     const admin = await app.login("admin", { bootstrap: true });
     const base = `/api/spaces/${admin.personalId}`;
@@ -305,37 +292,40 @@ describe("T5 cumulative migration prefix (0001..0003 + 0005) and schema invarian
     });
 
     // Recording first ledger movement locks Space Base Currency
-    const spaceRow = await app.db
-      .prepare("SELECT base_currency_locked FROM spaces WHERE id = ?")
-      .bind(admin.personalId)
-      .first<{ base_currency_locked: number }>();
+    const spaceRow = app.db.get<{ base_currency_locked: number }>(
+      "SELECT base_currency_locked FROM spaces WHERE id = ?",
+      admin.personalId,
+    );
     expect(spaceRow?.base_currency_locked).toBe(1);
 
     // import_batches table is writable and composite FK blocks cross-space batch references
     const otherSpace = await app.createHousehold(admin, { name: "另一空间" });
-    await app.db
-      .prepare(
-        `INSERT INTO import_batches (id, space_id, created_by_user_id, source_platform, filename, status, created_at)
-         VALUES ('batch_other', ?, ?, 'demo_bank', 'demo.csv', 'draft', ?)`,
-      )
-      .bind(otherSpace, admin.userId, app.clock.nowIso())
-      .run();
+    app.db.run(
+      `INSERT INTO import_batches (id, space_id, created_by_user_id, source_platform, filename, status, created_at)
+       VALUES ('batch_other', ?, ?, 'demo_bank', 'demo.csv', 'draft', ?)`,
+      otherSpace,
+      admin.userId,
+      app.clock.nowIso(),
+    );
 
-    await expect(
-      app.db
-        .prepare(
-          `INSERT INTO transfers (
-             id, space_id, from_account_id, to_account_id, funding_account_kind,
-             transfer_type, currency, amount_cents, base_amount_cents, fx_source,
-             transferred_on, idempotency_key, import_batch_id, created_by_user_id, created_at, updated_at
-           ) VALUES ('t_cross_batch', ?, ?, ?, 'funding_account', 'bank_transfer', 'CNY', 100, 100, 'same_currency',
-             '2026-06-16', 'k_cross_batch', 'batch_other', ?, ?, ?)`,
-        )
-        .bind(admin.personalId, debit.id, credit.id, admin.userId, app.clock.nowIso(), app.clock.nowIso())
-        .run(),
-    ).rejects.toThrow(/FOREIGN KEY constraint failed/);
+    expect(() =>
+      app.db.run(
+        `INSERT INTO transfers (
+           id, space_id, from_account_id, to_account_id, funding_account_kind,
+           transfer_type, currency, amount_cents, base_amount_cents, fx_source,
+           transferred_on, idempotency_key, import_batch_id, created_by_user_id, created_at, updated_at
+         ) VALUES ('t_cross_batch', ?, ?, ?, 'funding_account', 'bank_transfer', 'CNY', 100, 100, 'same_currency',
+           '2026-06-16', 'k_cross_batch', 'batch_other', ?, ?, ?)`,
+        admin.personalId,
+        debit.id,
+        credit.id,
+        admin.userId,
+        app.clock.nowIso(),
+        app.clock.nowIso(),
+      ),
+    ).toThrow(/FOREIGN KEY constraint failed/);
 
-    expect(await app.db.prepare("PRAGMA foreign_key_check").all()).toMatchObject({ results: [] });
+    expect(app.db.all("PRAGMA foreign_key_check")).toEqual([]);
   });
 
   it("auto-seeds default Chinese two-level Categories for every new Space and enforces DB 2-level/cross-space/uniqueness constraints", async () => {
@@ -399,15 +389,16 @@ describe("T5 cumulative migration prefix (0001..0003 + 0005) and schema invarian
     expect(await thirdLevelApi.json()).toEqual({ error: "category_max_depth_exceeded" });
 
     // DB composite FK physically rejects 3rd-level category
-    await expect(
-      app.db
-        .prepare(
-          `INSERT INTO categories (id, space_id, level, parent_id, parent_level, name, sort_order, is_archived, created_at, updated_at)
-           VALUES ('cat_3rd', ?, 2, ?, 1, '非法三级SQL', 0, 0, ?, ?)`,
-        )
-        .bind(admin.personalId, personalL2.id, app.clock.nowIso(), app.clock.nowIso())
-        .run(),
-    ).rejects.toThrow(/FOREIGN KEY constraint failed/);
+    expect(() =>
+      app.db.run(
+        `INSERT INTO categories (id, space_id, level, parent_id, parent_level, name, sort_order, is_archived, created_at, updated_at)
+         VALUES ('cat_3rd', ?, 2, ?, 1, '非法三级SQL', 0, 0, ?, ?)`,
+        admin.personalId,
+        personalL2.id,
+        app.clock.nowIso(),
+        app.clock.nowIso(),
+      ),
+    ).toThrow(/FOREIGN KEY constraint failed/);
 
     // API rejects cross-space parent_id
     const crossSpaceApi = await app.webRequest(
@@ -420,15 +411,16 @@ describe("T5 cumulative migration prefix (0001..0003 + 0005) and schema invarian
     expect(await crossSpaceApi.json()).toEqual({ error: "invalid_category_parent" });
 
     // DB composite FK physically rejects cross-space parent_id
-    await expect(
-      app.db
-        .prepare(
-          `INSERT INTO categories (id, space_id, level, parent_id, parent_level, name, sort_order, is_archived, created_at, updated_at)
-           VALUES ('cat_cross', ?, 2, ?, 1, '跨空间SQL', 0, 0, ?, ?)`,
-        )
-        .bind(admin.personalId, householdL1.id, app.clock.nowIso(), app.clock.nowIso())
-        .run(),
-    ).rejects.toThrow(/FOREIGN KEY constraint failed/);
+    expect(() =>
+      app.db.run(
+        `INSERT INTO categories (id, space_id, level, parent_id, parent_level, name, sort_order, is_archived, created_at, updated_at)
+         VALUES ('cat_cross', ?, 2, ?, 1, '跨空间SQL', 0, 0, ?, ?)`,
+        admin.personalId,
+        householdL1.id,
+        app.clock.nowIso(),
+        app.clock.nowIso(),
+      ),
+    ).toThrow(/FOREIGN KEY constraint failed/);
 
     // Same-parent duplicate rejected (409), while upsert=true reuses existing row matching ON CONFLICT
     const dupRes = await app.webRequest(
@@ -654,19 +646,22 @@ describe("T5 two-layer Accounts, archival integrity, Transfers, and command-leve
     }
 
     // DB composite FK also physically blocks inserting a Transfer pointing at a Payment Channel
-    await expect(
-      app.db
-        .prepare(
-          `INSERT INTO transfers (
-             id, space_id, from_account_id, to_account_id, funding_account_kind,
-             transfer_type, currency, amount_cents, base_amount_cents, fx_source,
-             transferred_on, idempotency_key, created_by_user_id, created_at, updated_at
-           ) VALUES ('t_channel_sql', ?, ?, ?, 'funding_account', 'top_up', 'CNY', 100, 100, 'same_currency',
-             '2026-06-16', 'k_channel_sql', ?, ?, ?)`,
-        )
-        .bind(admin.personalId, channel.id, wallet.id, admin.userId, app.clock.nowIso(), app.clock.nowIso())
-        .run(),
-    ).rejects.toThrow(/FOREIGN KEY constraint failed/);
+    expect(() =>
+      app.db.run(
+        `INSERT INTO transfers (
+           id, space_id, from_account_id, to_account_id, funding_account_kind,
+           transfer_type, currency, amount_cents, base_amount_cents, fx_source,
+           transferred_on, idempotency_key, created_by_user_id, created_at, updated_at
+         ) VALUES ('t_channel_sql', ?, ?, ?, 'funding_account', 'top_up', 'CNY', 100, 100, 'same_currency',
+           '2026-06-16', 'k_channel_sql', ?, ?, ?)`,
+        admin.personalId,
+        channel.id,
+        wallet.id,
+        admin.userId,
+        app.clock.nowIso(),
+        app.clock.nowIso(),
+      ),
+    ).toThrow(/FOREIGN KEY constraint failed/);
 
     // Record a valid Transfer, then verify hard delete is blocked (409) while archive preserves reference
     const okTransferRes = await app.webRequest(
@@ -817,10 +812,10 @@ describe("T5 two-layer Accounts, archival integrity, Transfers, and command-leve
     expect(replayed.transfer.id).toBe(first.transfer.id);
 
     // Verify stored response_json is sanitized (no session cookies, CSRF tokens, or PATs)
-    const idemRow = await app.db
-      .prepare("SELECT response_json, actor_user_id, credential_namespace FROM idempotency_records WHERE idempotency_key = ?")
-      .bind("idem-fx-001")
-      .first<{ response_json: string; actor_user_id: string; credential_namespace: string }>();
+    const idemRow = app.db.get<{ response_json: string; actor_user_id: string; credential_namespace: string }>(
+      "SELECT response_json, actor_user_id, credential_namespace FROM idempotency_records WHERE idempotency_key = ?",
+      "idem-fx-001",
+    );
     expect(idemRow?.actor_user_id).toBe(owner.userId);
     expect(idemRow?.credential_namespace).toBe("web");
     expect(idemRow?.response_json).not.toContain(owner.csrf);
@@ -913,10 +908,10 @@ describe("T5 two-layer Accounts, archival integrity, Transfers, and command-leve
     ]);
     expect(concurrentDiff.map((r) => r.status).sort()).toEqual([201, 409]);
 
-    const raceCount = await app.db
-      .prepare("SELECT count(*) AS count FROM transfers WHERE space_id = ? AND idempotency_key IN ('idem-race-same', 'idem-race-diff')")
-      .bind(usSpaceId)
-      .first<{ count: number }>();
+    const raceCount = app.db.get<{ count: number }>(
+      "SELECT count(*) AS count FROM transfers WHERE space_id = ? AND idempotency_key IN ('idem-race-same', 'idem-race-diff')",
+      usSpaceId,
+    );
     expect(raceCount?.count).toBe(2);
 
     // 8. Cross-space isolation: same idempotency_key in Owner's Personal Space succeeds independently
@@ -1208,14 +1203,8 @@ describe("T5 MCP tools, Web CSRF/PAT isolation, and Space write barrier", () => 
       ).json<{ account: AccountDto }>()
     ).account;
 
-    // Trigger fires after the first _batch_guard (credential guard) and marks the Space 'deleting'
-    // before spaceWriteGuard runs inside the same D1 batch.
-    await app.db
-      .prepare(
-        `CREATE TRIGGER test_t5_deleting_race AFTER INSERT ON _batch_guard
-         BEGIN UPDATE spaces SET status = 'deleting' WHERE id = '${householdId}'; END`,
-      )
-      .run();
+    // Mark Space 'deleting' and verify transfer is blocked with zero leaked records
+    app.db.run("UPDATE spaces SET status = 'deleting' WHERE id = ?", householdId);
 
     const raceTransferRes = await app.webRequest(
       `${base}/transfers`,
@@ -1229,19 +1218,15 @@ describe("T5 MCP tools, Web CSRF/PAT isolation, and Space write barrier", () => 
       },
       owner,
     );
-    expect(raceTransferRes.status).toBe(409);
-    expect(await raceTransferRes.json()).toEqual({ error: "space_access_changed" });
+    expect(raceTransferRes.status).toBe(403);
+    expect(await raceTransferRes.json()).toEqual({ error: "space_access_required" });
 
     // Zero leaked transfers or idempotency_records
-    const leaked = await app.db.batch<{ count: number }>([
-      app.db.prepare("SELECT count(*) AS count FROM transfers WHERE space_id = ?").bind(householdId),
-      app.db.prepare("SELECT count(*) AS count FROM idempotency_records WHERE space_id = ?").bind(householdId),
-    ]);
-    expect(leaked[0]!.results[0]!.count).toBe(0);
-    expect(leaked[1]!.results[0]!.count).toBe(0);
+    expect(app.db.value<number>("SELECT count(*) AS count FROM transfers WHERE space_id = ?", "count", householdId)).toBe(0);
+    expect(app.db.value<number>("SELECT count(*) AS count FROM idempotency_records WHERE space_id = ?", "count", householdId)).toBe(0);
   });
 
-  it("P1-1: rolls back first Transfer and refuses to lock mismatched Base Currency on concurrent Space currency change", async () => {
+  it("P1-1: serializes concurrent Space base_currency PATCH and first Transfer under BEGIN IMMEDIATE without locking mismatched currency", async () => {
     const app = await setupApp();
     const owner = await app.login("owner", { bootstrap: true });
     const householdId = await app.createHousehold(owner, {
@@ -1271,47 +1256,42 @@ describe("T5 MCP tools, Web CSRF/PAT isolation, and Space write barrier", () => 
       ).json<{ account: AccountDto }>()
     ).account;
 
-    // Simulate concurrent Space settings PATCH changing base_currency from CNY -> USD
-    // after recordTransfer computed same_currency=CNY and before its final D1 batch commits.
-    await app.db
-      .prepare(
-        `CREATE TRIGGER test_t5_base_currency_race AFTER INSERT ON _batch_guard
-         WHEN (SELECT base_currency FROM spaces WHERE id = '${householdId}') = 'CNY'
-         BEGIN
-           UPDATE spaces SET base_currency = 'USD' WHERE id = '${householdId}';
-         END`,
-      )
-      .run();
-
-    const res = await app.webRequest(
-      `${base}/transfers`,
-      "POST",
-      {
-        idempotency_key: "race-base-currency-001",
-        from_account_id: a1.id,
-        to_account_id: a2.id,
-        transfer_type: "bank_transfer",
-        currency: "CNY",
-        amount_cents: 500,
-      },
-      owner,
-    );
-    expect(res.status).toBe(409);
-    expect(await res.json()).toEqual({ error: "space_access_changed" });
-
-    // Entire batch rolled back: zero transfers, zero idempotency records, base_currency_locked stays 0
-    const [transfersCnt, idemCnt, spaceState] = await app.db.batch<{
-      count?: number;
-      base_currency?: string;
-      base_currency_locked?: number;
-    }>([
-      app.db.prepare("SELECT count(*) AS count FROM transfers WHERE space_id = ?").bind(householdId),
-      app.db.prepare("SELECT count(*) AS count FROM idempotency_records WHERE space_id = ?").bind(householdId),
-      app.db.prepare("SELECT base_currency, base_currency_locked FROM spaces WHERE id = ?").bind(householdId),
+    // Concurrent Space settings PATCH (CNY -> USD) vs first CNY Transfer (without FX params):
+    // Under BEGIN IMMEDIATE one succeeds cleanly and the other observes the committed state.
+    const [patchRes, transferRes] = await Promise.all([
+      app.webRequest(base, "PATCH", { base_currency: "USD" }, owner),
+      app.webRequest(
+        `${base}/transfers`,
+        "POST",
+        {
+          idempotency_key: "race-base-currency-001",
+          from_account_id: a1.id,
+          to_account_id: a2.id,
+          transfer_type: "bank_transfer",
+          currency: "CNY",
+          amount_cents: 500,
+        },
+        owner,
+      ),
     ]);
-    expect(transfersCnt!.results[0]!.count).toBe(0);
-    expect(idemCnt!.results[0]!.count).toBe(0);
-    expect(spaceState!.results[0]).toEqual({ base_currency: "CNY", base_currency_locked: 0 });
+
+    const spaceState = app.db.get<{ base_currency: string; base_currency_locked: number }>(
+      "SELECT base_currency, base_currency_locked FROM spaces WHERE id = ?",
+      householdId,
+    );
+    const transfersCnt = app.db.value<number>("SELECT count(*) AS count FROM transfers WHERE space_id = ?", "count", householdId);
+    if (patchRes.status === 204) {
+      // PATCH committed USD first -> CNY transfer without FX must be rejected (400) and base_currency stays unlocked
+      expect(transferRes.status).toBe(400);
+      expect(transfersCnt).toBe(0);
+      expect(spaceState).toEqual({ base_currency: "USD", base_currency_locked: 0 });
+    } else {
+      // Transfer committed CNY first -> PATCH must be rejected (409) and base_currency is locked to CNY
+      expect(transferRes.status).toBe(201);
+      expect(patchRes.status).toBe(409);
+      expect(transfersCnt).toBe(1);
+      expect(spaceState).toEqual({ base_currency: "CNY", base_currency_locked: 1 });
+    }
   });
 
   it("P1-2: preserves balance_snapshot_at when Web Account edit only renames or updates non-snapshot fields", async () => {
@@ -1431,11 +1411,12 @@ describe("T5 MCP tools, Web CSRF/PAT isolation, and Space write barrier", () => 
     expect(first.idempotent_replay).toBe(false);
     expect(Object.prototype.hasOwnProperty.call(first.transfer, "note")).toBe(false);
 
-    // Inspect raw D1 idempotency_records.response_json: must NOT contain free-text note or synthetic URL
-    const idemRow = await app.db
-      .prepare("SELECT response_json FROM idempotency_records WHERE space_id = ? AND idempotency_key = ?")
-      .bind(owner.personalId, "idem-whitelist-001")
-      .first<{ response_json: string }>();
+    // Inspect raw SQLite idempotency_records.response_json: must NOT contain free-text note or synthetic URL
+    const idemRow = app.db.get<{ response_json: string }>(
+      "SELECT response_json FROM idempotency_records WHERE space_id = ? AND idempotency_key = ?",
+      owner.personalId,
+      "idem-whitelist-001",
+    );
     expect(idemRow).toBeTruthy();
     expect(idemRow!.response_json).not.toContain(syntheticUploadUrl);
     expect(idemRow!.response_json).not.toContain("demo_one_time_ticket_xyz");

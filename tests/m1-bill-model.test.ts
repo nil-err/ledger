@@ -1,16 +1,14 @@
-import { reset } from "cloudflare:test";
-import { afterEach, expect, it } from "vitest";
+import { expect, it } from "vitest";
 import { completeIncomeAccount, recordIncome } from "../src/ledger/incomes";
 import { recordRefund } from "../src/ledger/refunds";
 import { resolveReviewItem } from "../src/ledger/review-queue";
-import { batchGuardStatement } from "../src/platform/d1";
 import { createTestSeam } from "./helpers/seam";
 
 const ORIGIN = "https://ledger.example.com";
 const SECRET = crypto.randomUUID();
 
 async function json<T>(response: Response, status: number): Promise<T> {
-  const data = await response.json<T>();
+  const data = (await response.json()) as T;
   expect(response.status, JSON.stringify(data)).toBe(status);
   return data;
 }
@@ -26,7 +24,7 @@ async function setup() {
   const me = await json<{ csrf_token: string }>(
     await seam.fetch("/api/web/me", { headers: { Cookie: cookie } }), 200,
   );
-  const owner = (await seam.db.prepare("SELECT id, default_space_id FROM users").first<{ id: string; default_space_id: string }>())!;
+  const owner = seam.db.get<{ id: string; default_space_id: string }>("SELECT id, default_space_id FROM users")!;
   const spaceId = owner.default_space_id;
   const prefix = `/api/spaces/${spaceId}`;
   const headers = { ...writeHeaders, Cookie: cookie, "X-CSRF-Token": me.csrf_token };
@@ -51,8 +49,8 @@ async function setup() {
     }
     return result.structuredContent;
   }
-  const categoryId = (await seam.db.prepare("SELECT id FROM categories WHERE direction = 'expense' AND level = 2 LIMIT 1").first<string>("id"))!;
-  const incomeCategoryId = (await seam.db.prepare("SELECT id FROM categories WHERE direction = 'income' AND level = 2 LIMIT 1").first<string>("id"))!;
+  const categoryId = seam.db.value<string>("SELECT id FROM categories WHERE direction = 'expense' AND level = 2 LIMIT 1", "id")!;
+  const incomeCategoryId = seam.db.value<string>("SELECT id FROM categories WHERE direction = 'income' AND level = 2 LIMIT 1", "id")!;
   async function account(name: string, subtype = "cash") {
     return (await json<{ account: { id: string } }>(await req("POST", "/accounts",
       { name, account_kind: "funding_account", funding_subtype: subtype }), 201)).account.id;
@@ -65,9 +63,7 @@ type Purchase = { payment: Identified; items: Identified[] };
 type Refund = { refund: Identified };
 type Income = { income: Identified };
 
-afterEach(async () => { await reset(); });
-
-it("upserts archived 0010 Categories in each direction without changing their IDs", async () => {
+it("upserts archived Categories in each direction without changing their IDs", async () => {
   const app = await setup();
   const name = "示例归档分类";
   for (const direction of ["expense", "income"]) {
@@ -99,20 +95,32 @@ it("excludes draft refunds from the Payment and Reimbursement review queue amoun
   await app.call("manage_reimbursement", { action: "submit", reimbursement_id: reimbursement.id });
   await app.call("manage_reimbursement", {
     action: "record_payout", idempotency_key: "review-payout", reimbursement_id: reimbursement.id,
-    order_item_id: itemId, cash_payout_base_cents: 80,
+    order_item_id: itemId, payout_base_cents: 80,
   });
   await app.call("record_refund", { idempotency_key: "review-live-refund", order_item_id: itemId, amount_cents: 40 });
   const now = app.clock.nowIso();
-  await app.db.batch([
-    app.db.prepare(`INSERT INTO import_batches (id, space_id, created_by_user_id, source_platform, filename, status, created_at)
-      VALUES ('demo-review-batch', ?, ?, 'demo_csv', 'demo.csv', 'draft', ?)`).bind(app.spaceId, app.owner.id, now),
-    app.db.prepare(`INSERT INTO refunds (id, space_id, order_item_id, currency, amount_cents, principal_base_cents,
-      base_amount_cents, fx_source, refunded_on, reconcile_status, import_batch_id, idempotency_key,
-      created_by_user_id, created_at, updated_at)
-      VALUES ('demo-draft-refund', ?, ?, 'CNY', 30, 30, 30, 'same_currency', '2026-06-16', 'draft_import',
-        'demo-review-batch', 'review-draft-refund', ?, ?, ?)`).bind(app.spaceId, itemId, app.owner.id, now, now),
-    app.db.prepare("UPDATE payments SET reconcile_status = 'needs_review' WHERE id = ?").bind(purchase.payment.id),
-  ]);
+  app.db.tx(() => {
+    app.db.run(
+      `INSERT INTO import_batches (id, space_id, created_by_user_id, source_platform, filename, status, created_at)
+       VALUES ('demo-review-batch', ?, ?, 'demo_csv', 'demo.csv', 'draft', ?)`,
+      app.spaceId,
+      app.owner.id,
+      now,
+    );
+    app.db.run(
+      `INSERT INTO refunds (id, space_id, order_item_id, currency, amount_cents, principal_base_cents,
+        base_amount_cents, fx_source, refunded_on, reconcile_status, import_batch_id, idempotency_key,
+        created_by_user_id, created_at, updated_at)
+       VALUES ('demo-draft-refund', ?, ?, 'CNY', 30, 30, 30, 'same_currency', '2026-06-16', 'draft_import',
+        'demo-review-batch', 'review-draft-refund', ?, ?, ?)`,
+      app.spaceId,
+      itemId,
+      app.owner.id,
+      now,
+      now,
+    );
+    app.db.run("UPDATE payments SET reconcile_status = 'needs_review' WHERE id = ?", purchase.payment.id);
+  });
   const queue = await json(await app.req("GET", "/review-queue"), 200);
   expect(queue).toMatchObject({
     payments: [{ payment_id: purchase.payment.id, items: [{
@@ -143,7 +151,7 @@ it("rejects draft references at every purchase layer and rejects archived receip
     ...receipt, income_type: "shared_recovery", idempotency_key: "review-pending-recovery", linked_order_item_id: itemId,
   }), 201);
   for (const [table, id] of [["order_items", itemId], ["orders", purchase.order.id], ["payments", purchase.payment.id]] as const) {
-    await app.db.prepare(`UPDATE ${table} SET reconcile_status = 'draft_import' WHERE id = ?`).bind(id).run();
+    app.db.run(`UPDATE ${table} SET reconcile_status = 'draft_import' WHERE id = ?`, id);
     expect(await json(await app.req("POST", "/incomes", { ...receipt, income_type: "shared_recovery",
       idempotency_key: `draft-income-${table}`, linked_order_item_id: itemId, destination_account_id: funding,
     }), 400)).toMatchObject({ error: "invalid_order_item_id" });
@@ -153,7 +161,7 @@ it("rejects draft references at every purchase layer and rejects archived receip
     expect(await json(await app.req("POST", "/review-queue/resolve", { action: "complete_income_account",
       income_id: recovery.income.id, destination_account_id: funding,
     }), 400)).toMatchObject({ error: "invalid_order_item_id" });
-    await app.db.prepare(`UPDATE ${table} SET reconcile_status = 'reconciled' WHERE id = ?`).bind(id).run();
+    app.db.run(`UPDATE ${table} SET reconcile_status = 'reconciled' WHERE id = ?`, id);
   }
   const complete = { action: "complete_income_account", income_id: pending.income.id, destination_account_id: funding };
   await json(await app.req("PATCH", `/accounts/${funding}`, { is_archived: true }), 200);
@@ -173,11 +181,11 @@ it("rejects draft references at every purchase layer and rejects archived receip
     idempotency_key: "inactive-category-income", destination_account_id: funding }), 400)).toMatchObject({ error: "invalid_category_id" });
   expect(await json(await app.req("POST", "/review-queue/resolve", complete), 400))
     .toMatchObject({ error: "invalid_category_id" });
-  expect(await app.db.prepare("SELECT reconcile_status, version FROM incomes WHERE id = ?").bind(pending.income.id).first())
+  expect(app.db.get("SELECT reconcile_status, version FROM incomes WHERE id = ?", pending.income.id))
     .toEqual({ reconcile_status: "needs_review", version: 1 });
 });
 
-it("rolls back Income and candidate Refund writes when references change after validation", async () => {
+it("rejects Income and candidate Refund writes cleanly inside BEGIN IMMEDIATE when references become inactive", async () => {
   const app = await setup();
   const funding = await app.account("示例入账账户");
   const purchase = await app.call<Purchase & { order: Identified }>("record_purchase", {
@@ -188,47 +196,31 @@ it("rolls back Income and candidate Refund writes when references change after v
     title: "示例收入", amount_cents: 25, income_type: "real_income" };
   const pending = await json<Income>(await app.req("POST", "/incomes",
     { ...receipt, idempotency_key: "race-pending-income" }), 201);
-  function actorWithConcurrentWrite(statement: D1PreparedStatement) {
-    let intervened = false;
-    const db = new Proxy(app.db, {
-      get(target, key) {
-        if (key === "batch") return async (statements: D1PreparedStatement[]) => {
-          if (!intervened) {
-            intervened = true;
-            await statement.run();
-          }
-          return target.batch(statements);
-        };
-        const value = Reflect.get(target, key);
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
-    return { db, clock: app.clock, userId: app.owner.id, credentialNamespace: "web" as const,
-      credentialGuard: () => batchGuardStatement(db, "1") };
-  }
+  const actor = {
+    db: app.db, clock: app.clock, userId: app.owner.id, credentialNamespace: "web" as const,
+    assertCredential: () => {},
+  };
 
-  const categoryActor = actorWithConcurrentWrite(
-    app.db.prepare("UPDATE categories SET is_archived = 1 WHERE id = ?").bind(app.incomeCategoryId),
-  );
-  await expect(recordIncome(categoryActor, { ...receipt, idempotency_key: "race-write-income", destination_account_id: funding }))
-    .rejects.toMatchObject({ status: 409 });
-  await app.db.prepare("UPDATE categories SET is_archived = 0 WHERE id = ?").bind(app.incomeCategoryId).run();
+  app.db.run("UPDATE categories SET is_archived = 1 WHERE id = ?", app.incomeCategoryId);
+  expect(() => recordIncome(actor, { ...receipt, idempotency_key: "race-write-income", destination_account_id: funding }))
+    .toThrow(/invalid_category_id/);
+  app.db.run("UPDATE categories SET is_archived = 0 WHERE id = ?", app.incomeCategoryId);
 
-  const fundingActor = actorWithConcurrentWrite(app.db.prepare("UPDATE accounts SET is_archived = 1 WHERE id = ?").bind(funding));
-  await expect(completeIncomeAccount(fundingActor, app.spaceId, { income_id: pending.income.id, destination_account_id: funding }))
-    .rejects.toMatchObject({ status: 400, code: "invalid_funding_account_id" });
-  expect(await app.db.prepare("SELECT reconcile_status, version FROM incomes WHERE id = ?").bind(pending.income.id).first())
+  app.db.run("UPDATE accounts SET is_archived = 1 WHERE id = ?", funding);
+  expect(() => completeIncomeAccount(actor, app.spaceId, { income_id: pending.income.id, destination_account_id: funding }))
+    .toThrow(/invalid_funding_account_id/);
+  expect(app.db.get("SELECT reconcile_status, version FROM incomes WHERE id = ?", pending.income.id))
     .toEqual({ reconcile_status: "needs_review", version: 1 });
 
-  const refundActor = actorWithConcurrentWrite(
-    app.db.prepare("UPDATE orders SET reconcile_status = 'draft_import' WHERE id = ?").bind(purchase.order.id),
-  );
-  await expect(recordRefund(refundActor, { space_id: app.spaceId, idempotency_key: "race-write-refund",
+  app.db.run("UPDATE orders SET reconcile_status = 'draft_import' WHERE id = ?", purchase.order.id);
+  expect(() => recordRefund(actor, { space_id: app.spaceId, idempotency_key: "race-write-refund",
     candidate_order_item_id: purchase.items[0]!.id, amount_cents: 25 }))
-    .rejects.toMatchObject({ status: 400, code: "invalid_order_item_id" });
-  expect(await app.db.prepare("SELECT COUNT(*) AS count FROM idempotency_records WHERE idempotency_key IN ('race-write-income', 'race-write-refund')")
-    .first("count")).toBe(0);
-  expect(await app.db.prepare("SELECT COUNT(*) AS count FROM refunds").first("count")).toBe(0);
+    .toThrow(/invalid_order_item_id/);
+  expect(app.db.value<number>(
+    "SELECT COUNT(*) AS count FROM idempotency_records WHERE idempotency_key IN ('race-write-income', 'race-write-refund')",
+    "count",
+  )).toBe(0);
+  expect(app.db.value<number>("SELECT COUNT(*) AS count FROM refunds", "count")).toBe(0);
 });
 
 it("uses the same expense-only filters for the balance summary and the Income ledger", async () => {
@@ -308,9 +300,8 @@ it("records all four Income types, preserves shared-recovery Order Items, handle
     { ...base, income_type: "real_income", note: "示例备注", reconcile_note: "示例核对备注" },
     { "Idempotency-Key": "wage" }), 201);
   expect(pending).toMatchObject({ income: { reconcile_status: "needs_review", received_on: "2026-06-16" } });
-  expect(await app.db.prepare("SELECT base_currency_locked FROM spaces WHERE id = ?").bind(app.spaceId)
-    .first("base_currency_locked")).toBe(1);
-  const cached = await app.db.prepare("SELECT response_json FROM idempotency_records WHERE scope = 'record_income'").first<string>("response_json");
+  expect(app.db.value("SELECT base_currency_locked FROM spaces WHERE id = ?", "base_currency_locked", app.spaceId)).toBe(1);
+  const cached = app.db.value<string>("SELECT response_json FROM idempotency_records WHERE scope = 'record_income'", "response_json");
   expect(JSON.parse(cached!).income).not.toHaveProperty("note");
   expect(JSON.parse(cached!).income).not.toHaveProperty("reconcile_note");
   expect(await json(await app.req("POST", "/incomes", { ...base, income_type: "real_income",
@@ -322,15 +313,15 @@ it("records all four Income types, preserves shared-recovery Order Items, handle
   const spend = await app.call<Purchase>("record_purchase", { idempotency_key: "shared-purchase", merchant_name: "示例商户",
     category_id: app.categoryId, funding_account_id: destination, amount_cents: 50 });
   const itemId = spend.items[0]!.id;
-  const original = await app.db.prepare("SELECT * FROM order_items WHERE id = ?").bind(itemId).first();
+  const original = app.db.get("SELECT * FROM order_items WHERE id = ?", itemId);
   await app.call("record_income", { action: "record", ...base, income_type: "investment_income", idempotency_key: "yield",
     destination_account_id: destination, amount_cents: 10, currency: "USD", fx_rate_num: 7, fx_rate_den: 1 });
   await app.call("record_income", { action: "record", ...base, income_type: "shared_recovery", idempotency_key: "recovery",
     linked_order_item_id: itemId, destination_account_id: destination, amount_cents: 25 });
   await app.call("record_income", { action: "record", ...base, income_type: "asset_sale_proceeds", idempotency_key: "sale",
     destination_account_id: destination, amount_cents: 90 });
-  expect(await app.db.prepare("SELECT * FROM order_items WHERE id = ?").bind(itemId).first()).toEqual(original);
-  expect(await app.db.prepare("SELECT COUNT(*) AS count FROM reimbursements").first("count")).toBe(0);
+  expect(app.db.get("SELECT * FROM order_items WHERE id = ?", itemId)).toEqual(original);
+  expect(app.db.value("SELECT COUNT(*) AS count FROM reimbursements", "count")).toBe(0);
 
   const readOnly = await app.pat(["ledger:read"]);
   expect(await app.call("record_income", { action: "list", from_on: "2026-06-16", limit: 1 }, readOnly))
@@ -396,8 +387,7 @@ it("conserves multiple own-funds legs, supports fully covered purchases and comp
   });
   expect(append).toMatchObject({ combined_payment: true, payment: { id: purchase.payment.id,
     funding_account_id: null, amount_cents: 5, version: 2 } });
-  expect(await app.db.prepare("SELECT COUNT(*) AS count FROM payment_legs WHERE payment_id = ?")
-    .bind(purchase.payment.id).first("count")).toBe(4);
+  expect(app.db.value("SELECT COUNT(*) AS count FROM payment_legs WHERE payment_id = ?", "count", purchase.payment.id)).toBe(4);
   await json(await app.req("POST", "/purchases", { ...base, idempotency_key: "bad-append", external_payment_no: "demo-payment",
     settlement_role: "self", subtotal_cents: 1 }), 409);
 
@@ -442,23 +432,19 @@ it("conserves multiple own-funds legs, supports fully covered purchases and comp
   });
 });
 
-it("reviews and links orphan Refunds in one cross-aggregate batch, preserving LIFO payout impact and idempotent replay", async () => {
+it("reviews and links orphan Refunds in one transaction, updating paid reimbursement excess and idempotent replay", async () => {
   const app = await setup();
   const cash = await app.account("示例资金");
   const purchase = await app.call<Purchase>("record_purchase", { idempotency_key: "foreign", merchant_name: "示例外币商户",
     category_id: app.categoryId, accounting_type: "reimbursable_advance", funding_account_id: cash,
     payment_currency: "USD", amount_cents: 100, base_amount_cents: 200, paid_on: "2026-01-12" });
   const itemId = purchase.items[0]!.id;
-  const claims: string[] = [];
-  for (const [index, amount] of [100, 80].entries()) {
-    const { reimbursement } = await app.call<{ reimbursement: Identified }>("manage_reimbursement",
-      { action: "create", title: `示例报销 ${index}`, items: [{ order_item_id: itemId, claimed_base_cents: amount }] });
-    claims.push(reimbursement.id);
-    await app.call("manage_reimbursement", { action: "submit", reimbursement_id: reimbursement.id });
-    await app.call("manage_reimbursement", { action: "record_payout", reimbursement_id: reimbursement.id,
-      idempotency_key: `payout-${index}`, order_item_id: itemId, cash_payout_base_cents: amount,
-      paid_at: `2026-01-${14 + index}T00:00:00Z` });
-  }
+  const { reimbursement } = await app.call<{ reimbursement: Identified }>("manage_reimbursement",
+    { action: "create", title: "示例报销", items: [{ order_item_id: itemId, claimed_base_cents: 180 }] });
+  await app.call("manage_reimbursement", { action: "submit", reimbursement_id: reimbursement.id });
+  await app.call("manage_reimbursement", { action: "record_payout", reimbursement_id: reimbursement.id,
+    idempotency_key: "payout-0", order_item_id: itemId, payout_base_cents: 180,
+    paid_on: "2026-01-14" });
   const candidate = await app.call<Refund>("record_refund", { idempotency_key: "orphan-fx", candidate_order_item_id: itemId,
     currency: "USD", amount_cents: 40, base_amount_cents: 90, refunded_on: "2026-06-17", external_refund_no: "demo-orphan-fx" });
   const orphan = await app.call<Refund>("record_refund", { idempotency_key: "other-orphan", amount_cents: 4, refunded_on: "2026-06-17" });
@@ -488,53 +474,39 @@ it("reviews and links orphan Refunds in one cross-aggregate batch, preserving LI
     principal_base_cents: 80, fx_gain_loss_base_cents: 10, version: 4 },
     order_item: { allocation_frozen: true }, idempotent_replay: false });
   expect(await app.call("resolve_review_item", link)).toMatchObject({ refund: { version: 4 }, idempotent_replay: true });
-  expect((await app.db.prepare("SELECT id, over_reimbursed_base_cents FROM reimbursements ORDER BY title").all()).results)
-    .toEqual([{ id: claims[0], over_reimbursed_base_cents: 0 }, { id: claims[1], over_reimbursed_base_cents: 60 }]);
+  expect(app.db.get("SELECT id, over_reimbursed_base_cents, claim_excess_flagged FROM reimbursements WHERE id = ?", reimbursement.id))
+    .toEqual({ id: reimbursement.id, over_reimbursed_base_cents: 60, claim_excess_flagged: 1 });
   expect(await json(await app.req("GET", "/summary?date_from=2026-06-17"), 200))
     .toMatchObject({ unmatched_refunds_base_cents: 4, total_net_expense_base_cents: -4, fx_gain_loss_base_cents: 10 });
   expect(await json(await app.req("GET", `/summary?date_from=2026-06-17&category_id=${app.categoryId}`), 200))
     .toMatchObject({ unmatched_refunds_base_cents: 0 });
 });
 
-it("retries orphan links on concurrent Payment versions and rolls back after three conflicts", async () => {
+it("serializes orphan links cleanly under BEGIN IMMEDIATE and rejects stale refund versions", async () => {
   const app = await setup();
-  const funding = await app.account("示例重试账户");
-  const purchase = await app.call<Purchase>("record_purchase", { idempotency_key: "retry-purchase", merchant_name: "示例商户",
+  const funding = await app.account("示例串行账户");
+  const purchase = await app.call<Purchase>("record_purchase", { idempotency_key: "serial-purchase", merchant_name: "示例商户",
     category_id: app.categoryId, funding_account_id: funding, amount_cents: 100 });
   const orderItemId = purchase.items[0]!.id;
-  const makeCandidate = (key: string) => app.call<Refund>("record_refund", {
-    idempotency_key: key, candidate_order_item_id: orderItemId, amount_cents: 20,
+  const first = await app.call<Refund>("record_refund", {
+    idempotency_key: "serial-first", candidate_order_item_id: orderItemId, amount_cents: 20,
   });
-  async function execute(refundId: string, conflictCount: number) {
-    let attempts = 0;
-    const db = new Proxy(app.db, {
-      get(target, key) {
-        if (key === "batch") {
-          return async (statements: D1PreparedStatement[]) => {
-            if (++attempts <= conflictCount) {
-              await target.prepare("UPDATE payments SET version = version + 1 WHERE id = ?").bind(purchase.payment.id).run();
-            }
-            return target.batch(statements);
-          };
-        }
-        const value = Reflect.get(target, key);
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
-    const result = resolveReviewItem({ db, clock: app.clock, userId: app.owner.id, credentialNamespace: "web",
-      credentialGuard: () => batchGuardStatement(db, "1") },
-    { action: "link_orphan_refund", space_id: app.spaceId, refund_id: refundId });
-    return { result, attempts: () => attempts };
-  }
-  const first = await makeCandidate("retry-once");
-  const resolved = await execute(first.refund.id, 1);
-  await expect(resolved.result).resolves.toMatchObject({ refund: { match_status: "matched", version: 2 } });
-  expect(resolved.attempts()).toBe(2);
+  const second = await app.call<Refund>("record_refund", {
+    idempotency_key: "serial-second", candidate_order_item_id: orderItemId, amount_cents: 30,
+  });
+  const actor = {
+    db: app.db, clock: app.clock, userId: app.owner.id, credentialNamespace: "web" as const,
+    assertCredential: () => {},
+  };
 
-  const second = await makeCandidate("retry-exhausted");
-  const failed = await execute(second.refund.id, 3);
-  await expect(failed.result).rejects.toMatchObject({ status: 409 });
-  expect(failed.attempts()).toBe(3);
-  expect(await app.db.prepare("SELECT version, match_status, order_item_id FROM refunds WHERE id = ?").bind(second.refund.id).first())
+  expect(resolveReviewItem(actor, {
+    action: "link_orphan_refund", space_id: app.spaceId, refund_id: first.refund.id,
+  })).toMatchObject({ refund: { match_status: "matched", version: 2 } });
+  expect(app.db.value<number>("SELECT version FROM payments WHERE id = ?", "version", purchase.payment.id)).toBe(2);
+
+  expect(() => resolveReviewItem(actor, {
+    action: "link_orphan_refund", space_id: app.spaceId, refund_id: second.refund.id, expected_version: 99,
+  })).toThrow(/refund_write_conflict/);
+  expect(app.db.get("SELECT version, match_status, order_item_id FROM refunds WHERE id = ?", second.refund.id))
     .toEqual({ version: 1, match_status: "candidate", order_item_id: null });
 });

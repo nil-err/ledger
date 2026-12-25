@@ -1,9 +1,7 @@
-import { reset } from "cloudflare:test";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { base64Url, decodeBase64Url, hashToken, randomToken } from "../src/auth/crypto";
 import { cleanupOAuthCredentials } from "../src/auth/oauth-clients";
 import type { LedgerEnv } from "../src/env";
-import { isForeignKeysEnabled } from "../src/platform/d1";
 import { createTestSeam } from "./helpers/seam";
 
 const ORIGIN = "https://ledger.example.com";
@@ -29,7 +27,6 @@ async function setup(overrides: Partial<LedgerEnv> = {}) {
   const secret = randomToken();
   const bootstrap = randomToken();
   const seam = await createTestSeam({
-    upToPrefix: "0004",
     envOverrides: { JWT_SIGNING_SECRET: secret, BOOTSTRAP_SECRET: bootstrap, ...overrides },
   });
   const { db, fetch } = seam;
@@ -65,10 +62,10 @@ async function setup(overrides: Partial<LedgerEnv> = {}) {
       code_challenge: await hashToken(verifier), code_challenge_method: "S256", state: "client-state",
     });
     const url = "/oauth/authorize?" + params.toString();
-    async function decide(headers: HeadersInit, decision = "approve") {
+    async function decide(headers: Record<string, string>, decision = "approve") {
       return fetch(url, { method: "POST", body: new URLSearchParams({ decision }), headers });
     }
-    async function approve(headers: HeadersInit) {
+    async function approve(headers: Record<string, string>) {
       const response = await decide(headers);
       expect(response.status, await response.clone().text()).toBe(303);
       const callback = new URL(response.headers.get("Location")!);
@@ -101,10 +98,10 @@ async function setup(overrides: Partial<LedgerEnv> = {}) {
     expect(response.status, await response.clone().text()).toBe(200);
     expect(response.headers.get("Cache-Control")).toBe("no-store");
     expect(response.headers.get("Pragma")).toBe("no-cache");
-    return response.json<TokenResponse>();
+    return (await response.json()) as TokenResponse;
   }
 
-  async function issue(clientId: string, headers: HeadersInit, scope?: string) {
+  async function issue(clientId: string, headers: Record<string, string>, scope?: string) {
     const auth = await authorize(clientId, scope);
     const code = await auth.approve(headers);
     return { code, verifier: auth.verifier, ...await tokenResult(await exchange(clientId, code, auth.verifier)) };
@@ -116,27 +113,25 @@ async function setup(overrides: Partial<LedgerEnv> = {}) {
   }
 
   async function family(code: string) {
-    return db.prepare(`SELECT f.family_id, f.revoked_at, f.revoke_reason FROM oauth_auth_codes a
-      JOIN oauth_refresh_families f ON f.family_id = a.issued_family_id WHERE a.code_hash = ?`)
-      .bind(await hashToken(code)).first<{ family_id: string; revoked_at: string | null; revoke_reason: string | null }>();
+    return db.get<{ family_id: string; revoked_at: string | null; revoke_reason: string | null }>(
+      `SELECT f.family_id, f.revoked_at, f.revoke_reason FROM oauth_auth_codes a
+       JOIN oauth_refresh_families f ON f.family_id = a.issued_family_id WHERE a.code_hash = ?`,
+      await hashToken(code),
+    ) ?? null;
   }
 
-  async function rowCount(table: string) {
-    return db.prepare("SELECT count(*) AS total FROM " + table).first<number>("total");
+  function rowCount(table: string) {
+    return db.value<number>("SELECT count(*) AS total FROM " + table, "total");
   }
 
   return { ...seam, secret, signIn, register, authorize, exchange, rotate, issue, tokenResult, mcp, family, rowCount };
 }
 
-afterEach(reset);
-
 describe("T4 OAuth discovery, consent and MCP credentials", () => {
-  it("applies the T1–T4 cumulative prefix with foreign keys and publishes discovery contracts", async () => {
+  it("applies the baseline schema with foreign keys and publishes discovery contracts", async () => {
     const app = await setup();
-    expect(app.migrationResult?.applied).toEqual([
-      "0001_t1_foundation.sql", "0002_t2_identity_spaces.sql", "0003_t3_pat.sql", "0004_t4_oauth21.sql",
-    ]);
-    expect(await isForeignKeysEnabled(app.db)).toBe(true);
+    expect(app.migrationResult?.applied).toEqual(["0001_init.sql"]);
+    expect(app.db.value<number>("PRAGMA foreign_keys", "foreign_keys")).toBe(1);
     for (const path of ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"]) {
       const discovery = await app.fetch(path);
       expect(discovery.status).toBe(200);
@@ -155,8 +150,8 @@ describe("T4 OAuth discovery, consent and MCP credentials", () => {
     const client = await app.register();
     const issued = await app.issue(client, admin.headers);
     expect(await app.family(issued.code)).not.toBeNull();
-    expect(await app.rowCount("oauth_refresh_tokens")).toBe(1);
-    expect((await app.db.prepare("PRAGMA table_info(oauth_refresh_tokens)").all<{ name: string }>()).results
+    expect(app.rowCount("oauth_refresh_tokens")).toBe(1);
+    expect(app.db.all<{ name: string }>("PRAGMA table_info(oauth_refresh_tokens)")
       .map(({ name }) => name)).not.toContain("replaced_by_token_id");
   });
 
@@ -238,10 +233,10 @@ describe("T4 OAuth discovery, consent and MCP credentials", () => {
     expect(await switched.json()).toMatchObject({ result: { isError: false, structuredContent: { default_space_id: id } } });
     const listed = await app.mcp(issued.access_token, "list_spaces");
     expect(await listed.json()).toMatchObject({ result: { structuredContent: { default_space_id: id } } });
-    await app.db.batch([
-      app.db.prepare("UPDATE users SET default_space_id = ? WHERE id = ?").bind(admin.default_space_id, admin.user.id),
-      app.db.prepare("DELETE FROM space_members WHERE space_id = ?").bind(id),
-    ]);
+    app.db.tx(() => {
+      app.db.run("UPDATE users SET default_space_id = ? WHERE id = ?", admin.default_space_id, admin.user.id);
+      app.db.run("DELETE FROM space_members WHERE space_id = ?", id);
+    });
     expect(await (await app.mcp(issued.access_token, "list_spaces")).json()).toMatchObject({
       result: { structuredContent: { default_space_id: admin.default_space_id, spaces: [{ space_id: admin.default_space_id }] } },
     });
@@ -254,7 +249,7 @@ describe("T4 OAuth discovery, consent and MCP credentials", () => {
     expect((await app.mcp(readOnly.access_token, "list_spaces")).status).toBe(401);
     const fresh = await app.tokenResult(await app.rotate(client, issued.refresh_token));
     expect((await app.mcp(fresh.access_token, "list_spaces")).status).toBe(200);
-    await app.db.prepare("UPDATE users SET token_version = token_version + 1 WHERE id = ?").bind(admin.user.id).run();
+    app.db.run("UPDATE users SET token_version = token_version + 1 WHERE id = ?", admin.user.id);
     expect((await app.mcp(fresh.access_token, "list_spaces")).status).toBe(401);
   });
 });
@@ -310,9 +305,9 @@ describe("T4 one-time grants and retention", () => {
     expect((await app.rotate(client, issued.refresh_token, { scope: "ledger:read" })).status).toBe(400);
 
     const successor = await app.tokenResult(await app.rotate(client, issued.refresh_token));
-    const rows = (await app.db.prepare("SELECT * FROM oauth_refresh_tokens ORDER BY rowid").all<{
+    const rows = app.db.all<{
       id: string; token_hash: string; parent_token_id: string | null; consumed_at: string | null;
-    }>()).results;
+    }>("SELECT * FROM oauth_refresh_tokens ORDER BY rowid");
     expect(rows).toMatchObject([
       { token_hash: await hashToken(issued.refresh_token), parent_token_id: null, consumed_at: app.clock.nowIso() },
       { token_hash: await hashToken(successor.refresh_token), parent_token_id: rows[0]!.id, consumed_at: null },
@@ -323,9 +318,8 @@ describe("T4 one-time grants and retention", () => {
     const winner = await results.find(({ status }) => status === 200)!.json<TokenResponse>();
     expect((await app.rotate(client, winner.refresh_token)).status).toBe(400);
     expect(await app.family(issued.code)).toMatchObject({ revoke_reason: "refresh_token_reuse" });
-    expect(await app.rowCount("oauth_refresh_tokens")).toBe(3);
-    expect(await app.db.prepare("SELECT count(*) AS total FROM oauth_refresh_tokens WHERE revoked_at IS NULL")
-      .first<number>("total")).toBe(0);
+    expect(app.rowCount("oauth_refresh_tokens")).toBe(3);
+    expect(app.db.value<number>("SELECT count(*) AS total FROM oauth_refresh_tokens WHERE revoked_at IS NULL", "total")).toBe(0);
   });
 
   it("retains a replay pointer after detaching a revoked chain, then deletes the entire family independently", async () => {
@@ -354,14 +348,9 @@ describe("T4 one-time grants and retention", () => {
 
 describe("T4 DCR and administrator recovery", () => {
   it("limits bodies and client metadata and enforces the global dynamic cap atomically", async () => {
-    let allow = false;
     const app = await setup({
       MAX_DYNAMIC_OAUTH_CLIENTS: "1",
-      OAUTH_DCR_RATE_LIMITER: { async limit() { return { success: allow }; } },
     });
-    expect((await app.fetch("/oauth/register", json(METADATA))).status).toBe(429);
-    expect(await app.rowCount("oauth_clients")).toBe(0);
-    allow = true;
     expect((await app.fetch("/oauth/register", json({ ...METADATA, extra: "x".repeat(8192) }))).status).toBe(413);
     for (const uris of [
       [], Array.from({ length: 21 }, (_, i) => "https://client.example.com/callback-" + (i + 1)),
@@ -378,13 +367,21 @@ describe("T4 DCR and administrator recovery", () => {
     ]) {
       expect((await app.fetch("/oauth/register", json({ ...METADATA, ...invalid }))).status).toBe(400);
     }
+    // 15 requests consumed above (1x413 + 11x400 + 3x400); 5 more fill the 20/min window, 21st hits 429
+    for (let i = 0; i < 5; i++) {
+      expect((await app.fetch("/oauth/register", json({ redirect_uris: [] }))).status).toBe(400);
+    }
+    expect((await app.fetch("/oauth/register", json(METADATA))).status).toBe(429);
+    expect(app.rowCount("oauth_clients")).toBe(0);
+
+    app.clock.advanceByMinutes(1);
     const valid = { redirect_uris: [REDIRECT, "http://[::1]:123/callback", "http://localhost/callback"] };
     const results = await Promise.all(Array.from({ length: 2 }, () => app.fetch("/oauth/register", json(valid))));
     expect(results.map(({ status }) => status).sort()).toEqual([201, 409]);
     expect(await results.find(({ status }) => status === 201)!.json()).toMatchObject({
       ...valid, token_endpoint_auth_method: "none", registration_type: "dynamic",
     });
-    expect(await app.rowCount("oauth_clients")).toBe(1);
+    expect(app.rowCount("oauth_clients")).toBe(1);
   });
 
   it("reclaims a truly redeemed dynamic client after Stage B, preserves active credentials and allows preregistration", async () => {

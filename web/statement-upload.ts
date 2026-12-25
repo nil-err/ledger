@@ -44,9 +44,12 @@ const routes = { top_up: "充值", withdrawal: "提现", credit_repayment: "信�
 type Wallet = Awaited<ReturnType<typeof prepareFile>>;
 function walletPreview(mapped: Wallet, space: string) {
   const held = mapped.review.filter(r => r.held).length;
-  return { plan: held ? undefined : draft(mapped, location.origin, space),
-    summary: `${mapped.platform} · ${mapped.source ?? ""} · ${mapped.details.length} 行 · 暂缓 ${held} · 需核对 ${mapped.review.length - held}`,
-    details: mapped.details };
+  const footerNote = mapped.truncated_footer_lines > 0 ? ` · 已忽略表尾 ${mapped.truncated_footer_lines} 行` : "";
+  return {
+    plan: mapped.rows.length ? draft(mapped, location.origin, space) : undefined,
+    summary: `${mapped.platform} · ${mapped.source ?? ""} · ${mapped.details.length} 行 · 边界待核 ${held} · 需补账户 ${mapped.review.length - held}${footerNote}`,
+    details: mapped.details,
+  };
 }
 
 function walletFields(parent: HTMLElement, bill: Wallet, accounts: AccountItem[],
@@ -77,17 +80,17 @@ function walletFields(parent: HTMLElement, bill: Wallet, accounts: AccountItem[]
     }
     if (reason !== "transfer_mapping" && reason !== "unknown_direction") continue;
     const trade = raw[wx ? "交易单号" : "交易订单号"]!.trim();
-    const action = select(choices(reason === "transfer_mapping" ? routes : { ...directions, ...routes }), "暂缓");
+    const rowKey = trade || row.source_row_key;
+    const action = select(choices(reason === "transfer_mapping" ? routes : { ...directions, ...routes }), "入库待核（不阻塞）");
     const from = select(funding), to = select(funding);
     parent.append(node("p", `第 ${number} 行 · ${raw["交易时间"]} · ${raw[wx ? "商品" : "商品说明"]} · ${method}`));
     line(parent, { "流水方向": action, "流转转出": from, "流转转入": to });
     rules.push(config => {
       if (!action.value) return;
       if (Object.hasOwn(directions, action.value)) {
-        if (!trade) throw new ImportError("缺少交易单号，请核对账单。");
-        config.decisions![trade] = action.value as keyof typeof directions;
+        config.decisions![rowKey] = action.value as keyof typeof directions;
       } else config.routes!.push({ type: action.value as keyof typeof routes, method,
-        from: required(from), to: required(to), ...(trade ? { trade } : {}) });
+        from: required(from), to: required(to), trade: rowKey });
     });
   }
   return () => {
@@ -97,7 +100,7 @@ function walletFields(parent: HTMLElement, bill: Wallet, accounts: AccountItem[]
       beneficiaries: selected(beneficiaries), routes: [], decisions: Object.create(null),
       ...(channel.value ? { channel_account_id: channel.value } : {}) };
     for (const apply of rules) apply(config);
-    const mapped = mapRecords(bill.platform, bill.original, bill.records, mapping(config));
+    const mapped = mapRecords(bill.platform, bill.original, bill.records, mapping(config), bill.truncated_footer_lines);
     return walletPreview(mapped, space);
   };
 }

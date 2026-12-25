@@ -32,7 +32,7 @@ const RESERVED_NON_ASSET_PREFIXES = [
   "/.well-known/",
 ] as const;
 
-function isReservedWorkerPath(pathname: string): boolean {
+function isReservedApiPath(pathname: string): boolean {
   if (pathname === "/api" || pathname === "/oauth" || pathname === "/.well-known") {
     return true;
   }
@@ -43,22 +43,20 @@ export function createApp(partialDeps: Partial<AppDeps> = {}): Hono<WebEnv> {
   const clock = partialDeps.clock ?? new SystemClock();
   const deps: AppDeps = {
     clock,
-    ...(partialDeps.objectStorage ? { objectStorage: partialDeps.objectStorage } : {}),
+    ...(partialDeps.objects ? { objects: partialDeps.objects } : {}),
   };
 
   const app = new Hono<WebEnv>();
 
-  app.get("/healthz", async (c) => {
+  app.get("/healthz", (c) => {
     const timestamp = deps.clock.nowIso();
     c.header("Cache-Control", "no-store");
 
     try {
-      const [ping, stateRow] = await Promise.all([
-        c.env.DB.prepare("SELECT 1 AS alive").first<{ alive: number }>(),
-        c.env.DB.prepare("SELECT singleton FROM system_state WHERE singleton = 1").first<{
-          singleton: number;
-        }>(),
-      ]);
+      const ping = c.env.DB.get<{ alive: number }>("SELECT 1 AS alive");
+      const stateRow = c.env.DB.get<{ singleton: number }>(
+        "SELECT singleton FROM system_state WHERE singleton = 1",
+      );
 
       if (ping?.alive !== 1) {
         return c.json(
@@ -93,10 +91,28 @@ export function createApp(partialDeps: Partial<AppDeps> = {}): Hono<WebEnv> {
   });
 
   app.onError((error, c) => {
-    if (error instanceof ImportRollbackConflict) return c.json({ error: error.code, conflicts: error.conflicts }, 409);
-    if (error instanceof AuthError) return c.json({ error: error.code }, error.status);
+    if (error instanceof ImportRollbackConflict) {
+      return c.json({ error: error.code, conflicts: error.conflicts }, 409);
+    }
+    if (error instanceof AuthError) {
+      return c.json({ error: error.code }, error.status);
+    }
+    const err = error instanceof Error ? error : new Error(String(error));
+    const stackLine = err.stack?.split("\n").slice(0, 3).join(" | ") ?? err.message;
+    console.error(
+      JSON.stringify({
+        level: "error",
+        event: "unhandled_route_error",
+        method: c.req.method,
+        path: new URL(c.req.url).pathname,
+        name: err.name,
+        message: err.message,
+        stack_summary: stackLine,
+      }),
+    );
     return c.json({ error: "internal_error" }, 500);
   });
+
   registerIdentityRoutes(app, deps);
   registerOAuthRoutes(app, deps);
   registerLedgerRoutes(app, deps);
@@ -107,7 +123,7 @@ export function createApp(partialDeps: Partial<AppDeps> = {}): Hono<WebEnv> {
   app.all("*", async (c) => {
     const pathname = new URL(c.req.url).pathname;
 
-    if (isReservedWorkerPath(pathname)) {
+    if (isReservedApiPath(pathname)) {
       return c.json({ error: "not_found" }, 404);
     }
 

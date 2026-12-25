@@ -1,5 +1,4 @@
-import { reset } from "cloudflare:test";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { hashToken, randomToken } from "../src/auth/crypto";
 import type { PurchaseResult } from "../src/ledger/purchases";
 import {
@@ -8,7 +7,6 @@ import {
   type SpendingSummaryResult,
 } from "../src/ledger/queries";
 import type { RefundResult } from "../src/ledger/refunds";
-import { isForeignKeysEnabled } from "../src/platform/d1";
 import { createTestSeam } from "./helpers/seam";
 
 const ORIGIN = "https://ledger.example.com";
@@ -26,7 +24,6 @@ type Session = {
 
 async function setup(initialTime = "2026-06-15T17:00:00.000Z") {
   const seam = await createTestSeam({
-    upToPrefix: "0007",
     initialTime,
     envOverrides: {
       PUBLIC_ORIGIN: ORIGIN,
@@ -253,17 +250,13 @@ async function setup(initialTime = "2026-06-15T17:00:00.000Z") {
 
 async function expectJson<T>(response: Response, status: number): Promise<T> {
   expect(response.status, await response.clone().text()).toBe(status);
-  return response.json<T>();
+  return (await response.json()) as T;
 }
 
 describe("T8 query_ledger, get_spending_summary, and Web REST routes", () => {
-  afterEach(async () => {
-    await reset();
-  });
-
   it("summarizes mixed combined checkout strictly by Order Item, excludes Transfers and separates Fixed Asset purchases", async () => {
     const ctx = await setup();
-    expect(await isForeignKeysEnabled(ctx.db)).toBe(true);
+    expect(ctx.db.value<number>("PRAGMA foreign_keys", "foreign_keys")).toBe(1);
 
     // Order 1 in combined checkout: daily_expense (12000) + consumable_purchase (8000)
     const p1 = await expectJson<PurchaseResult>(
@@ -626,34 +619,42 @@ describe("T8 query_ledger, get_spending_summary, and Web REST routes", () => {
 
     // Seed a draft_import row directly to verify permanent exclusion from formal queries & summaries
     const nowIso = ctx.clock.nowIso();
-    await ctx.db.batch([
-      ctx.db
-        .prepare(
-          `INSERT INTO payments (
-             id, space_id, funding_account_id, payer_user_id, idempotency_key,
-             currency, amount_cents, base_amount_cents, fx_source,
-             paid_at, paid_on, reconcile_status, created_by_user_id, created_at, updated_at
-           ) VALUES ('pay_draft_01', ?, ?, ?, 'draft-key-1', 'CNY', 99900, 99900, 'same_currency', ?, '2026-06-12', 'draft_import', ?, ?, ?)`,
-        )
-        .bind(ctx.owner.spaceId, ctx.debitId, ctx.owner.userId, nowIso, ctx.owner.userId, nowIso, nowIso),
-      ctx.db
-        .prepare(
-          `INSERT INTO orders (
-             id, space_id, payment_id, merchant_name, currency, subtotal_cents,
-             allocated_payment_cents, allocated_base_cents, ordered_on, reconcile_status, created_at, updated_at
-           ) VALUES ('ord_draft_01', ?, 'pay_draft_01', '草稿导入商户', 'CNY', 99900, 99900, 99900, '2026-06-12', 'draft_import', ?, ?)`,
-        )
-        .bind(ctx.owner.spaceId, nowIso, nowIso),
-      ctx.db
-        .prepare(
-          `INSERT INTO order_items (
-             id, space_id, order_id, title, category_id, accounting_type,
-             gross_order_cents, allocated_order_cents, allocated_payment_cents, allocated_base_cents,
-             reconcile_status, created_at, updated_at
-           ) VALUES ('item_draft_01', ?, 'ord_draft_01', '草稿商品', ?, 'daily_expense', 99900, 99900, 99900, 99900, 'draft_import', ?, ?)`,
-        )
-        .bind(ctx.owner.spaceId, ctx.coffeeChildId, nowIso, nowIso),
-    ]);
+    ctx.db.tx(() => {
+      ctx.db.run(
+        `INSERT INTO payments (
+           id, space_id, funding_account_id, payer_user_id, idempotency_key,
+           currency, amount_cents, base_amount_cents, fx_source,
+           paid_at, paid_on, reconcile_status, created_by_user_id, created_at, updated_at
+         ) VALUES ('pay_draft_01', ?, ?, ?, 'draft-key-1', 'CNY', 99900, 99900, 'same_currency', ?, '2026-06-12', 'draft_import', ?, ?, ?)`,
+        ctx.owner.spaceId,
+        ctx.debitId,
+        ctx.owner.userId,
+        nowIso,
+        ctx.owner.userId,
+        nowIso,
+        nowIso,
+      );
+      ctx.db.run(
+        `INSERT INTO orders (
+           id, space_id, payment_id, merchant_name, currency, subtotal_cents,
+           allocated_payment_cents, allocated_base_cents, ordered_on, reconcile_status, created_at, updated_at
+         ) VALUES ('ord_draft_01', ?, 'pay_draft_01', '草稿导入商户', 'CNY', 99900, 99900, 99900, '2026-06-12', 'draft_import', ?, ?)`,
+        ctx.owner.spaceId,
+        nowIso,
+        nowIso,
+      );
+      ctx.db.run(
+        `INSERT INTO order_items (
+           id, space_id, order_id, title, category_id, accounting_type,
+           gross_order_cents, allocated_order_cents, allocated_payment_cents, allocated_base_cents,
+           reconcile_status, created_at, updated_at
+         ) VALUES ('item_draft_01', ?, 'ord_draft_01', '草稿商品', ?, 'daily_expense', 99900, 99900, 99900, 99900, 'draft_import', ?, ?)`,
+        ctx.owner.spaceId,
+        ctx.coffeeChildId,
+        nowIso,
+        nowIso,
+      );
+    });
 
     // Default summary: includes reconciled (10000) + needs_review net (3500) = 13500, excludes draft_import (99900)
     const defaultSummary = await ctx.mcpCall<SpendingSummaryResult>(ctx.pat, "get_spending_summary", {});

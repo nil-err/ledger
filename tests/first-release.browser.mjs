@@ -8,14 +8,13 @@ import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import office from "officecrypto-tool";
 import { build, createServer as vite } from "vite";
-import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { ali, csv, wx, xlsx } from "../statements/fixtures.ts";
 
 assert.deepEqual(Object.keys(networkInterfaces()), ["lo"]);
 const { chromium } = await import(process.env.PLAYWRIGHT_CORE || "playwright-core");
 const dir = mkdtempSync(join(tmpdir(), "release-"));
 const file = name => join(dir, name);
-let browser, mf, server, loader;
+let browser, db, server, loader;
 let phase = "setup";
 function step(message) {
   phase = message;
@@ -32,16 +31,13 @@ try {
     optimizeDeps: { noDiscovery: true }, logLevel: "silent" });
   const load = path => loader.ssrLoadModule(path);
   const { createApp } = await load("/src/app.ts");
-  const { applyMigrations } = await load("/src/platform/d1.ts");
-  const { loadMigrationFilesFromDir } = await load("/tests/helpers/migrations-loader.ts");
+  const { openLedgerDb, loadMigrationsFromDir, applyMigrations } = await load("/src/platform/sqlite.ts");
+  const { FileObjectStore } = await load("/src/platform/object-store.ts");
   Object.assign(crypto.subtle, { timingSafeEqual: (a,b) => timingSafeEqual(new Uint8Array(a), new Uint8Array(b)) });
-  mf = new Miniflare({ ...convertV4MiniflareOptions({ modules: true, cf: false, d1Databases: ["DB"], r2Buckets: ["IMPORT_ORIGINALS"],
-    compatibilityDate: "2026-12-01", script: "export default {fetch(){return Response.error()}}" }),
-    cf: false, telemetry: { enabled: false }, resourcePersistencePath: file("db") });
-  const IMPORT_ORIGINALS = await mf.getR2Bucket("IMPORT_ORIGINALS");
-  const DB = await mf.getD1Database("DB");
-  assert.equal((await applyMigrations(DB, await loadMigrationFilesFromDir("migrations"))).applied.length, 18);
-  const app = createApp();
+  db = openLedgerDb(file("ledger.sqlite"));
+  const objects = new FileObjectStore(file("objects"));
+  assert.equal(applyMigrations(db, loadMigrationsFromDir("migrations")).applied.length, 1);
+  const app = createApp({ objects });
   const accountPassword = randomUUID();
   const secret = randomUUID();
   let origin;
@@ -59,7 +55,7 @@ try {
     const chunks = [];
     for await (const data of req) chunks.push(data);
     const response = await app.fetch(new Request(url, { method: req.method, headers: req.headers,
-      body: chunks.length ? Buffer.concat(chunks) : undefined }), { DB, IMPORT_ORIGINALS, PUBLIC_ORIGIN: origin, BOOTSTRAP_INVITE_CODE: secret });
+      body: chunks.length ? Buffer.concat(chunks) : undefined }), { DB: db, OBJECTS: objects, PUBLIC_ORIGIN: origin, BOOTSTRAP_INVITE_CODE: secret });
     requests.push([req.method, url.pathname, response.status]);
     if (dropCreateReply && req.method === "POST" && url.pathname.endsWith("/import-batches")) {
       dropCreateReply = false;
@@ -382,7 +378,7 @@ try {
       headers:{"Content-Type":"application/json","X-CSRF-Token":me.csrf_token}})).status;
   },base + "/import-batches/" + draft.id + "/commit");
   assert.equal(denied,403);
-  assert.deepEqual((await DB.prepare("PRAGMA foreign_key_check").all()).results,[]);
+  assert.deepEqual(db.all("PRAGMA foreign_key_check"),[]);
   step("Sign out, sign back in and read May history");
   await click("退出登录");
   await field("username").fill("demo-owner");
@@ -398,7 +394,7 @@ try {
 } finally {
   await browser?.close();
   server?.close();
-  await mf?.dispose();
+  db?.close();
   await loader?.close();
   rmSync(dir,{ recursive:true, force:true });
 }

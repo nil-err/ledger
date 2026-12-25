@@ -29,8 +29,8 @@ type Report = {
     revisions: number; conflicts: number; control: Control | null; covered: boolean; difference_cents: number | null;
   })[];
   balances: (Flow & {
-    id: string; currency: string; funding_subtype: "credit_card" | "debit_card"; movement_cents: number;
-    statement: Statement | null; balanced: boolean; difference_cents: number | null;
+    id: string; name?: string; currency: string; funding_subtype: "credit_card" | "debit_card"; is_archived?: boolean;
+    movement_cents: number; statement: Statement | null; balanced: boolean; difference_cents: number | null;
   })[];
   unassigned: (Flow & { account_id: string | null; currency: string })[];
   refunds: { id: string; order_item_id: string | null; paid_on: string | null; refunded_on: string; principal_base_cents: number;
@@ -38,7 +38,7 @@ type Report = {
   source_changes: { id: string; original_id: string | null; import_batch_id: string | null;
     disposition: string; disposition_reason: string | null }[];
 };
-type Version = { version: number; confirmed_at: string; confirmed_by: string; preview_hash: string };
+type Version = { version: number; confirmed_at: string; confirmed_by: string; confirmed_by_name?: string | null; preview_hash: string };
 type Snapshot = Version & { report: Report };
 type Preview = { before: Snapshot | null; after: Report; preview_hash: string; expense_delta_base_cents: number | null };
 
@@ -54,7 +54,7 @@ function message(error: unknown) {
 }
 
 function cardName(a: Report["balances"][number]) {
-  return `${a.funding_subtype === "credit_card" ? "信用卡" : "储蓄卡"} · ${a.id} · ${a.currency}`;
+  return `${a.funding_subtype === "credit_card" ? "信用卡" : "储蓄卡"} · ${a.name || a.id} · ${a.currency}${a.is_archived ? "（已归档）" : ""}`;
 }
 
 function totals(r: Report) {
@@ -236,7 +236,7 @@ function historyPanel(api: LedgerApi, base: string) {
       for (const item of versions) {
         const row = node("div", undefined, "actions");
         row.append(button("查看 v" + item.version, () => void load(item.version)),
-          node("span", `${item.confirmed_at} · 确认人 ${item.confirmed_by}`), node("small", "摘要 " + item.preview_hash, "muted"));
+          node("span", `${item.confirmed_at} · 确认人 ${item.confirmed_by_name || item.confirmed_by}`), node("small", "摘要 " + item.preview_hash, "muted"));
         list.append(row);
       }
     } catch (error) {

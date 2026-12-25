@@ -1,12 +1,22 @@
 import type { ActorContext } from "./dictionaries";
 
-export function decision(ctx: ActorContext, spaceId: string, action: string, target: string, details: object) {
-  return ctx.db
-    .prepare(
-      `INSERT INTO review_decisions(space_id,user_id,action,target_id,details,created_at)
-    VALUES (?,?,?,?,?,?)`,
-    )
-    .bind(spaceId, ctx.userId, action, target, JSON.stringify(details), ctx.clock.nowIso());
+export function recordDecisionInTx(
+  ctx: ActorContext,
+  spaceId: string,
+  action: string,
+  target: string,
+  details: object,
+): void {
+  ctx.db.run(
+    `INSERT INTO review_decisions(space_id, user_id, action, target_id, details, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    spaceId,
+    ctx.userId,
+    action,
+    target,
+    JSON.stringify(details),
+    ctx.clock.nowIso(),
+  );
 }
 
 // A partially committed import can already contain posted rows.

@@ -1,8 +1,5 @@
-import { reset } from "cloudflare:test";
-import { afterEach, expect, it } from "vitest";
+import { expect, it } from "vitest";
 import { createTestSeam } from "./helpers/seam";
-
-afterEach(async () => { await reset(); });
 
 async function setup() {
   const origin = "https://ledger.example.com";
@@ -17,19 +14,24 @@ async function setup() {
   }
   const start = await request("/api/auth/bootstrap", {}, { username: "demo-owner", password: "synthetic-password", invite_code: "synthetic-bootstrap-for-local-testing" });
   const Cookie = start.headers.getSetCookie().find((s) => s.includes("ledger_session="))!.split(";")[0]!;
-  const { csrf_token } = await (await request("/api/web/me", { Cookie })).json<{ csrf_token: string }>();
+  const { csrf_token, spaces } = await (await request("/api/web/me", { Cookie })).json<{
+    csrf_token: string;
+    spaces: Array<{ id: string; kind: string }>;
+  }>();
+  const defaultSpaceId = spaces.find((s) => s.kind === "personal")!.id;
   const session = { Cookie, "X-CSRF-Token": csrf_token };
   const { token } = await (await request("/api/tokens", session,
     { name: "demo", scopes: ["ledger:read", "ledger:write"] }, 201)).json<{ token: string }>();
   const pat = { Authorization: "Bearer " + token };
   const path = "/api/imports/batches";
   async function stage(rows: object[], space_id?: string, status = 200) {
+    const targetSpace = space_id ?? defaultSpaceId;
     const { id } = await (await request(path, pat, { space_id, source_platform: "demo",
       source_layer: "payer_channel", filename: "synthetic.csv" }, 201)).json<{ id: string }>();
     const chunk = async (status = 200) =>
       (await request(path + "/" + id + "/chunks", pat, { space_id, chunk_index: 0, rows }, status)).json();
     const commit = async (batch_size = 50) =>
-      (await request(path + "/" + id + "/commit", pat, { space_id, batch_size })).json();
+      (await request(`/api/spaces/${targetSpace}/import-batches/${id}/commit`, session, { batch_size })).json();
     return { id, result: await chunk(status), chunk, commit };
   }
   const household = async () => (await request("/api/spaces", session, { name: "示例家庭" }, 201)).json<{ id: string }>();
@@ -55,7 +57,7 @@ it.each([43, 44, 250])("resumes the original batch at a refund with a %i-byte ke
   expect(await batch.commit(1)).toMatchObject({ status: "committed", processed_count: 2 });
   expect((await stage(rows)).result).toMatchObject({ deduped_count: 2, row_count: 0 });
   expect(await batch.commit()).toMatchObject({ status: "committed", processed_count: 2 });
-  expect((await db.prepare("SELECT match_status, principal_base_cents, original_external_order_no FROM refunds").all()).results)
+  expect(db.all("SELECT match_status, principal_base_cents, original_external_order_no FROM refunds"))
     .toEqual([{ match_status: "matched", principal_base_cents: 25, original_external_order_no: key }]);
 });
 
@@ -81,16 +83,17 @@ it("treats pattern characters literally and keeps unrelated, ambiguous and uniqu
     { ...refund("d", "missing"), counterparty_name: "多候选" },
     refund("e", "ambiguous"),
   ]);
-  expect(await db.prepare("SELECT json_extract(summary_json, '$.planned_refund_match_count') AS n FROM import_batches WHERE id = ?")
-    .bind(batch.id).first("n")).toBe(1);
+  expect(db.value("SELECT json_extract(summary_json, '$.planned_refund_match_count') AS n FROM import_batches WHERE id = ?", "n", batch.id)).toBe(1);
   expect(await batch.commit()).toMatchObject({ status: "committed", processed_count: 5 });
-  expect(await db.prepare(`SELECT match_status, reconcile_status, order_item_id IS NOT NULL,
-    candidate_order_item_id IS NOT NULL FROM refunds ORDER BY external_refund_no`).raw()).toEqual([
-    ["matched", "reconciled", 1, 0],
-    ["unmatched", "needs_review", 0, 0],
-    ["candidate", "needs_review", 0, 1],
-    ["unmatched", "needs_review", 0, 0],
-    ["unmatched", "needs_review", 0, 0],
+  expect(db.all<{ match_status: string; reconcile_status: string; has_item: number; has_cand: number }>(
+    `SELECT match_status, reconcile_status, order_item_id IS NOT NULL AS has_item,
+            candidate_order_item_id IS NOT NULL AS has_cand FROM refunds ORDER BY external_refund_no`,
+  )).toEqual([
+    { match_status: "matched", reconcile_status: "reconciled", has_item: 1, has_cand: 0 },
+    { match_status: "unmatched", reconcile_status: "needs_review", has_item: 0, has_cand: 0 },
+    { match_status: "candidate", reconcile_status: "needs_review", has_item: 0, has_cand: 1 },
+    { match_status: "unmatched", reconcile_status: "needs_review", has_item: 0, has_cand: 0 },
+    { match_status: "unmatched", reconcile_status: "needs_review", has_item: 0, has_cand: 0 },
   ]);
 });
 
@@ -99,8 +102,8 @@ it("rejects zero refunds and records parser-classified neutral rows without post
   const zero = { ...refund("zero", "original"), amount_cents: 0 };
   await stage([zero], undefined, 400);
   await (await stage([{ ...zero, direction: "neutral" }])).commit();
-  expect(await db.prepare("SELECT direction, disposition FROM source_records").raw()).toEqual([["neutral", "ignored"]]);
-  expect(await db.prepare("SELECT COUNT(*) AS n FROM refunds").first("n")).toBe(0);
+  expect(db.all("SELECT direction, disposition FROM source_records")).toEqual([{ direction: "neutral", disposition: "ignored" }]);
+  expect(db.value("SELECT COUNT(*) AS n FROM refunds", "n")).toBe(0);
 });
 
 it.each([
@@ -110,13 +113,13 @@ it.each([
   const { db, stage } = await setup();
   await (await stage([pay(first), pay(second)])).commit();
   const batch = await stage([{ ...refund("return", original), occurred_on: "2026-06-01" }]);
-  const planned = await db.prepare("SELECT json_extract(summary_json, '$.planned_refund_match_count') AS n FROM import_batches WHERE id = ?")
-    .bind(batch.id).first("n");
+  const planned = db.value("SELECT json_extract(summary_json, '$.planned_refund_match_count') AS n FROM import_batches WHERE id = ?", "n", batch.id);
   expect(await batch.commit()).toMatchObject({ status: "committed", processed_count: 1 });
   expect.soft(planned).toBe(0);
-  expect.soft(await db.prepare(`SELECT match_status, reconcile_status, order_item_id, candidate_order_item_id
-    FROM refunds`).raw()).toEqual([["unmatched", "needs_review", null, null]]);
-  expect(await db.prepare("SELECT allocation_frozen FROM order_items ORDER BY allocation_frozen").raw()).toEqual([[0], [0]]);
+  expect.soft(db.all("SELECT match_status, reconcile_status, order_item_id, candidate_order_item_id FROM refunds"))
+    .toEqual([{ match_status: "unmatched", reconcile_status: "needs_review", order_item_id: null, candidate_order_item_id: null }]);
+  expect(db.all("SELECT allocation_frozen FROM order_items ORDER BY allocation_frozen"))
+    .toEqual([{ allocation_frozen: 0 }, { allocation_frozen: 0 }]);
 });
 
 it("matches a unique NFKC key without admitting stale non-ASCII refund hints", async () => {
@@ -127,6 +130,6 @@ it("matches a unique NFKC key without admitting stale non-ASCII refund hints", a
   ])).commit();
   const batch = await stage([refund("a", "A*B_2"), refund("b", "missing")]);
   expect(await batch.commit()).toMatchObject({ status: "committed", processed_count: 2 });
-  expect(await db.prepare("SELECT match_status FROM refunds ORDER BY external_refund_no").raw())
-    .toEqual([["matched"], ["unmatched"]]);
+  expect(db.all("SELECT match_status FROM refunds ORDER BY external_refund_no"))
+    .toEqual([{ match_status: "matched" }, { match_status: "unmatched" }]);
 });

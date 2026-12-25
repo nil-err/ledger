@@ -1,6 +1,5 @@
-import { hasBillModel } from "./bill-model";
 import type { UtcTimestamp } from "../platform/clock";
-import { AuthError, guardedBatch } from "../auth/identity";
+import type { LedgerDb } from "../platform/sqlite";
 
 export interface DefaultCategoryGroup {
   readonly name: string;
@@ -89,73 +88,80 @@ export const DEFAULT_CATEGORY_COUNT = DEFAULT_CATEGORY_TREE.reduce(
   0,
 );
 
-const INCOME_TREE = [
-  ["工资薪酬", "工资", "奖金"],
-  ["理财收益", "利息", "分红"],
-  ["兼职副业", "劳务报酬", "经营收入"],
-  ["人情红包", "红包", "礼金"],
-  ["闲置变现", "二手出售"],
-  ["AA/代付回款", "AA 回款", "代付回款"],
-  ["其他收入", "其他"],
-] as const;
+const INCOME_TREE: readonly DefaultCategoryGroup[] = (
+  [
+    ["工资薪酬", "工资", "奖金"],
+    ["理财收益", "利息", "分红"],
+    ["兼职副业", "劳务报酬", "经营收入"],
+    ["人情红包", "红包", "礼金"],
+    ["闲置变现", "二手出售"],
+    ["AA/代付回款", "AA 回款", "代付回款"],
+    ["其他收入", "其他"],
+  ] as const
+).map(([name, ...children], index) => ({
+  name,
+  sortOrder: (index + 1) * 10,
+  children: children.map((child, childIndex) => ({
+    name: child,
+    sortOrder: (childIndex + 1) * 10,
+  })),
+}));
 
-export async function hasCategoriesTable(db: D1Database): Promise<boolean> {
-  return (await db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'categories'").first()) !== null;
-}
-
-/** Parent IDs are resolved inside the write batch, including when seeding over existing trees. */
-export async function buildDefaultCategorySeedStatements(
-  db: D1Database,
+/**
+ * Idempotently seeds both default expense and income category trees inside the caller's
+ * active SQLite transaction.
+ */
+export function seedDefaultCategoriesInTx(
+  db: LedgerDb,
   spaceId: string,
   nowIso: UtcTimestamp,
-): Promise<D1PreparedStatement[]> {
-  const m1 = await hasBillModel(db);
-  const statements: D1PreparedStatement[] = [];
-  const addTree = (tree: readonly DefaultCategoryGroup[], direction: "expense" | "income") => {
-    const directionColumn = m1 ? ", direction" : "";
-    const parentDirection = m1 ? " AND p.direction = ?" : "";
-    const bindRows = (rows: readonly { name: string; sort: number; parent: string | null }[], level: 1 | 2) => {
-      for (let start = 0; start < rows.length; start += 20) {
-        const chunk = rows.slice(start, start + 20);
-        const parentId = level === 1 ? "NULL" : `(SELECT p.id FROM categories p
-          WHERE p.space_id = ? AND p.level = 1 AND p.name = seeds.parent_name${parentDirection})`;
-        statements.push(db.prepare(
-          `WITH seeds(id, name, sort_order, parent_name) AS (VALUES ${chunk.map(() => "(?, ?, ?, ?)").join(", ")})
-           INSERT INTO categories (id, space_id, level, parent_id, name, sort_order, created_at, updated_at${directionColumn})
-           SELECT seeds.id, ?, ${level}, ${parentId}, seeds.name, seeds.sort_order, ?, ?${m1 ? ", ?" : ""}
-           FROM seeds WHERE 1
-           ON CONFLICT(space_id${directionColumn}, COALESCE(parent_id, ''), name) DO NOTHING`,
-        ).bind(
-          ...chunk.flatMap((row) => [crypto.randomUUID(), row.name, row.sort, row.parent]),
-          spaceId, ...(level === 2 ? [spaceId, ...(m1 ? [direction] : [])] : []),
-          nowIso, nowIso, ...(m1 ? [direction] : []),
-        ));
+): number {
+  let inserted = 0;
+
+  const insertTree = (tree: readonly DefaultCategoryGroup[], direction: "expense" | "income") => {
+    for (const group of tree) {
+      const parentRes = db.run(
+        `INSERT INTO categories (id, space_id, direction, level, parent_id, name, sort_order, created_at, updated_at)
+         VALUES (?, ?, ?, 1, NULL, ?, ?, ?, ?)
+         ON CONFLICT(space_id, direction, COALESCE(parent_id, ''), name) DO NOTHING`,
+        crypto.randomUUID(),
+        spaceId,
+        direction,
+        group.name,
+        group.sortOrder,
+        nowIso,
+        nowIso,
+      );
+      inserted += parentRes.changes;
+
+      const parent = db.get<{ id: string }>(
+        `SELECT id FROM categories WHERE space_id = ? AND direction = ? AND level = 1 AND name = ?`,
+        spaceId,
+        direction,
+        group.name,
+      );
+      if (!parent) continue;
+
+      for (const child of group.children) {
+        const childRes = db.run(
+          `INSERT INTO categories (id, space_id, direction, level, parent_id, name, sort_order, created_at, updated_at)
+           VALUES (?, ?, ?, 2, ?, ?, ?, ?, ?)
+           ON CONFLICT(space_id, direction, COALESCE(parent_id, ''), name) DO NOTHING`,
+          crypto.randomUUID(),
+          spaceId,
+          direction,
+          parent.id,
+          child.name,
+          child.sortOrder,
+          nowIso,
+          nowIso,
+        );
+        inserted += childRes.changes;
       }
-    };
-    bindRows(tree.map((group) => ({ name: group.name, sort: group.sortOrder, parent: null })), 1);
-    bindRows(tree.flatMap((group) => group.children.map((child) => ({
-      name: child.name, sort: child.sortOrder, parent: group.name,
-    }))), 2);
+    }
   };
-  addTree(DEFAULT_CATEGORY_TREE, "expense");
-  if (m1) {
-    addTree(INCOME_TREE.map(([name, ...children], index) => ({
-      name,
-      sortOrder: (index + 1) * 10,
-      children: children.map((child, childIndex) => ({ name: child, sortOrder: (childIndex + 1) * 10 })),
-    })), "income");
-  }
-  return statements;
-}
 
-export async function ensureDefaultCategoriesForSpace(
-  db: D1Database,
-  spaceId: string,
-  nowIso: UtcTimestamp,
-  guards: readonly D1PreparedStatement[] = [],
-  guardFailure: AuthError = new AuthError(409, "space_access_changed"),
-): Promise<{ insertedCount: number }> {
-  const statements = await buildDefaultCategorySeedStatements(db, spaceId, nowIso);
-  const results = await guardedBatch(db, [...guards, ...statements], guardFailure);
-  return { insertedCount: results.slice(guards.length).reduce((sum, row) => sum + row.meta.changes, 0) };
+  insertTree(DEFAULT_CATEGORY_TREE, "expense");
+  insertTree(INCOME_TREE, "income");
+  return inserted;
 }

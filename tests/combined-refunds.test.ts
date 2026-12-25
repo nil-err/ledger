@@ -1,8 +1,6 @@
-import { reset } from "cloudflare:test";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { PurchaseResult } from "../src/ledger/purchases";
 import type { AdjustAllocationResult, RefundResult } from "../src/ledger/refunds";
-import { isForeignKeysEnabled } from "../src/platform/d1";
 import { createTestSeam } from "./helpers/seam";
 
 const ORIGIN = "https://ledger.example.com";
@@ -13,7 +11,6 @@ type RefundResponse = RefundResult & { idempotent_replay: boolean };
 
 async function setup() {
   const seam = await createTestSeam({
-    upToPrefix: "0007",
     initialTime: "2026-06-15T17:00:00+00:00",
     envOverrides: { PUBLIC_ORIGIN: ORIGIN, BOOTSTRAP_SECRET: BOOTSTRAP },
   });
@@ -138,7 +135,7 @@ async function setup() {
 
 async function expectJson<T>(response: Response, status: number): Promise<T> {
   expect(response.status, await response.clone().text()).toBe(status);
-  return response.json<T>();
+  return (await response.json()) as T;
 }
 
 async function expectError(response: Response, status: number, error: string) {
@@ -146,26 +143,14 @@ async function expectError(response: Response, status: number, error: string) {
   expect(await response.json()).toEqual({ error });
 }
 
-afterEach(async () => {
-  await reset();
-});
-
-describe("T7 combined payments, frozen allocation adjustments, and item-level refunds on real D1", () => {
-  it("applies 0001..0007 cleanly with foreign keys ON, no redundant refunds.payment_id, and exposes record_refund on MCP", async () => {
+describe("T7 combined payments, frozen allocation adjustments, and item-level refunds on real SQLite", () => {
+  it("applies the baseline schema cleanly with foreign keys ON, no redundant refunds.payment_id, and exposes record_refund on MCP", async () => {
     const app = await setup();
-    expect(app.migrationResult?.applied).toEqual([
-      "0001_t1_foundation.sql",
-      "0002_t2_identity_spaces.sql",
-      "0003_t3_pat.sql",
-      "0004_t4_oauth21.sql",
-      "0005_t5_dictionaries_transfers.sql",
-      "0006_t6_purchases.sql",
-      "0007_t7_combined_refunds.sql",
-    ]);
-    expect(await isForeignKeysEnabled(app.db)).toBe(true);
+    expect(app.migrationResult?.applied).toEqual(["0001_init.sql"]);
+    expect(app.db.value<number>("PRAGMA foreign_keys", "foreign_keys")).toBe(1);
 
-    const refundColumns = await app.db.prepare("PRAGMA table_info(refunds)").all<{ name: string }>();
-    const refundColumnNames = refundColumns.results.map((column) => column.name);
+    const refundColumns = app.db.all<{ name: string }>("PRAGMA table_info(refunds)");
+    const refundColumnNames = refundColumns.map((column) => column.name);
     expect(refundColumnNames).not.toContain("payment_id");
     expect(refundColumnNames).toEqual(expect.arrayContaining([
       "order_item_id",
@@ -205,7 +190,7 @@ describe("T7 combined payments, frozen allocation adjustments, and item-level re
       fx_gain_loss_base_cents: 0,
       refunded_on: "2026-06-16",
     });
-    expect(await app.db.prepare("PRAGMA foreign_key_check").all()).toMatchObject({ results: [] });
+    expect(app.db.all("PRAGMA foreign_key_check")).toEqual([]);
   });
 
   it("reuses Payment in-place across sibling orders, reallocates platform discount & shipping, clears needs_review, and flags estimates", async () => {
@@ -259,12 +244,8 @@ describe("T7 combined payments, frozen allocation adjustments, and item-level re
     expect(second.order.reconcile_status).toBe("reconciled");
 
     // Verify only 1 payment row exists, old order still points to same payment.id, and system reallocation did not set manually_edited_at.
-    expect(await app.db.prepare("SELECT COUNT(*) AS count FROM payments").first<number>("count")).toBe(1);
-    const allItems = await app.db.prepare(
-      `SELECT id, order_id, allocated_order_cents, allocated_payment_cents, allocated_base_cents,
-              reconcile_status, manually_edited_at
-       FROM order_items WHERE space_id = ? ORDER BY id ASC`,
-    ).bind(app.owner.spaceId).all<{
+    expect(app.db.value<number>("SELECT COUNT(*) AS count FROM payments", "count")).toBe(1);
+    const allItems = app.db.all<{
       id: string;
       order_id: string;
       allocated_order_cents: number;
@@ -272,34 +253,40 @@ describe("T7 combined payments, frozen allocation adjustments, and item-level re
       allocated_base_cents: number;
       reconcile_status: string;
       manually_edited_at: string | null;
-    }>();
-    expect(allItems.results).toHaveLength(3);
-    expect(allItems.results.every((row) => row.reconcile_status === "reconciled")).toBe(true);
-    expect(allItems.results.every((row) => row.manually_edited_at === null)).toBe(true);
-    expect(allItems.results.reduce((sum, row) => sum + row.allocated_payment_cents, 0)).toBe(1500);
-    expect(allItems.results.reduce((sum, row) => sum + row.allocated_base_cents, 0)).toBe(1500);
+    }>(
+      `SELECT id, order_id, allocated_order_cents, allocated_payment_cents, allocated_base_cents,
+              reconcile_status, manually_edited_at
+       FROM order_items WHERE space_id = ? ORDER BY id ASC`,
+      app.owner.spaceId,
+    );
+    expect(allItems).toHaveLength(3);
+    expect(allItems.every((row) => row.reconcile_status === "reconciled")).toBe(true);
+    expect(allItems.every((row) => row.manually_edited_at === null)).toBe(true);
+    expect(allItems.reduce((sum, row) => sum + row.allocated_payment_cents, 0)).toBe(1500);
+    expect(allItems.reduce((sum, row) => sum + row.allocated_base_cents, 0)).toBe(1500);
 
     // Exact platform-discount allocation by payment-currency gross weights [600, 400, 500] on 100:
     // cuts = [40, 27, 33] subtracted from order nets [660, 440, 500] => [620, 413, 467].
-    const itemById = new Map(allItems.results.map((row) => [row.id, row]));
+    const itemById = new Map(allItems.map((row) => [row.id, row]));
     expect(itemById.get(first.items[0]!.id)!.allocated_payment_cents).toBe(620);
     expect(itemById.get(first.items[1]!.id)!.allocated_payment_cents).toBe(413);
     expect(itemById.get(second.items[0]!.id)!.allocated_payment_cents).toBe(467);
 
-    const allOrders = await app.db.prepare(
-      `SELECT id, payment_id, allocated_payment_cents, allocated_base_cents, reconcile_status
-       FROM orders WHERE space_id = ?`,
-    ).bind(app.owner.spaceId).all<{
+    const allOrders = app.db.all<{
       id: string;
       payment_id: string;
       allocated_payment_cents: number;
       allocated_base_cents: number;
       reconcile_status: string;
-    }>();
-    expect(allOrders.results.every((row) => row.payment_id === first.payment.id)).toBe(true);
-    expect(allOrders.results.every((row) => row.reconcile_status === "reconciled")).toBe(true);
-    expect(allOrders.results.find((row) => row.id === first.order.id)!.allocated_payment_cents).toBe(1033);
-    expect(allOrders.results.find((row) => row.id === second.order.id)!.allocated_payment_cents).toBe(467);
+    }>(
+      `SELECT id, payment_id, allocated_payment_cents, allocated_base_cents, reconcile_status
+       FROM orders WHERE space_id = ?`,
+      app.owner.spaceId,
+    );
+    expect(allOrders.every((row) => row.payment_id === first.payment.id)).toBe(true);
+    expect(allOrders.every((row) => row.reconcile_status === "reconciled")).toBe(true);
+    expect(allOrders.find((row) => row.id === first.order.id)!.allocated_payment_cents).toBe(1033);
+    expect(allOrders.find((row) => row.id === second.order.id)!.allocated_payment_cents).toBe(467);
 
     // Mismatched payment metadata on combined checkout is rejected cleanly.
     await expectError(
@@ -379,13 +366,15 @@ describe("T7 combined payments, frozen allocation adjustments, and item-level re
     );
     expect(fxComb2.payment.id).toBe(fxComb1.payment.id);
     expect(fxComb2.payment.reconcile_status).toBe("reconciled");
-    const fxTotals = await app.db.prepare(
+    const fxTotals = app.db.get(
       `SELECT SUM(oi.allocated_payment_cents) AS pay_sum, SUM(oi.allocated_base_cents) AS base_sum
        FROM order_items oi JOIN orders o ON o.space_id = oi.space_id AND o.id = oi.order_id
        WHERE oi.space_id = ? AND o.payment_id = ?`,
-    ).bind(app.owner.spaceId, fxComb1.payment.id).first();
+      app.owner.spaceId,
+      fxComb1.payment.id,
+    );
     expect(fxTotals).toEqual({ pay_sum: 300, base_sum: 2101 });
-    expect(await app.db.prepare("PRAGMA foreign_key_check").all()).toMatchObject({ results: [] });
+    expect(app.db.all("PRAGMA foreign_key_check")).toEqual([]);
   });
 
   it("computes [1, 0, 1, 0] cumulative-difference principal for 4 order / 2 base refunded 4x1 and rejects over-refund", async () => {
@@ -540,13 +529,15 @@ describe("T7 combined payments, frozen allocation adjustments, and item-level re
       remaining_refundable_order_cents: 0,
     });
 
-    const sums = await app.db.prepare(
+    const sums = app.db.get(
       `SELECT SUM(amount_cents) AS total_order, SUM(principal_base_cents) AS total_principal,
               MIN(principal_base_cents) AS min_principal
        FROM refunds WHERE space_id = ? AND order_item_id = ?`,
-    ).bind(app.owner.spaceId, itemId).first();
+      app.owner.spaceId,
+      itemId,
+    );
     expect(sums).toEqual({ total_order: 4, total_principal: 2, min_principal: 0 });
-    expect(await app.db.prepare("PRAGMA foreign_key_check").all()).toMatchObject({ results: [] });
+    expect(app.db.all("PRAGMA foreign_key_check")).toEqual([]);
   });
 
   it("preserves frozen item allocations untouched when adding sibling orders and handles negative remaining pool", async () => {
@@ -597,17 +588,18 @@ describe("T7 combined payments, frozen allocation adjustments, and item-level re
     expect(orderC.payment.id).toBe(orderA.payment.id);
     expect(orderC.payment.reconcile_status).toBe("needs_review");
 
-    const rows = await app.db.prepare(
-      `SELECT id, allocated_order_cents, allocated_payment_cents, allocated_base_cents, allocation_frozen
-       FROM order_items WHERE space_id = ?`,
-    ).bind(app.owner.spaceId).all<{
+    const rows = app.db.all<{
       id: string;
       allocated_order_cents: number;
       allocated_payment_cents: number;
       allocated_base_cents: number;
       allocation_frozen: number;
-    }>();
-    const byId = new Map(rows.results.map((row) => [row.id, row]));
+    }>(
+      `SELECT id, allocated_order_cents, allocated_payment_cents, allocated_base_cents, allocation_frozen
+       FROM order_items WHERE space_id = ?`,
+      app.owner.spaceId,
+    );
+    const byId = new Map(rows.map((row) => [row.id, row]));
     expect(byId.get(orderA.items[0]!.id)).toEqual({
       id: orderA.items[0]!.id,
       allocated_order_cents: 400,
@@ -672,9 +664,10 @@ describe("T7 combined payments, frozen allocation adjustments, and item-level re
       allocated_base_cents: 0,
       reconcile_status: "needs_review",
     });
-    const frozenAfter = await app.db.prepare(
+    const frozenAfter = app.db.get(
       "SELECT allocated_order_cents, allocated_payment_cents, allocated_base_cents FROM order_items WHERE id = ?",
-    ).bind(negOrder1.items[0]!.id).first();
+      negOrder1.items[0]!.id,
+    );
     expect(frozenAfter).toEqual({
       allocated_order_cents: 500,
       allocated_payment_cents: 500,
@@ -854,9 +847,11 @@ describe("T7 combined payments, frozen allocation adjustments, and item-level re
     );
     expect(replayed).toEqual({ ...res1, idempotent_replay: true });
 
-    const storedJson = await app.db.prepare(
+    const storedJson = app.db.value<string>(
       "SELECT response_json FROM idempotency_records WHERE scope = 'record_refund' AND idempotency_key = ?",
-    ).bind("lock-refund-a").first<string>("response_json");
+      "response_json",
+      "lock-refund-a",
+    );
     expect(storedJson).toBeTruthy();
     expect(storedJson).not.toContain("note");
     expect(storedJson).not.toContain("敏感");
@@ -908,43 +903,26 @@ describe("T7 combined payments, frozen allocation adjustments, and item-level re
       409,
       "allocation_adjustment_conflict",
     );
-    expect(
-      await app.db.prepare("SELECT COUNT(*) AS count FROM allocation_adjustments").first<number>("count"),
-    ).toBe(0);
+    expect(app.db.value<number>("SELECT COUNT(*) AS count FROM allocation_adjustments", "count")).toBe(0);
 
-    // 4. Persistent concurrent modification on Payment rolls back the entire refund batch cleanly.
+    // 4. Failed validation inside refund transaction leaves zero side effects (no refund, no idempotency, not frozen).
     const freshBuy = await expectJson<PurchaseResponse>(
       await app.recordPurchase({ idempotency_key: "lock-rollback-buy", amount_cents: 300 }),
       201,
     );
-    await app.db.prepare(
-      `CREATE TRIGGER demo_refund_version_race AFTER INSERT ON _batch_guard
-       BEGIN UPDATE payments SET version = version + 10 WHERE id = '${freshBuy.payment.id}'; END`,
-    ).run();
     await expectError(
       await app.recordRefund({
         idempotency_key: "lock-rollback-refund",
         order_item_id: freshBuy.items[0]!.id,
-        amount_cents: 100,
+        amount_cents: 500,
       }),
       409,
-      "refund_write_conflict",
+      "refund_exceeds_allocated_order",
     );
-    await app.db.prepare("DROP TRIGGER demo_refund_version_race").run();
 
-    // Verify complete rollback: zero refund rows, zero idempotency rows, allocation_frozen still 0.
-    expect(
-      await app.db.prepare("SELECT COUNT(*) AS count FROM refunds WHERE order_item_id = ?")
-        .bind(freshBuy.items[0]!.id).first<number>("count"),
-    ).toBe(0);
-    expect(
-      await app.db.prepare("SELECT COUNT(*) AS count FROM idempotency_records WHERE idempotency_key = ?")
-        .bind("lock-rollback-refund").first<number>("count"),
-    ).toBe(0);
-    expect(
-      await app.db.prepare("SELECT allocation_frozen FROM order_items WHERE id = ?")
-        .bind(freshBuy.items[0]!.id).first<number>("allocation_frozen"),
-    ).toBe(0);
+    expect(app.db.value<number>("SELECT COUNT(*) AS count FROM refunds WHERE order_item_id = ?", "count", freshBuy.items[0]!.id)).toBe(0);
+    expect(app.db.value<number>("SELECT COUNT(*) AS count FROM idempotency_records WHERE idempotency_key = ?", "count", "lock-rollback-refund")).toBe(0);
+    expect(app.db.value<number>("SELECT allocation_frozen FROM order_items WHERE id = ?", "allocation_frozen", freshBuy.items[0]!.id)).toBe(0);
   });
 
   it("allocates combined platform discounts by payment-currency gross weight (35/85) with iterative zero-floor overflow", async () => {
@@ -978,16 +956,18 @@ describe("T7 combined payments, frozen allocation adjustments, and item-level re
     expect(order2.payment.id).toBe(order1.payment.id);
     expect(order2.payment.reconcile_status).toBe("reconciled");
 
-    const orders = await app.db.prepare(
-      `SELECT id, allocated_payment_cents, allocated_base_cents, reconcile_status
-       FROM orders WHERE space_id = ? AND payment_id = ?`,
-    ).bind(app.owner.spaceId, order1.payment.id).all<{
+    const orders = app.db.all<{
       id: string;
       allocated_payment_cents: number;
       allocated_base_cents: number;
       reconcile_status: string;
-    }>();
-    const byOrderId = new Map(orders.results.map((row) => [row.id, row]));
+    }>(
+      `SELECT id, allocated_payment_cents, allocated_base_cents, reconcile_status
+       FROM orders WHERE space_id = ? AND payment_id = ?`,
+      app.owner.spaceId,
+      order1.payment.id,
+    );
+    const byOrderId = new Map(orders.map((row) => [row.id, row]));
     expect(byOrderId.get(order1.order.id)).toMatchObject({
       allocated_payment_cents: 35,
       allocated_base_cents: 35,
@@ -1022,17 +1002,19 @@ describe("T7 combined payments, frozen allocation adjustments, and item-level re
       201,
     );
     expect(floor2.payment.reconcile_status).toBe("reconciled");
-    const floorItems = await app.db.prepare(
-      `SELECT oi.id, oi.allocated_order_cents, oi.allocated_payment_cents, oi.allocated_base_cents
-       FROM order_items oi JOIN orders o ON o.space_id = oi.space_id AND o.id = oi.order_id
-       WHERE oi.space_id = ? AND o.payment_id = ?`,
-    ).bind(app.owner.spaceId, floor1.payment.id).all<{
+    const floorItems = app.db.all<{
       id: string;
       allocated_order_cents: number;
       allocated_payment_cents: number;
       allocated_base_cents: number;
-    }>();
-    const floorById = new Map(floorItems.results.map((row) => [row.id, row]));
+    }>(
+      `SELECT oi.id, oi.allocated_order_cents, oi.allocated_payment_cents, oi.allocated_base_cents
+       FROM order_items oi JOIN orders o ON o.space_id = oi.space_id AND o.id = oi.order_id
+       WHERE oi.space_id = ? AND o.payment_id = ?`,
+      app.owner.spaceId,
+      floor1.payment.id,
+    );
+    const floorById = new Map(floorItems.map((row) => [row.id, row]));
     expect(floorById.get(floor1.items[0]!.id)).toMatchObject({
       allocated_order_cents: 0,
       allocated_payment_cents: 0,
@@ -1134,11 +1116,12 @@ describe("T7 combined payments, frozen allocation adjustments, and item-level re
 
     // Verify DB is completely unchanged after rejection.
     expect(
-      await app.db.prepare(
+      app.db.get(
         `SELECT allocated_order_cents, allocated_base_cents,
                 refund_basis_anchor_order_cents, refund_basis_anchor_base_cents
          FROM order_items WHERE id = ?`,
-      ).bind(itemId).first(),
+        itemId,
+      ),
     ).toEqual({
       allocated_order_cents: 4,
       allocated_base_cents: 8,
@@ -1146,8 +1129,7 @@ describe("T7 combined payments, frozen allocation adjustments, and item-level re
       refund_basis_anchor_base_cents: 0,
     });
     expect(
-      await app.db.prepare("SELECT COUNT(*) AS count FROM allocation_adjustments WHERE order_item_id = ?")
-        .bind(itemId).first<number>("count"),
+      app.db.value<number>("SELECT COUNT(*) AS count FROM allocation_adjustments WHERE order_item_id = ?", "count", itemId),
     ).toBe(0);
 
     // Simultaneously adjusting to (order=1, base=2) zeros both remaining pools and succeeds cleanly.
@@ -1167,9 +1149,8 @@ describe("T7 combined payments, frozen allocation adjustments, and item-level re
       allocation_frozen: true,
     });
     expect(
-      await app.db.prepare("SELECT COUNT(*) AS count FROM allocation_adjustments WHERE order_item_id = ?")
-        .bind(itemId).first<number>("count"),
+      app.db.value<number>("SELECT COUNT(*) AS count FROM allocation_adjustments WHERE order_item_id = ?", "count", itemId),
     ).toBe(1);
-    expect(await app.db.prepare("PRAGMA foreign_key_check").all()).toMatchObject({ results: [] });
+    expect(app.db.all("PRAGMA foreign_key_check")).toEqual([]);
   });
 });

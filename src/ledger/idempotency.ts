@@ -1,6 +1,7 @@
-import { hashToken } from "../auth/crypto";
-import { AuthError, guardedBatch } from "../auth/identity";
+import { hashTokenSync } from "../auth/crypto";
+import { AuthError } from "../auth/identity";
 import type { ClockPort } from "../platform/clock";
+import type { LedgerDb } from "../platform/sqlite";
 
 export type IdempotencyScope =
   | "record_purchase"
@@ -71,10 +72,6 @@ export function parseIdempotencyKey(value: unknown): string {
   return trimmed;
 }
 
-/**
- * Deterministic canonical JSON serialization with recursively sorted object keys
- * so semantically identical payloads hash identically regardless of key order.
- */
 export function canonicalJsonStringify(value: unknown): string {
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
@@ -89,24 +86,12 @@ export function canonicalJsonStringify(value: unknown): string {
   return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJsonStringify(record[key])}`).join(",")}}`;
 }
 
+export function computeRequestHashSync(payload: unknown): string {
+  return hashTokenSync(canonicalJsonStringify(payload));
+}
+
 export async function computeRequestHash(payload: unknown): Promise<string> {
-  return hashToken(canonicalJsonStringify(payload));
-}
-
-function errorMessageOf(error: unknown): string {
-  if (error instanceof Error) {
-    return error.cause instanceof Error ? `${error.message} | ${error.cause.message}` : error.message;
-  }
-  return String(error);
-}
-
-function isIdempotencyUniqueError(error: unknown): boolean {
-  const msg = errorMessageOf(error);
-  if (!msg.includes("UNIQUE constraint failed")) return false;
-  return (
-    msg.includes("idempotency_records") ||
-    msg.includes("idempotency_key")
-  );
+  return computeRequestHashSync(payload);
 }
 
 function evaluateStoredRecord<TResult>(
@@ -129,7 +114,7 @@ function evaluateStoredRecord<TResult>(
 }
 
 export interface ExecuteIdempotentCommandOptions<TResult> {
-  readonly db: D1Database;
+  readonly db: LedgerDb;
   readonly clock: ClockPort;
   readonly spaceId: string;
   readonly scope: IdempotencyScope;
@@ -138,23 +123,8 @@ export interface ExecuteIdempotentCommandOptions<TResult> {
   readonly credentialNamespace: IdempotencyCredentialNamespace;
   readonly canonicalPayload: unknown;
   readonly importBatchId?: string | null;
-  /**
-   * Real-time Membership & active Space verification executed before any replay or write.
-   */
-  verifyAccess(): Promise<void>;
-  /**
-   * Builds the domain write statements and sanitized stable business result to commit
-   * atomically alongside the `idempotency_records` row in a single `db.batch()`.
-   */
-  prepareCommit(helpers: {
-    insertIdempotencyStatement: (resourceId: string, sanitizedResult: TResult) => D1PreparedStatement;
-    pruneExpiredIdempotencyStatement: D1PreparedStatement;
-  }): Promise<{
-    resourceId: string;
-    result: TResult;
-    statements: D1PreparedStatement[];
-    guardFailure: AuthError;
-  }>;
+  verifyAccess(): void;
+  run(): { resourceId: string; result: TResult };
 }
 
 export interface IdempotentCommandResult<TResult> {
@@ -164,16 +134,12 @@ export interface IdempotentCommandResult<TResult> {
 }
 
 /**
- * Reusable command-level sanitized idempotency engine (architecture §4.2):
- * 1. Always verifies live Space Membership before returning any replayed result.
- * 2. Isolates keys by `(space_id, scope, idempotency_key)` + `actor_user_id` + `credential_namespace`.
- * 3. Commits domain writes + sanitized `idempotency_records` in one atomic `db.batch()`.
- * 4. On first-time concurrent key collision (`UNIQUE`), re-reads the committed record and either
- *    replays matching payload results or returns `409 Conflict` / `403 Forbidden`.
+ * Executes a write command with sanitized idempotency inside a single synchronous
+ * `BEGIN IMMEDIATE` transaction — eliminating race conditions and retry loops.
  */
-export async function executeIdempotentCommand<TResult>(
+export function executeIdempotentCommand<TResult>(
   options: ExecuteIdempotentCommandOptions<TResult>,
-): Promise<IdempotentCommandResult<TResult>> {
+): IdempotentCommandResult<TResult> {
   const {
     db,
     clock,
@@ -186,106 +152,74 @@ export async function executeIdempotentCommand<TResult>(
     importBatchId = null,
   } = options;
 
-  await options.verifyAccess();
-
-  const requestHash = await computeRequestHash(canonicalPayload);
+  const requestHash = computeRequestHashSync(canonicalPayload);
   const nowMs = clock.nowMs();
   const nowIso = clock.nowIso();
 
-  const existing = await db
-    .prepare(
+  return db.tx(() => {
+    options.verifyAccess();
+
+    const existing = db.get<IdempotencyRow>(
       `SELECT actor_user_id, credential_namespace, request_hash, resource_id, response_json, expires_at
        FROM idempotency_records
        WHERE space_id = ? AND scope = ? AND idempotency_key = ?`,
-    )
-    .bind(spaceId, scope, idempotencyKey)
-    .first<IdempotencyRow>();
+      spaceId,
+      scope,
+      idempotencyKey,
+    );
 
-  if (existing && existing.expires_at > nowIso) {
-    return evaluateStoredRecord<TResult>(existing, actorUserId, credentialNamespace, requestHash);
-  }
+    if (existing && existing.expires_at > nowIso) {
+      return evaluateStoredRecord<TResult>(existing, actorUserId, credentialNamespace, requestHash);
+    }
 
-  // A lost create response must never open another batch, even after rollback.
-  const expiresAt = scope === "import_batch_draft" ? "9999-12-31T23:59:59.999Z"
-    : new Date(nowMs + IDEMPOTENCY_TTL_MS).toISOString();
+    if (existing) {
+      db.run(
+        `DELETE FROM idempotency_records
+         WHERE space_id = ? AND scope = ? AND idempotency_key = ? AND expires_at <= ?`,
+        spaceId,
+        scope,
+        idempotencyKey,
+        nowIso,
+      );
+    }
 
-  const pruneExpiredIdempotencyStatement = db
-    .prepare(
+    db.run(
       `DELETE FROM idempotency_records
        WHERE rowid IN (
          SELECT rowid FROM idempotency_records WHERE expires_at <= ? ORDER BY expires_at LIMIT 32
        )`,
-    )
-    .bind(nowIso);
+      nowIso,
+    );
 
-  const deleteOwnExpiredStatement = existing
-    ? db
-        .prepare(
-          `DELETE FROM idempotency_records
-           WHERE space_id = ? AND scope = ? AND idempotency_key = ? AND expires_at <= ?`,
-        )
-        .bind(spaceId, scope, idempotencyKey, nowIso)
-    : null;
+    const { resourceId, result } = options.run();
+    const serializedResponse = serializeSanitizedIdempotencyResponse(result);
+    const expiresAt =
+      scope === "import_batch_draft"
+        ? "9999-12-31T23:59:59.999Z"
+        : new Date(nowMs + IDEMPOTENCY_TTL_MS).toISOString();
 
-  const insertIdempotencyStatement = (resourceId: string, sanitizedResult: TResult): D1PreparedStatement => {
-    const serializedResponse = serializeSanitizedIdempotencyResponse(sanitizedResult);
-    return db
-      .prepare(
-        `INSERT INTO idempotency_records (
-           space_id, scope, idempotency_key, actor_user_id, credential_namespace,
-           request_hash, status, resource_id, response_json, import_batch_id, created_at, expires_at
-         ) VALUES (?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?, ?)`,
-      )
-      .bind(
-        spaceId,
-        scope,
-        idempotencyKey,
-        actorUserId,
-        credentialNamespace,
-        requestHash,
-        resourceId,
-        serializedResponse,
-        importBatchId,
-        nowIso,
-        expiresAt,
-      );
-  };
+    db.run(
+      `INSERT INTO idempotency_records (
+         space_id, scope, idempotency_key, actor_user_id, credential_namespace,
+         request_hash, status, resource_id, response_json, import_batch_id, created_at, expires_at
+       ) VALUES (?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?, ?)`,
+      spaceId,
+      scope,
+      idempotencyKey,
+      actorUserId,
+      credentialNamespace,
+      requestHash,
+      resourceId,
+      serializedResponse,
+      importBatchId,
+      nowIso,
+      expiresAt,
+    );
 
-  const commit = await options.prepareCommit({
-    insertIdempotencyStatement,
-    pruneExpiredIdempotencyStatement,
-  });
-
-  const batchStatements = deleteOwnExpiredStatement
-    ? [deleteOwnExpiredStatement, ...commit.statements]
-    : commit.statements;
-
-  try {
-    await guardedBatch(db, batchStatements, commit.guardFailure);
     return {
       replayed: false,
-      resourceId: commit.resourceId,
-      result: commit.result,
+      resourceId,
+      result,
     };
-  } catch (error) {
-    if (!isIdempotencyUniqueError(error)) {
-      throw error;
-    }
-
-    // First-time concurrent collision: re-read the committed record and verify actor, namespace, and payload digest.
-    const committed = await db
-      .prepare(
-        `SELECT actor_user_id, credential_namespace, request_hash, resource_id, response_json, expires_at
-         FROM idempotency_records
-         WHERE space_id = ? AND scope = ? AND idempotency_key = ?`,
-      )
-      .bind(spaceId, scope, idempotencyKey)
-      .first<IdempotencyRow>();
-
-    if (!committed || committed.expires_at <= nowIso) {
-      throw new AuthError(409, "idempotency_conflict");
-    }
-
-    return evaluateStoredRecord<TResult>(committed, actorUserId, credentialNamespace, requestHash);
-  }
+  });
 }

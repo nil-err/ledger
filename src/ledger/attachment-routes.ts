@@ -1,10 +1,8 @@
 import type { Hono } from "hono";
 import { randomToken } from "../auth/crypto";
-import { AuthError, Identity, LIVE_WEB_SESSION, type WebSession } from "../auth/identity";
+import { assertLiveWebSession, AuthError, Identity, type WebSession } from "../auth/identity";
+import { assertPatActive } from "../auth/pat";
 import { patOnlyMiddleware } from "../auth/pat-middleware";
-import {
-  patWriteGuard,
-} from "../auth/pat";
 import {
   readWebSession,
   verifyRequestOrigin,
@@ -12,26 +10,17 @@ import {
   type WebEnv,
 } from "../auth/routes";
 import type { AppDeps } from "../env";
-import { batchGuardStatement } from "../platform/d1";
-import {
-  resolveR2OriginFromEnv,
-  tryCreateR2ObjectStorageFromEnv,
-  type ObjectStoragePort,
-} from "../platform/object-storage";
+import { buildContentDisposition, type FileObjectStore } from "../platform/object-store";
 import {
   ALLOWED_ATTACHMENT_MIMES,
-  claimTicketAndPresign,
-  confirmUpload,
   deleteAttachment,
   inspectUploadTicket,
   listAttachments,
-  listDeadLetterGcJobs,
   MAX_ATTACHMENT_SIZE_BYTES,
+  parseAttachmentTarget,
   parseQuotaOverrideBytes,
-  requestDirectPresignedUpload,
-  requestPresignedDownload,
-  retryDeadLetterGcJobs,
-  runFileGc,
+  readAttachmentContent,
+  uploadAttachment,
 } from "./attachments";
 import type { ActorContext } from "./dictionaries";
 
@@ -56,47 +45,55 @@ async function parseJsonObject(c: WebContext): Promise<Record<string, unknown>> 
   return body as Record<string, unknown>;
 }
 
-async function parseOptionalJsonObject(c: WebContext): Promise<Record<string, unknown>> {
-  const raw = await c.req.text();
-  if (!raw.trim()) return {};
-  if (c.req.header("Content-Type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
-    throw new AuthError(400, "invalid_json");
-  }
-  let body: unknown;
-  try {
-    body = JSON.parse(raw);
-  } catch {
-    throw new AuthError(400, "invalid_json");
-  }
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
-    throw new AuthError(400, "invalid_json");
-  }
-  return body as Record<string, unknown>;
-}
-
 function parseDispositionQuery(value: string | undefined): "attachment" | "inline" {
   if (value === undefined || value === "" || value === "attachment") return "attachment";
   if (value === "inline") return "inline";
   throw new AuthError(400, "invalid_arguments");
 }
 
-function parseOptionalPositiveInt(value: unknown, errorCode: string): number | undefined {
-  if (value === undefined) return undefined;
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
-    throw new AuthError(400, errorCode);
-  }
-  return value;
+function inferMimeFromFilename(filename: string, rawType: string): string {
+  const clean = rawType.split(";")[0]?.trim().toLowerCase() ?? "";
+  if ((ALLOWED_ATTACHMENT_MIMES as readonly string[]).includes(clean)) return clean;
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".pdf")) return "application/pdf";
+  if (lower.endsWith(".heic")) return "image/heic";
+  if (lower.endsWith(".heif")) return "image/heif";
+  return clean;
 }
 
-function assertConfirmBodyHasNoTargetOverrides(body: Record<string, unknown>): void {
-  const keys = Object.keys(body);
-  if (keys.length > 0) {
-    throw new AuthError(400, "invalid_arguments");
+async function readMultipartUpload(c: WebContext): Promise<{
+  file: File;
+  bytes: Uint8Array;
+  filename: string;
+  mimeType: string;
+  fields: Record<string, string>;
+}> {
+  const ct = c.req.header("Content-Type") ?? "";
+  if (!ct.toLowerCase().startsWith("multipart/form-data")) {
+    throw new AuthError(415, "unsupported_media_type");
   }
+  const form = await c.req.formData().catch(() => null);
+  if (!form) throw new AuthError(400, "invalid_arguments");
+
+  const fileEntry = form.get("file");
+  if (!(fileEntry instanceof File)) {
+    throw new AuthError(400, "invalid_file_size");
+  }
+  const fields: Record<string, string> = {};
+  for (const [key, value] of form.entries()) {
+    if (typeof value === "string") fields[key] = value;
+  }
+
+  const filename = (fields.filename || fileEntry.name || "").trim();
+  const mimeType = inferMimeFromFilename(filename, fields.mime_type || fileEntry.type);
+  const bytes = new Uint8Array(await fileEntry.arrayBuffer());
+  return { file: fileEntry, bytes, filename, mimeType, fields };
 }
 
 function renderUploadPage(c: WebContext, session: WebSession | null): Response {
-  const r2Origin = resolveR2OriginFromEnv(c.env);
   if (!session) {
     c.header(
       "Content-Security-Policy",
@@ -117,10 +114,9 @@ function renderUploadPage(c: WebContext, session: WebSession | null): Response {
   }
 
   const nonce = randomToken();
-  const connectSrc = r2Origin ? `'self' ${r2Origin}` : `'self'`;
   c.header(
     "Content-Security-Policy",
-    `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src ${connectSrc}; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+    `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
   );
 
   const acceptList = ALLOWED_ATTACHMENT_MIMES.join(",");
@@ -137,12 +133,12 @@ function renderUploadPage(c: WebContext, session: WebSession | null): Response {
         button:disabled{opacity:.6;cursor:wait}.err{color:#9a2428}.ok{color:#137333}
       </style>
     </head><body><main>
-      <h1>Ledger 附件直传</h1>
+      <h1>Ledger 附件上传</h1>
       <p class="muted">当前账号：${escapeHtml(session.user.display_name)} · 支持 JPEG / PNG / WebP / HEIC / HEIF / PDF（单文件 ≤ 20 MiB）</p>
       <div id="target-meta" class="meta" hidden></div>
       <form id="upload-form" hidden>
         <input id="file-input" type="file" accept="${acceptList}" required>
-        <button id="upload-btn" type="submit">开始直传并确认</button>
+        <button id="upload-btn" type="submit">上传附件</button>
       </form>
       <p id="status" role="status"></p>
       <p><a href="/" rel="noopener noreferrer">返回 Ledger 看板</a></p>
@@ -161,23 +157,10 @@ function renderUploadPage(c: WebContext, session: WebSession | null): Response {
         const btnEl = document.getElementById("upload-btn");
         const csrf = ${JSON.stringify(session.csrfToken)};
         const maxSize = ${MAX_ATTACHMENT_SIZE_BYTES};
-        const allowed = new Set(${JSON.stringify(ALLOWED_ATTACHMENT_MIMES)});
 
         function setStatus(text, cls) {
           statusEl.textContent = text;
           statusEl.className = cls || "";
-        }
-
-        function inferMime(file) {
-          if (file.type && allowed.has(file.type.toLowerCase())) return file.type.toLowerCase();
-          const name = (file.name || "").toLowerCase();
-          if (name.endsWith(".jpg") || name.endsWith(".jpeg")) return "image/jpeg";
-          if (name.endsWith(".png")) return "image/png";
-          if (name.endsWith(".webp")) return "image/webp";
-          if (name.endsWith(".pdf")) return "application/pdf";
-          if (name.endsWith(".heic")) return "image/heic";
-          if (name.endsWith(".heif")) return "image/heif";
-          return (file.type || "").toLowerCase();
         }
 
         if (!ticket) {
@@ -205,7 +188,7 @@ function renderUploadPage(c: WebContext, session: WebSession | null): Response {
           metaEl.replaceChildren(line1, line2);
           metaEl.hidden = false;
           formEl.hidden = false;
-          setStatus("请选择要上传的票据原图或 PDF 文件。");
+          setStatus("请选择要上传的小票或发票文件。");
         } catch {
           setStatus("上传票据无效、已过期或不属于当前登录账号。", "err");
           return;
@@ -219,54 +202,23 @@ function renderUploadPage(c: WebContext, session: WebSession | null): Response {
             setStatus("文件大小必须在 1 字节至 20 MiB 之间。", "err");
             return;
           }
-          const mimeType = inferMime(file);
-          if (!allowed.has(mimeType)) {
-            setStatus("仅支持 JPEG、PNG、WebP、HEIC/HEIF 与 PDF 文件。", "err");
-            return;
-          }
           btnEl.disabled = true;
           try {
-            setStatus("正在申请直传凭证…");
-            const presignRes = await fetch("/api/web/files/presign-by-ticket", {
+            setStatus("正在上传并校验文件…");
+            const data = new FormData();
+            data.append("ticket", ticket);
+            data.append("file", file, file.name);
+            const res = await fetch("/api/web/files/upload-by-ticket", {
               method: "POST",
-              headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, Accept: "application/json" },
-              body: JSON.stringify({
-                ticket,
-                filename: file.name,
-                mime_type: mimeType,
-                size_bytes: file.size,
-              }),
+              headers: { "X-CSRF-Token": csrf, Accept: "application/json" },
+              body: data,
             });
-            if (!presignRes.ok) {
-              const err = await presignRes.json().catch(() => ({}));
-              throw new Error(err.error || "presign_failed");
-            }
-            const presigned = await presignRes.json();
-            setStatus("正在直传至对象存储…");
-            const putRes = await fetch(presigned.upload.url, {
-              method: "PUT",
-              headers: {
-                "Content-Type": presigned.upload.headers["Content-Type"],
-                "If-None-Match": presigned.upload.headers["If-None-Match"] || "*",
-              },
-              body: file,
-              referrerPolicy: "no-referrer",
-            });
-            if (!putRes.ok) {
-              throw new Error("storage_put_failed");
-            }
-            setStatus("正在校验文件内容并定稿…");
-            const confirmRes = await fetch("/api/web/files/" + encodeURIComponent(presigned.file.id) + "/confirm", {
-              method: "POST",
-              headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, Accept: "application/json" },
-              body: "{}",
-            });
-            if (!confirmRes.ok) {
-              const err = await confirmRes.json().catch(() => ({}));
-              throw new Error(err.error || "confirm_failed");
+            if (!res.ok) {
+              const err = await res.json().catch(() => ({}));
+              throw new Error(err.error || "upload_failed");
             }
             formEl.hidden = true;
-            setStatus("附件上传并定稿成功，已自动关联至目标记录。", "ok");
+            setStatus("附件上传成功，已自动关联至目标记录。", "ok");
           } catch (error) {
             setStatus("上传失败（" + (error instanceof Error ? error.message : "unknown") + "），请重试。", "err");
             btnEl.disabled = false;
@@ -278,15 +230,35 @@ function renderUploadPage(c: WebContext, session: WebSession | null): Response {
   );
 }
 
+function sendAttachmentResponse(
+  bytes: Uint8Array,
+  mimeType: string,
+  filename: string,
+  disposition: "attachment" | "inline",
+  sha256: string,
+): Response {
+  return new Response(Uint8Array.from(bytes), {
+    status: 200,
+    headers: {
+      "Content-Type": mimeType,
+      "Content-Disposition": buildContentDisposition(disposition, filename),
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+      "X-Content-Type-Options": "nosniff",
+      "Cross-Origin-Resource-Policy": "same-origin",
+      "Cache-Control": "private, no-store",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-SHA256": sha256,
+    },
+  });
+}
+
 export function registerAttachmentRoutes(app: Hono<WebEnv>, deps: AppDeps): void {
   const { clock } = deps;
 
-  const requireObjectStorage = (c: WebContext): ObjectStoragePort => {
-    const storage = deps.objectStorage ?? tryCreateR2ObjectStorageFromEnv(c.env, clock);
-    if (!storage) {
-      throw new AuthError(503, "storage_not_configured");
-    }
-    return storage;
+  const requireObjectStore = (c: WebContext): FileObjectStore => {
+    const store = deps.objects ?? c.env.OBJECTS;
+    if (!store) throw new AuthError(503, "storage_not_configured");
+    return store;
   };
 
   const quotaOptions = (c: WebContext) => ({
@@ -300,22 +272,8 @@ export function registerAttachmentRoutes(app: Hono<WebEnv>, deps: AppDeps): void
       clock,
       userId: session.user.id,
       credentialNamespace: "web",
-      credentialGuard: () =>
-        batchGuardStatement(
-          c.env.DB,
-          `EXISTS (SELECT 1 ${LIVE_WEB_SESSION} AND ws.id = ? AND u.id = ?)`,
-          [clock.nowIso(), session.id, session.user.id],
-        ),
+      assertCredential: () => assertLiveWebSession(c.env.DB, clock, session.id, session.user.id),
     };
-  };
-
-  const adminSessionGuard = (c: WebContext): D1PreparedStatement => {
-    const session = c.get("session");
-    return batchGuardStatement(
-      c.env.DB,
-      `EXISTS (SELECT 1 ${LIVE_WEB_SESSION} AND ws.id = ? AND u.id = ? AND u.is_admin = 1)`,
-      [clock.nowIso(), session.id, session.user.id],
-    );
   };
 
   const patActorOf = (c: WebContext): ActorContext => {
@@ -326,8 +284,7 @@ export function registerAttachmentRoutes(app: Hono<WebEnv>, deps: AppDeps): void
       clock,
       userId: principal.userId,
       credentialNamespace: "pat",
-      credentialGuard: () =>
-        patWriteGuard(c.env.DB, principal.credentialId, principal.userId, clock.nowIso()),
+      assertCredential: () => assertPatActive(c.env.DB, principal.credentialId, principal.userId, clock.nowIso()),
     };
   };
 
@@ -338,12 +295,12 @@ export function registerAttachmentRoutes(app: Hono<WebEnv>, deps: AppDeps): void
     await next();
   });
 
-  app.get("/upload", async (c) => {
+  app.get("/upload", (c) => {
     verifyRequestOrigin(c);
     if (c.req.header("Authorization")) {
       throw new AuthError(403, "credential_not_allowed");
     }
-    const session = await readWebSession(c, new Identity(c.env.DB, clock));
+    const session = readWebSession(c, new Identity(c.env.DB, clock));
     return renderUploadPage(c, session);
   });
 
@@ -352,8 +309,7 @@ export function registerAttachmentRoutes(app: Hono<WebEnv>, deps: AppDeps): void
     return c.json({ error: "method_not_allowed" }, 405);
   });
 
-  // --- Web Attachment API (/api/web/files/*) ---
-  // Auth + Origin + CSRF + Authorization-header rejection are already enforced by `/api/web/*` middleware.
+  // --- Web Attachment API (/api/web/files*) ---
   app.use("/api/web/files/*", async (c, next) => {
     c.header("Cache-Control", "no-store");
     c.header("Referrer-Policy", "no-referrer");
@@ -367,57 +323,40 @@ export function registerAttachmentRoutes(app: Hono<WebEnv>, deps: AppDeps): void
 
   app.post("/api/web/files/inspect-ticket", async (c) => {
     const body = await parseJsonObject(c);
-    return c.json(await inspectUploadTicket(webActorOf(c), body), 200);
+    return c.json(inspectUploadTicket(webActorOf(c), body), 200);
   });
 
-  app.post("/api/web/files/presign-by-ticket", async (c) => {
-    const body = await parseJsonObject(c);
-    const result = await claimTicketAndPresign(
+  app.post("/api/web/files/upload-by-ticket", async (c) => {
+    const { bytes, filename, mimeType, fields } = await readMultipartUpload(c);
+    const result = uploadAttachment(
       webActorOf(c),
-      requireObjectStorage(c),
-      body,
-      quotaOptions(c),
-    );
-    return c.json(result, result.reused ? 200 : 201);
-  });
-
-  app.post("/api/web/files/presign", async (c) => {
-    const body = await parseJsonObject(c);
-    const result = await requestDirectPresignedUpload(
-      webActorOf(c),
-      requireObjectStorage(c),
-      "web_ticket",
-      body,
+      requireObjectStore(c),
+      { ticket: fields.ticket ?? "", filename, mimeType, bytes },
       quotaOptions(c),
     );
     return c.json(result, 201);
   });
 
-  app.post("/api/web/files/:fileId/confirm", async (c) => {
-    const body = await parseOptionalJsonObject(c);
-    assertConfirmBodyHasNoTargetOverrides(body);
-    const result = await confirmUpload(
+  app.post("/api/web/files", async (c) => {
+    const { bytes, filename, mimeType, fields } = await readMultipartUpload(c);
+    const target = parseAttachmentTarget(fields);
+    const result = uploadAttachment(
       webActorOf(c),
-      requireObjectStorage(c),
-      c.req.param("fileId"),
-      "web_ticket",
+      requireObjectStore(c),
+      {
+        ...(fields.space_id !== undefined ? { spaceId: fields.space_id } : {}),
+        target,
+        filename,
+        mimeType,
+        bytes,
+      },
+      quotaOptions(c),
     );
-    return c.json(result, 200);
+    return c.json(result, 201);
   });
 
-  app.get("/api/web/files/:fileId/download-url", async (c) => {
-    const disposition = parseDispositionQuery(c.req.query("disposition"));
-    const result = await requestPresignedDownload(
-      webActorOf(c),
-      requireObjectStorage(c),
-      c.req.param("fileId"),
-      { disposition },
-    );
-    return c.json(result, 200);
-  });
-
-  app.get("/api/web/files", async (c) => {
-    const result = await listAttachments(webActorOf(c), {
+  app.get("/api/web/files", (c) => {
+    const result = listAttachments(webActorOf(c), {
       ...(c.req.query("space_id") !== undefined ? { space_id: c.req.query("space_id") } : {}),
       target_type: c.req.query("target_type"),
       target_id: c.req.query("target_id"),
@@ -425,53 +364,42 @@ export function registerAttachmentRoutes(app: Hono<WebEnv>, deps: AppDeps): void
     return c.json(result, 200);
   });
 
-  app.delete("/api/web/files/:fileId", async (c) => {
-    const result = await deleteAttachment(webActorOf(c), c.req.param("fileId"));
+  app.get("/api/web/files/:fileId/content", (c) => {
+    const disposition = parseDispositionQuery(c.req.query("disposition"));
+    const { file, bytes } = readAttachmentContent(webActorOf(c), requireObjectStore(c), c.req.param("fileId"));
+    return sendAttachmentResponse(bytes, file.mime_type, file.filename, disposition, file.sha256);
+  });
+
+  app.delete("/api/web/files/:fileId", (c) => {
+    const result = deleteAttachment(webActorOf(c), requireObjectStore(c), c.req.param("fileId"));
     return c.json(result, 200);
   });
 
-  // --- Path B PAT-Only Attachment API (/api/files/*) ---
+  // --- Path B PAT-Only Attachment API (/api/files*) ---
   const patFileAuthMiddleware = patOnlyMiddleware(clock);
   app.use("/api/files", patFileAuthMiddleware);
   app.use("/api/files/*", patFileAuthMiddleware);
 
-  app.post("/api/files/presign", async (c) => {
-    const body = await parseJsonObject(c);
-    const result = await requestDirectPresignedUpload(
+  app.post("/api/files", async (c) => {
+    const { bytes, filename, mimeType, fields } = await readMultipartUpload(c);
+    const target = parseAttachmentTarget(fields);
+    const result = uploadAttachment(
       patActorOf(c),
-      requireObjectStorage(c),
-      "pat_direct",
-      body,
+      requireObjectStore(c),
+      {
+        ...(fields.space_id !== undefined ? { spaceId: fields.space_id } : {}),
+        target,
+        filename,
+        mimeType,
+        bytes,
+      },
       quotaOptions(c),
     );
     return c.json(result, 201);
   });
 
-  app.post("/api/files/:fileId/confirm", async (c) => {
-    const body = await parseOptionalJsonObject(c);
-    assertConfirmBodyHasNoTargetOverrides(body);
-    const result = await confirmUpload(
-      patActorOf(c),
-      requireObjectStorage(c),
-      c.req.param("fileId"),
-      "pat_direct",
-    );
-    return c.json(result, 200);
-  });
-
-  app.get("/api/files/:fileId/download-url", async (c) => {
-    const disposition = parseDispositionQuery(c.req.query("disposition"));
-    const result = await requestPresignedDownload(
-      patActorOf(c),
-      requireObjectStorage(c),
-      c.req.param("fileId"),
-      { disposition },
-    );
-    return c.json(result, 200);
-  });
-
-  app.get("/api/files", async (c) => {
-    const result = await listAttachments(patActorOf(c), {
+  app.get("/api/files", (c) => {
+    const result = listAttachments(patActorOf(c), {
       ...(c.req.query("space_id") !== undefined ? { space_id: c.req.query("space_id") } : {}),
       target_type: c.req.query("target_type"),
       target_id: c.req.query("target_id"),
@@ -479,40 +407,14 @@ export function registerAttachmentRoutes(app: Hono<WebEnv>, deps: AppDeps): void
     return c.json(result, 200);
   });
 
-  app.delete("/api/files/:fileId", async (c) => {
-    const result = await deleteAttachment(patActorOf(c), c.req.param("fileId"));
-    return c.json(result, 200);
+  app.get("/api/files/:fileId/content", (c) => {
+    const disposition = parseDispositionQuery(c.req.query("disposition"));
+    const { file, bytes } = readAttachmentContent(patActorOf(c), requireObjectStore(c), c.req.param("fileId"));
+    return sendAttachmentResponse(bytes, file.mime_type, file.filename, disposition, file.sha256);
   });
 
-  // --- Admin File GC Operations (/api/admin/file-gc/*) ---
-  // Protected by `/api/admin/*` middleware (Web Session + is_admin = 1 + Same-Origin + CSRF).
-  app.get("/api/admin/file-gc/dead-letter", async (c) => {
-    const rawLimit = c.req.query("limit");
-    const limit =
-      rawLimit !== undefined && /^\d+$/.test(rawLimit) ? Number(rawLimit) : 100;
-    return c.json(await listDeadLetterGcJobs(c.env.DB, limit), 200);
-  });
-
-  app.post("/api/admin/file-gc/retry", async (c) => {
-    const body = await parseOptionalJsonObject(c);
-    const result = await retryDeadLetterGcJobs(
-      c.env.DB,
-      clock,
-      adminSessionGuard(c),
-      body,
-    );
-    return c.json(result, 200);
-  });
-
-  app.post("/api/admin/file-gc/run", async (c) => {
-    const body = await parseOptionalJsonObject(c);
-    const batchLimit = parseOptionalPositiveInt(body.batch_limit, "invalid_limit");
-    const result = await runFileGc(
-      c.env.DB,
-      clock,
-      requireObjectStorage(c),
-      batchLimit !== undefined ? { batchLimit } : {},
-    );
+  app.delete("/api/files/:fileId", (c) => {
+    const result = deleteAttachment(patActorOf(c), requireObjectStore(c), c.req.param("fileId"));
     return c.json(result, 200);
   });
 }

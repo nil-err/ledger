@@ -62,8 +62,9 @@ export function requestHash(value: unknown) {
 
 export function draft(statement: Statement, origin: string, space: string, resume?: string) {
   const destination = target(origin, space);
-  if (!statement.rows.length || statement.review.some(row => row.held))
-    throw new ImportError("请先核对未确定的交易方向或流转账户");
+  if (!statement.rows.length) {
+    throw new ImportError("账单为空，无法生成导入草稿");
+  }
   if (!statement.source || statement.rows.some(row => row.source_account_id !== statement.source))
     throw new ImportError("请在映射中明确来源账户 source_account_id");
   const bodies = chunks(statement.rows);
@@ -84,11 +85,12 @@ export function localPreview(statement: Statement, origin?: string, space?: stri
   const destination = origin === undefined && space === undefined && resume === undefined
     ? undefined : target(origin ?? "", space ?? "");
   const held = statement.review.filter(r => r.held).length;
-  const plan = destination && !held && statement.source && statement.rows.length ? draft(statement, destination.origin, destination.space, resume) : undefined;
+  const plan = destination && statement.source && statement.rows.length ? draft(statement, destination.origin, destination.space, resume) : undefined;
   const counts = Object.fromEntries(Object.entries(Object.groupBy(statement.rows, row => row.direction))
     .map(([key, rows]) => [key, rows!.length]));
   return { platform: statement.platform, period: statement.period, destination, resume,
-    total: statement.rows.length + held, held, counts, channel_mapped: !!statement.channel, source_account_mapped: !!statement.source,
+    total: statement.rows.length, held, truncated_footer_lines: statement.truncated_footer_lines, counts,
+    channel_mapped: !!statement.channel, source_account_mapped: !!statement.source,
     split: statement.rows.filter(row => row.payment_legs && row.payment_legs.length > 1).length,
     promo_unsplit: statement.rows.filter(row => row.promo_unsplit).length,
     family_card: statement.rows.filter(row => row.settlement_role === "family_card").length,

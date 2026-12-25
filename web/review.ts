@@ -115,25 +115,21 @@ export interface ReviewQueueReimbursementItem {
   post_refund_base_cents: number;
   claimed_base_cents: number;
   reimbursed_base_cents: number;
+  returned_base_cents: number;
   over_reimbursed_base_cents: number;
-  unapplied_reserved_offset_base_cents: number;
-  available_over_reimbursed_base_cents: number;
-  other_non_draft_claimed_base_cents: number;
   max_claimable_base_cents: number;
 }
 
 export interface ReviewQueueReimbursement {
   reimbursement_id: string;
   title: string;
-  status: "draft" | "submitted" | "reimbursed" | "over_reimbursed" | "settled";
+  status: "draft" | "submitted" | "paid" | "cancelled";
   version: number;
   claimant_user_id: string;
   claimant_display_name: string;
   base_currency: string;
   claim_excess_flagged: boolean;
   over_reimbursed_base_cents: number;
-  unapplied_reserved_offset_base_cents: number;
-  available_over_reimbursed_base_cents: number;
   total_claimed_base_cents: number;
   total_reimbursed_base_cents: number;
   alert_kind: "draft_claim_excess" | "submitted_claim_excess" | "over_reimbursed";
@@ -254,9 +250,8 @@ const ACCOUNTING_TYPE_LABEL: Record<AccountingType, string> = {
 const REIMB_STATUS_LABEL: Record<ReviewQueueReimbursement["status"], string> = {
   draft: "草稿",
   submitted: "已提交",
-  reimbursed: "已打款",
-  over_reimbursed: "超额待冲抵",
-  settled: "已结清",
+  paid: "已打款",
+  cancelled: "已取消",
 };
 
 const CURRENCY_SYMBOL: Readonly<Record<string, string>> = {
@@ -1227,7 +1222,7 @@ export async function buildReviewPage(params: {
       ];
       if (reimb.over_reimbursed_base_cents > 0) {
         metaParts.push(
-          `超额 ${formatMoney(reimb.over_reimbursed_base_cents, reimb.base_currency)}（待登记 ${formatMoney(reimb.available_over_reimbursed_base_cents, reimb.base_currency)}）`,
+          `超额待退回 ${formatMoney(reimb.over_reimbursed_base_cents, reimb.base_currency)}`,
         );
       }
 

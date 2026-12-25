@@ -51,11 +51,14 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Preflight install check
+        run: node scripts/check-install.mjs
+
       - name: Typecheck
         run: pnpm typecheck
 
-      - name: Build
+      - name: Build (Web + Node 24 selfhost server)
         run: pnpm build
 
-      - name: Test (local D1, R2, statement parsers and API)
-        run: pnpm test
+      - name: Test (real node:sqlite, selfhost runtime, statement parsers, install guard)
+        run: pnpm test:unit && pnpm test:selfhost && pnpm test:imports && pnpm test:install

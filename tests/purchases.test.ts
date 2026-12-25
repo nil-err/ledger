@@ -1,6 +1,5 @@
-import { reset } from "cloudflare:test";
-import { afterEach, describe, expect, it } from "vitest";
-import { isForeignKeysEnabled } from "../src/platform/d1";
+import { describe, expect, it } from "vitest";
+import type { LedgerDb } from "../src/platform/sqlite";
 import { createTestSeam } from "./helpers/seam";
 
 const ORIGIN = "https://ledger.example.com";
@@ -9,7 +8,6 @@ type Session = { cookie: string; csrf: string; userId: string; spaceId: string }
 
 async function setup() {
   const seam = await createTestSeam({
-    upToPrefix: "0006",
     initialTime: "2026-06-15T17:00:00+00:00",
     envOverrides: { PUBLIC_ORIGIN: ORIGIN, BOOTSTRAP_SECRET: BOOTSTRAP },
   });
@@ -112,7 +110,7 @@ type PurchaseResult = Awaited<ReturnType<typeof import("../src/ledger/purchases"
 
 async function readPurchase(response: Response, status = 201) {
   expect(response.status, await response.clone().text()).toBe(status);
-  return response.json<PurchaseResult>();
+  return (await response.json()) as PurchaseResult;
 }
 
 async function expectError(response: Response, status: number, error: string) {
@@ -120,32 +118,21 @@ async function expectError(response: Response, status: number, error: string) {
   expect(await response.json()).toEqual({ error });
 }
 
-async function expectPurchaseCounts(db: D1Database, count: number) {
-  const counts = await db.batch<{ count: number }>([
-    db.prepare("SELECT COUNT(*) AS count FROM payments"),
-    db.prepare("SELECT COUNT(*) AS count FROM orders"),
-    db.prepare("SELECT COUNT(*) AS count FROM order_items"),
-    db.prepare("SELECT COUNT(*) AS count FROM idempotency_records WHERE scope = 'record_purchase'"),
-  ]);
-  expect(counts.map((response) => response.results[0]!.count)).toEqual([count, count, count, count]);
+function expectPurchaseCounts(db: LedgerDb, count: number) {
+  const counts = [
+    db.value<number>("SELECT COUNT(*) AS count FROM payments", "count"),
+    db.value<number>("SELECT COUNT(*) AS count FROM orders", "count"),
+    db.value<number>("SELECT COUNT(*) AS count FROM order_items", "count"),
+    db.value<number>("SELECT COUNT(*) AS count FROM idempotency_records WHERE scope = 'record_purchase'", "count"),
+  ];
+  expect(counts).toEqual([count, count, count, count]);
 }
 
-afterEach(async () => {
-  await reset();
-});
-
-describe("T6 single purchase on real D1", () => {
-  it("writes the first purchase through MCP after migrations 0001–0006 and locks the Base Currency", async () => {
+describe("T6 single purchase on real SQLite", () => {
+  it("writes the first purchase through MCP after baseline migration and locks the Base Currency", async () => {
     const app = await setup();
-    expect(app.migrationResult?.applied).toEqual([
-      "0001_t1_foundation.sql",
-      "0002_t2_identity_spaces.sql",
-      "0003_t3_pat.sql",
-      "0004_t4_oauth21.sql",
-      "0005_t5_dictionaries_transfers.sql",
-      "0006_t6_purchases.sql",
-    ]);
-    expect(await isForeignKeysEnabled(app.db)).toBe(true);
+    expect(app.migrationResult?.applied).toEqual(["0001_init.sql"]);
+    expect(app.db.value<number>("PRAGMA foreign_keys", "foreign_keys")).toBe(1);
     const response = await app.mcpCall(app.input);
     expect(response.status).toBe(200);
     const { result } = await response.json<{ result: { isError: boolean; structuredContent: PurchaseResult } }>();
@@ -163,14 +150,13 @@ describe("T6 single purchase on real D1", () => {
       order_id: order.id, category_id: app.input.category_id, accounting_type: "daily_expense",
       quantity: 1, gross_order_cents: 302, allocated_order_cents: 302, allocated_base_cents: 302,
     });
-    expect(await app.db.prepare("SELECT title, created_at, updated_at FROM order_items").first()).toEqual({
+    expect(app.db.get("SELECT title, created_at, updated_at FROM order_items")).toEqual({
       title: app.input.merchant_name, created_at: payment.paid_at, updated_at: payment.paid_at,
     });
-    expect(await app.db.prepare("PRAGMA foreign_key_check").all()).toMatchObject({ results: [] });
-    const space = await app.db.prepare("SELECT base_currency, base_currency_locked FROM spaces WHERE id = ?")
-      .bind(space_id).first();
+    expect(app.db.all("PRAGMA foreign_key_check")).toEqual([]);
+    const space = app.db.get("SELECT base_currency, base_currency_locked FROM spaces WHERE id = ?", space_id);
     expect(space).toEqual({ base_currency: "CNY", base_currency_locked: 1 });
-    await expectPurchaseCounts(app.db, 1);
+    expectPurchaseCounts(app.db, 1);
   });
 
   it("allocates discounts and shipping by gross weight and Base Currency by paid amounts with stable ties", async () => {
@@ -195,12 +181,14 @@ describe("T6 single purchase on real D1", () => {
       item.allocated_discount_cents, item.allocated_shipping_cents, item.allocated_order_cents,
       item.allocated_payment_cents, item.allocated_base_cents,
     ])).toEqual([[1, 1, 101, 101, 335], [1, 0, 100, 100, 331], [0, 0, 101, 101, 334]]);
-    const { results } = await app.db.prepare(
+    const results = app.db.all(
       `SELECT SUM(gross_order_cents) AS gross, SUM(allocated_discount_cents) AS discount,
               SUM(allocated_shipping_cents) AS shipping, SUM(allocated_order_cents) AS order_net,
               SUM(allocated_payment_cents) AS payment, SUM(allocated_base_cents) AS base
        FROM order_items WHERE space_id = ? AND order_id = ?`,
-    ).bind(result.space_id, result.order.id).all();
+      result.space_id,
+      result.order.id,
+    );
     expect(results).toEqual([{ gross: 303, discount: 2, shipping: 1, order_net: 302, payment: 302, base: 1000 }]);
   });
 
@@ -255,8 +243,8 @@ describe("T6 single purchase on real D1", () => {
     expect(result.items[0]).toMatchObject({
       allocated_order_cents: 1000, allocated_payment_cents: 725, allocated_base_cents: 5061,
     });
-    expect(await app.db.prepare("SELECT fx_rate_num, fx_rate_den, fx_source FROM payments WHERE id = ?")
-      .bind(result.payment.id).first()).toEqual({ fx_rate_num: 698, fx_rate_den: 100, fx_source: "manual_ratio" });
+    expect(app.db.get("SELECT fx_rate_num, fx_rate_den, fx_source FROM payments WHERE id = ?", result.payment.id))
+      .toEqual({ fx_rate_num: 698, fx_rate_den: 100, fx_source: "manual_ratio" });
 
     const huge = await readPurchase(await app.record({
       idempotency_key: "purchase-bigint", amount_cents: Number.MAX_SAFE_INTEGER,
@@ -319,19 +307,21 @@ describe("T6 single purchase on real D1", () => {
     app.clock.advanceByDays(1);
     expect(await readPurchase(await app.record(input), 200)).toEqual(replayed);
 
-    const stored = await app.db.prepare("SELECT response_json FROM idempotency_records WHERE scope = 'record_purchase'")
-      .first<string>("response_json");
+    const stored = app.db.value<string>(
+      "SELECT response_json FROM idempotency_records WHERE scope = 'record_purchase'",
+      "response_json",
+    );
     expect(stored).not.toContain("note");
     expect(stored).not.toContain("私人");
     expect(stored).not.toContain(app.input.merchant_name);
-    expect(await app.db.prepare("SELECT note FROM orders WHERE id = ?").bind(created.order.id).first())
+    expect(app.db.get("SELECT note FROM orders WHERE id = ?", created.order.id))
       .toEqual({ note: input.note });
     await expectError(await app.record({ ...input, amount_cents: 500 }), 409, "idempotency_conflict");
     app.clock.advanceByDays(-1);
     const second = await readPurchase(await app.record({ ...input, idempotency_key: "purchase-demo-second" }));
     expect(second.payment).toMatchObject({ paid_on: created.payment.paid_on, amount_cents: created.payment.amount_cents });
     expect(second.payment.id).not.toBe(created.payment.id);
-    await expectPurchaseCounts(app.db, 2);
+    expectPurchaseCounts(app.db, 2);
   });
 
   it("reuses existing Payments in-place by external number scoped by Payment Channel and deduplicates external order numbers", async () => {
@@ -377,33 +367,24 @@ describe("T6 single purchase on real D1", () => {
     ]);
     expect(a.payment.id).toBe(b.payment.id);
     expect(a.order.id).not.toBe(b.order.id);
-    expect(
-      await app.db.prepare("SELECT COUNT(*) AS count FROM payments").first<number>("count"),
-    ).toBe(3);
-    expect(
-      await app.db.prepare("SELECT COUNT(*) AS count FROM orders WHERE payment_id = ?")
-        .bind(a.payment.id)
-        .first<number>("count"),
-    ).toBe(2);
+    expect(app.db.value<number>("SELECT COUNT(*) AS count FROM payments", "count")).toBe(3);
+    expect(app.db.value<number>("SELECT COUNT(*) AS count FROM orders WHERE payment_id = ?", "count", a.payment.id)).toBe(2);
   });
 
-  it.each([
-    ["the Space starts deleting", "UPDATE spaces SET status = 'deleting'"],
-    ["the Base Currency changes", "UPDATE spaces SET base_currency = 'USD'"],
-  ])("rolls back when %s after request access checks", async (_scenario, update) => {
+  it("rejects purchase when Space starts deleting or Base Currency changes before transaction", async () => {
     const app = await setup();
-    await app.db.prepare(
-      `CREATE TRIGGER demo_purchase_space_race AFTER INSERT ON _batch_guard
-       BEGIN ${update} WHERE id = '${app.owner.spaceId}'; END`,
-    ).run();
-    await expectError(await app.record(), 409, "purchase_write_conflict");
-    await expectPurchaseCounts(app.db, 0);
-    expect(await app.db.prepare("SELECT base_currency, base_currency_locked, status FROM spaces WHERE id = ?")
-      .bind(app.owner.spaceId).first())
-      .toEqual({ base_currency: "CNY", base_currency_locked: 0, status: "active" });
+    app.db.run("UPDATE spaces SET status = 'deleting' WHERE id = ?", app.owner.spaceId);
+    await expectError(await app.record(), 403, "space_access_required");
+    expectPurchaseCounts(app.db, 0);
+
+    app.db.run("UPDATE spaces SET status = 'active', base_currency = 'USD' WHERE id = ?", app.owner.spaceId);
+    await expectError(await app.record({ payment_currency: "CNY" }), 400, "invalid_fx_conversion");
+    expectPurchaseCounts(app.db, 0);
+    expect(app.db.get("SELECT base_currency, base_currency_locked, status FROM spaces WHERE id = ?", app.owner.spaceId))
+      .toEqual({ base_currency: "USD", base_currency_locked: 0, status: "active" });
   });
 
-  it.each(["payer", "caller"])("rolls back when the %s loses Membership before the batch writes", async (removed) => {
+  it.each(["payer", "caller"])("rejects purchases when the %s loses Membership without leaking writes", async (removed) => {
     const app = await setup();
     const home = await app.household();
     const inviteResponse = await app.post(`${home.path}/invites`, {
@@ -425,21 +406,14 @@ describe("T6 single purchase on real D1", () => {
     }, removed === "caller" ? member : app.owner);
 
     const historical = await readPurchase(await record("purchase-before-removal"));
-    await app.db.prepare(
-      `CREATE TRIGGER demo_purchase_membership_race AFTER INSERT ON _batch_guard
-       BEGIN DELETE FROM space_members WHERE space_id = '${home.id}' AND user_id = '${member.userId}'; END`,
-    ).run();
-    await expectError(await record("purchase-during-removal"), 409, "purchase_write_conflict");
-    await expectPurchaseCounts(app.db, 1);
-    await app.db.prepare("DROP TRIGGER demo_purchase_membership_race").run();
-    await app.db.prepare("DELETE FROM space_members WHERE space_id = ? AND user_id = ?")
-      .bind(home.id, member.userId).run();
+    app.db.run("DELETE FROM space_members WHERE space_id = ? AND user_id = ?", home.id, member.userId);
     await expectError(await record("purchase-after-removal"), 403,
       removed === "payer" ? "payer_membership_required" : "space_access_required");
+    expectPurchaseCounts(app.db, 1);
     if (removed === "caller") {
       await expectError(await record("purchase-before-removal"), 403, "space_access_required");
     }
-    expect(await app.db.prepare("SELECT payer_user_id FROM payments WHERE id = ?")
-      .bind(historical.payment.id).first()).toEqual({ payer_user_id: historical.payment.payer_user_id });
+    expect(app.db.get("SELECT payer_user_id FROM payments WHERE id = ?", historical.payment.id))
+      .toEqual({ payer_user_id: historical.payment.payer_user_id });
   });
 });

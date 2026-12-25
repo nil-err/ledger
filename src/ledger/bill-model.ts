@@ -1,13 +1,9 @@
 import { AuthError } from "../auth/identity";
-import { batchGuardStatement } from "../platform/d1";
+import type { LedgerDb } from "../platform/sqlite";
 
 export const CATEGORY_DIRECTIONS = ["expense", "income"] as const;
 export const SETTLEMENT_ROLES = ["self", "family_card", "proxy_pay"] as const;
 export const DETAIL_STATUSES = ["detailed", "summary_only"] as const;
-
-export async function hasBillModel(db: D1Database): Promise<boolean> {
-  return (await db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'payment_legs'").first()) !== null;
-}
 
 export function readEnum<T extends string>(value: unknown, options: readonly T[], field: string): T {
   const match = options.find((option) => value === option);
@@ -30,8 +26,11 @@ export function assertKeys(input: Record<string, unknown>, allowed: readonly str
   if (Object.keys(input).some((key) => !allowed.includes(key))) throw new AuthError(400, "invalid_arguments");
 }
 
-export async function checkBillReferences(
-  db: D1Database,
+/**
+ * Synchronously validates bill model foreign references (intended to run inside `db.tx()`).
+ */
+export function assertBillReferences(
+  db: LedgerDb,
   spaceId: string,
   refs: {
     direction?: "expense" | "income";
@@ -42,31 +41,53 @@ export async function checkBillReferences(
     itemId?: string | null;
   },
   mode: "existing" | "active" = "existing",
-): Promise<D1PreparedStatement[]> {
+): void {
   const active = mode === "active" ? " AND ref.is_archived = 0" : "";
-  const itemSource = `order_items ref
-    JOIN orders o ON o.space_id = ref.space_id AND o.id = ref.order_id
-    JOIN payments p ON p.space_id = o.space_id AND p.id = o.payment_id`;
-  const posted = ` AND ref.reconcile_status != 'draft_import'
-    AND o.reconcile_status != 'draft_import' AND p.reconcile_status != 'draft_import'`;
-  const checks = [
-    [refs.categoryId, "categories ref", ` AND ref.direction = ?${active}`, [refs.direction], "invalid_category_id"],
-    [refs.beneficiaryId, "beneficiaries ref", "", [], "invalid_beneficiary_id"],
-    [refs.channelId, "accounts ref", ` AND ref.account_kind = 'payment_channel'${active}`, [], "invalid_channel_account_id"],
-    [refs.fundingId, "accounts ref", ` AND ref.account_kind = 'funding_account'${active}`, [], "invalid_funding_account_id"],
-    [refs.itemId, itemSource, posted, [], "invalid_order_item_id"],
-  ] as const;
-  const references = checks.flatMap(([id, source, condition, values, error]) => id ? [{
-    sql: `SELECT 1 FROM ${source} WHERE ref.space_id = ? AND ref.id = ?${condition}`,
-    bindings: [spaceId, id, ...values],
-    error,
-  }] : []);
-  await Promise.all(references.map(async ({ sql, bindings, error }) => {
-    if (!await db.prepare(sql).bind(...bindings).first()) throw new AuthError(400, error);
-  }));
-  if (mode !== "active" || references.length === 0) return [];
-
-  // Reuse the preflight predicates so archive or import transitions cannot race the write.
-  return [batchGuardStatement(db, references.map(({ sql }) => `EXISTS (${sql})`).join(" AND "),
-    references.flatMap(({ bindings }) => bindings))];
+  if (refs.categoryId) {
+    const ok = db.get(
+      `SELECT 1 FROM categories ref WHERE ref.space_id = ? AND ref.id = ? AND ref.direction = ?${active}`,
+      spaceId,
+      refs.categoryId,
+      refs.direction ?? "expense",
+    );
+    if (!ok) throw new AuthError(400, "invalid_category_id");
+  }
+  if (refs.beneficiaryId) {
+    const ok = db.get(
+      "SELECT 1 FROM beneficiaries ref WHERE ref.space_id = ? AND ref.id = ?",
+      spaceId,
+      refs.beneficiaryId,
+    );
+    if (!ok) throw new AuthError(400, "invalid_beneficiary_id");
+  }
+  if (refs.channelId) {
+    const ok = db.get(
+      `SELECT 1 FROM accounts ref WHERE ref.space_id = ? AND ref.id = ? AND ref.account_kind = 'payment_channel'${active}`,
+      spaceId,
+      refs.channelId,
+    );
+    if (!ok) throw new AuthError(400, "invalid_channel_account_id");
+  }
+  if (refs.fundingId) {
+    const ok = db.get(
+      `SELECT 1 FROM accounts ref WHERE ref.space_id = ? AND ref.id = ? AND ref.account_kind = 'funding_account'${active}`,
+      spaceId,
+      refs.fundingId,
+    );
+    if (!ok) throw new AuthError(400, "invalid_funding_account_id");
+  }
+  if (refs.itemId) {
+    const ok = db.get(
+      `SELECT 1 FROM order_items ref
+       JOIN orders o ON o.space_id = ref.space_id AND o.id = ref.order_id
+       JOIN payments p ON p.space_id = o.space_id AND p.id = o.payment_id
+       WHERE ref.space_id = ? AND ref.id = ?
+         AND ref.reconcile_status != 'draft_import'
+         AND o.reconcile_status != 'draft_import'
+         AND p.reconcile_status != 'draft_import'`,
+      spaceId,
+      refs.itemId,
+    );
+    if (!ok) throw new AuthError(400, "invalid_order_item_id");
+  }
 }

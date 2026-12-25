@@ -1,28 +1,36 @@
-const encoder = new TextEncoder();
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 
 export function base64Url(bytes: Uint8Array): string {
-  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64url");
 }
 
 export function decodeBase64Url(text: string): Uint8Array<ArrayBuffer> {
-  return Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+  const buf = Buffer.from(text, "base64url");
+  const copy = new Uint8Array(new ArrayBuffer(buf.byteLength));
+  copy.set(buf);
+  return copy;
 }
 
 export function randomToken(): string {
-  return base64Url(crypto.getRandomValues(new Uint8Array(32)));
+  return base64Url(randomBytes(32));
 }
 
-function digest(text: string): Promise<ArrayBuffer> {
-  return crypto.subtle.digest("SHA-256", encoder.encode(text));
+export function hashTokenSync(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("base64url");
 }
 
 export async function hashToken(text: string): Promise<string> {
-  return base64Url(new Uint8Array(await digest(text)));
+  return hashTokenSync(text);
+}
+
+export function secretsMatchSync(a: string, b: string): boolean {
+  const left = createHash("sha256").update(a, "utf8").digest();
+  const right = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(left, right);
 }
 
 export async function secretsMatch(a: string, b: string): Promise<boolean> {
-  const [left, right] = await Promise.all([digest(a), digest(b)]);
-  return crypto.subtle.timingSafeEqual(left, right);
+  return secretsMatchSync(a, b);
 }
 
 export const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
