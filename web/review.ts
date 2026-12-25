@@ -202,6 +202,7 @@ export interface ReviewUiDeps {
   api: LedgerApi;
   inform(text: string, isError?: boolean): void;
   month: string;
+  onMonthChange?: (month: string) => void;
   initialSection?: ReviewSection;
   onSectionChange?: (section: ReviewSection) => void;
   onOpenMonthly(month: string): Promise<void>;
@@ -384,6 +385,7 @@ export async function buildReviewPage(params: {
   const incomeCategories = categoryOptions(incomeCategoryTree);
   let history: History;
   let recentItems: SearchableExpenseItem[] = [];
+  let currentMonth = deps.month;
   const container = node("div", undefined, "review-page");
   const base = `/api/spaces/${selectedSpace.id}`;
 
@@ -1347,7 +1349,7 @@ export async function buildReviewPage(params: {
 
     if (all.total_count > 0 && activeSection !== "reimbursements") {
       const filterDetails = node("details", undefined, "panel filter-panel");
-      filterDetails.open = Boolean(deps.month);
+      filterDetails.open = Boolean(currentMonth);
       filterDetails.append(node("summary", "按账月 / 来源 / 关键词筛选"), filters);
       nodes.push(filterDetails);
     }
@@ -1432,14 +1434,25 @@ export async function buildReviewPage(params: {
       if (seq !== requestSeq) return;
       history = decisions;
       filtered = data;
-      filters = reviewFilters(data, (subset) => {
-        filtered = subset;
-        renderData(data, subset);
-      });
+      filters = reviewFilters(
+        data,
+        (subset) => {
+          filtered = subset;
+          renderData(data, subset);
+        },
+        {
+          onMonthChange: (nextMonth) => {
+            if (nextMonth !== currentMonth) {
+              currentMonth = nextMonth;
+              deps.onMonthChange?.(nextMonth);
+            }
+          },
+        },
+      );
       recentItems = candidates?.items ?? [];
       deps.onReviewCountChange(data.total_count);
-      if (deps.month) {
-        filters.querySelector<HTMLInputElement>("input[type=month]")!.value = deps.month;
+      if (currentMonth) {
+        filters.querySelector<HTMLInputElement>("input[type=month]")!.value = currentMonth;
         filters.dispatchEvent(new Event("submit", { cancelable: true }));
       } else {
         renderData(data);

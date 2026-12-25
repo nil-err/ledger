@@ -414,3 +414,242 @@ it("reconciles approved bank drafts and separately confirms monthly revisions", 
     rmSync(temp, { recursive: true, force: true });
   }
 }, 30000);
+
+it("supports foreign-currency (USD) bank CSV preview, chunk upload, and commit in both USD and CNY spaces", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "ledger-bank-fx-"));
+  const db = LedgerDb.open(":memory:");
+  const objects = new FileObjectStore(join(temp, "objects"));
+  try {
+    applyMigrations(db, loadMigrationsFromDir("migrations"));
+    const origin = "https://ledger.example.com";
+    const app = createApp();
+    const env: LedgerEnv = {
+      DB: db,
+      OBJECTS: objects,
+      PUBLIC_ORIGIN: origin,
+      BOOTSTRAP_INVITE_CODE: "synthetic-bootstrap-for-fx-local-testing",
+    };
+    const request = (url: string, init: RequestInit) => app.fetch(new Request(new URL(url, origin), init), env);
+    const send = async (url: Parameters<typeof fetch>[0], init?: RequestInit) => request(String(url), init!);
+    const headers = { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "same-origin" };
+
+    const start = await request("/api/auth/bootstrap", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        username: "demofx",
+        password: "synthetic-password-fx",
+        invite_code: env.BOOTSTRAP_INVITE_CODE,
+      }),
+    });
+    expect(start.ok, "bootstrap " + start.status).toBe(true);
+    const Cookie = start.headers.getSetCookie().find((v) => v.includes("ledger_session="))!.split(";")[0]!;
+    const me = await request("/api/web/me", { headers: { ...headers, Cookie } });
+    const session = { ...headers, Cookie, "X-CSRF-Token": ((await me.json()) as { csrf_token: string }).csrf_token };
+
+    async function post(path: string, body: object) {
+      const response = await request(path, { method: "POST", headers: session, body: JSON.stringify(body) });
+      expect(response.ok, path + " " + response.status).toBe(true);
+      return (await response.json()) as Record<string, any>;
+    }
+
+    // 1. Cross-base-currency: USD card + USD debit repayment in a CNY space (using fx_rate_num/den and base_amount)
+    const cnySpace = (await post("/api/spaces", { name: "CNY Space", base_currency: "CNY" })).id as string;
+    const cnyBase = "/api/spaces/" + cnySpace;
+    const usdCard = (
+      await post(cnyBase + "/accounts", {
+        account_kind: "funding_account",
+        funding_subtype: "credit_card",
+        name: "USD Visa",
+        currency: "USD",
+      })
+    ).account.id as string;
+    const usdChecking = (
+      await post(cnyBase + "/accounts", {
+        account_kind: "funding_account",
+        funding_subtype: "debit_card",
+        name: "USD Checking",
+        currency: "USD",
+      })
+    ).account.id as string;
+    const cnyCard = (
+      await post(cnyBase + "/accounts", {
+        account_kind: "funding_account",
+        funding_subtype: "credit_card",
+        name: "CNY Card",
+        currency: "CNY",
+      })
+    ).account.id as string;
+
+    const fxCsv = Buffer.from(
+      [
+        "day,account,out,in,event,ref,shared,peer,currency,base_amount",
+        "2026-03-01,UCard,25.00,,pay,U1,,,USD,180.00",
+        "2026-03-02,UCard,,10.00,repay,U2,REP1,UChk,USD,",
+        "2026-03-02,UChk,10.00,,repay,U3,REP1,UCard,USD,",
+      ].join("\n"),
+    );
+    const fxMap: Mapping = {
+      space_id: cnySpace,
+      source_platform: "us_bank",
+      month: "2026-03",
+      currency: "USD",
+      fx_rate_num: 720,
+      fx_rate_den: 100,
+      columns: {
+        date: "day",
+        account: "account",
+        debit: "out",
+        credit: "in",
+        event: "event",
+        reference: "ref",
+        shared: "shared",
+        peer: "peer",
+        currency: "currency",
+        base_amount: "base_amount",
+      },
+      accounts: {
+        UCard: {
+          source_account_id: "us_card_1",
+          funding_account_id: usdCard,
+          kind: "credit_card",
+          debit: "out",
+          opening_cents: 0,
+          closing_cents: 1500,
+        },
+        UChk: {
+          source_account_id: "us_chk_1",
+          funding_account_id: usdChecking,
+          kind: "deposit",
+          debit: "out",
+          opening_cents: 5000,
+          closing_cents: 4000,
+        },
+      },
+      events: { pay: "expense", repay: "credit_repayment" },
+    };
+
+    const fxPreview = uploadPreview(fxCsv, fxMap, origin);
+    expect(fxPreview.upload_confirmation).toBeTruthy();
+    expect(fxPreview.summary.currency).toBe("USD");
+    const fxToken = (
+      await post("/api/tokens", {
+        name: "usd-bank-upload",
+        scopes: ["imports:draft"],
+        space_id: cnySpace,
+        request_hash: fxPreview.request_hash,
+      })
+    ).token as string;
+    const fxBatch = await uploadBank(fxCsv, fxMap, origin, fxPreview.upload_confirmation!, fxToken, send);
+    expect(fxBatch.row_count).toBe(3);
+
+    const committedFx = await post(cnyBase + "/import-batches/" + fxBatch.id + "/commit", {});
+    expect(committedFx.status).toBe("committed");
+    expect(committedFx.conflict_count).toBe(0);
+
+    const payment = db.get<{ currency: string; amount_cents: number; base_amount_cents: number; fx_source: string }>(
+      "SELECT currency, amount_cents, base_amount_cents, fx_source FROM payments WHERE space_id = ?",
+      cnySpace,
+    );
+    expect(payment).toEqual({
+      currency: "USD",
+      amount_cents: 2500,
+      base_amount_cents: 18000,
+      fx_source: "actual_settlement",
+    });
+
+    const transfer = db.get<{ currency: string; amount_cents: number; base_amount_cents: number; fx_source: string }>(
+      "SELECT currency, amount_cents, base_amount_cents, fx_source FROM transfers WHERE space_id = ?",
+      cnySpace,
+    );
+    expect(transfer).toEqual({
+      currency: "USD",
+      amount_cents: 1000,
+      base_amount_cents: 7200,
+      fx_source: "manual_ratio",
+    });
+
+    // Reject USD CSV targeting a CNY card (400 invalid_bank_account)
+    const mismatchedMap: Mapping = {
+      space_id: cnySpace,
+      source_platform: "us_bank_bad",
+      month: "2026-03",
+      currency: "USD",
+      fx_rate_num: 720,
+      fx_rate_den: 100,
+      columns: { date: "day", account: "account", debit: "out", credit: "in", event: "event", reference: "ref" },
+      accounts: {
+        BadCard: {
+          source_account_id: "bad_card",
+          funding_account_id: cnyCard,
+          kind: "credit_card",
+          debit: "out",
+          opening_cents: 0,
+          closing_cents: 1000,
+        },
+      },
+      events: { pay: "expense" },
+    };
+    const badCsv = Buffer.from(["day,account,out,in,event,ref", "2026-03-05,BadCard,10.00,,pay,BAD1"].join("\n"));
+    const badPrev = uploadPreview(badCsv, mismatchedMap, origin);
+    const badToken = (
+      await post("/api/tokens", {
+        name: "bad-currency",
+        scopes: ["imports:draft"],
+        space_id: cnySpace,
+        request_hash: badPrev.request_hash,
+      })
+    ).token as string;
+    await expect(uploadBank(badCsv, mismatchedMap, origin, badPrev.upload_confirmation!, badToken, send)).rejects.toThrow(
+      /400/,
+    );
+
+    // 2. Same-currency non-CNY space (USD space + USD card, no FX fields needed)
+    const usdSpace = (await post("/api/spaces", { name: "USD Space", base_currency: "USD" })).id as string;
+    const usdBase = "/api/spaces/" + usdSpace;
+    const nativeUsdCard = (
+      await post(usdBase + "/accounts", {
+        account_kind: "funding_account",
+        funding_subtype: "credit_card",
+        name: "Native USD Card",
+        currency: "USD",
+      })
+    ).account.id as string;
+    const nativeCsv = Buffer.from(["day,account,out,in,event,ref", "2026-04-01,NCard,42.50,,pay,N1"].join("\n"));
+    const nativeMap: Mapping = {
+      space_id: usdSpace,
+      source_platform: "us_native",
+      month: "2026-04",
+      currency: "USD",
+      columns: { date: "day", account: "account", debit: "out", credit: "in", event: "event", reference: "ref" },
+      accounts: {
+        NCard: {
+          source_account_id: "native_card",
+          funding_account_id: nativeUsdCard,
+          kind: "credit_card",
+          debit: "out",
+          opening_cents: 0,
+          closing_cents: 4250,
+        },
+      },
+      events: { pay: "expense" },
+    };
+    const nativePrev = uploadPreview(nativeCsv, nativeMap, origin);
+    const nativeToken = (
+      await post("/api/tokens", {
+        name: "native-usd",
+        scopes: ["imports:draft"],
+        space_id: usdSpace,
+        request_hash: nativePrev.request_hash,
+      })
+    ).token as string;
+    const nativeBatch = await uploadBank(nativeCsv, nativeMap, origin, nativePrev.upload_confirmation!, nativeToken, send);
+    expect(nativeBatch.row_count).toBe(1);
+    const nativeCommitted = await post(usdBase + "/import-batches/" + nativeBatch.id + "/commit", {});
+    expect(nativeCommitted.status).toBe("committed");
+    expect(nativeCommitted.conflict_count).toBe(0);
+  } finally {
+    db.close();
+    rmSync(temp, { recursive: true, force: true });
+  }
+}, 30000);

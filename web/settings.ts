@@ -373,7 +373,7 @@ function passwordAndSessionsPanel(totpEnabled: boolean, deps: SettingsUiDeps) {
   panel.append(
     node(
       "p",
-      "修改密码后会立即使其他浏览器的登录会话与外部应用授权失效，当前浏览器自动保持登录。",
+      "修改密码后会立即注销其他设备的 Web 登录会话与 OAuth 授权（当前浏览器保持登录）；个人访问令牌（PAT）与 LifeLog 对账令牌不受影响，如需作废请在下方列表单独吊销。",
       "muted",
     ),
   );
@@ -405,24 +405,30 @@ function passwordAndSessionsPanel(totpEnabled: boolean, deps: SettingsUiDeps) {
     const res = await deps.api<{ ok: boolean; csrf_token: string }>("/api/web/password", "POST", payload);
     currentPw.value = newPw.value = confirmPw.value = code.value = "";
     deps.onPasswordChanged(res.csrf_token);
-    deps.inform("密码已修改，其他设备登录与外部授权已全部失效。");
+    deps.inform("密码已修改，其他设备的 Web 登录会话与 OAuth 授权已失效；PAT 与 LifeLog 对账令牌需在下方单独吊销。");
   });
 
   const revokeBox = node("div", undefined, "danger-zone");
   const revokeText = node("div");
   revokeText.append(
-    node("strong", "注销全部设备与授权"),
+    node("strong", "注销全部 Web 会话与 OAuth 授权"),
     node(
       "p",
-      "立即退出所有浏览器登录并吊销已授权的外部应用，当前设备也会退出并需要重新登录。",
+      "将立即注销所有设备的 Web 登录会话与 OAuth 授权（当前浏览器也会退出）；个人访问令牌（PAT）与 LifeLog 对账令牌不受影响，如需作废请在下方列表单独吊销。",
       "muted detail",
     ),
   );
   const revokeBtn = actionBtn(
-    "注销全部设备与授权",
+    "注销全部 Web 会话与 OAuth 授权",
     deps.inform,
     async () => {
-      if (!window.confirm("确认注销全部设备登录与外部应用授权？操作立即生效且当前浏览器将退出登录。")) return;
+      if (
+        !window.confirm(
+          "确认注销所有设备的 Web 登录会话与 OAuth 授权？当前浏览器将退出登录；个人访问令牌（PAT）与 LifeLog 对账令牌不受影响，如需作废请在下方列表单独吊销。",
+        )
+      ) {
+        return;
+      }
       await deps.api("/api/web/sessions/revoke-all", "POST", {});
       await deps.onSessionsRevoked();
     },

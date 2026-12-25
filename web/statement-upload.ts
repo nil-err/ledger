@@ -9,7 +9,11 @@ import { mapRecords, mapping, prepareFile, type Mapping } from "../statements/st
 import { field, formatBytes, node, textInput } from "./ui";
 import {
   extractWalletSavedMapping,
+  filterWalletFundingAccounts,
+  mergePersistedMapping,
+  parseDecimalRatio,
   pickLatestProfile,
+  resolveWalletProfileSelection,
   type PersistedWalletMapping,
   type SavedImportMappingProfile,
 } from "./ux-helpers";
@@ -334,16 +338,28 @@ export async function uploadPanel(params: {
   let accounts = [...initialAccounts];
   let savedProfiles = [...mappingRes.profiles];
 
-  const fundingSelects = new Set<HTMLSelectElement>();
+  const walletFundingSelects = new Set<HTMLSelectElement>();
+  const bankFundingSelects = new Set<HTMLSelectElement>();
   const channelSelects = new Set<HTMLSelectElement>();
 
   function syncNewAccountIntoSelects(created: AccountItem) {
     const label = `${created.name}（${created.currency}）`;
-    const targets = created.account_kind === "funding_account" ? fundingSelects : channelSelects;
-    for (const el of targets) {
-      if (![...el.options].some((o) => o.value === created.id)) {
-        el.add(new Option(label, created.id));
+    const addTo = (targets: Set<HTMLSelectElement>) => {
+      for (const el of targets) {
+        if (![...el.options].some((o) => o.value === created.id)) {
+          el.add(new Option(label, created.id));
+        }
       }
+    };
+    if (created.account_kind === "payment_channel") {
+      addTo(channelSelects);
+      return;
+    }
+    if (created.currency === "CNY") {
+      addTo(walletFundingSelects);
+    }
+    if (created.funding_subtype === "debit_card" || created.funding_subtype === "credit_card") {
+      addTo(bankFundingSelects);
     }
   }
 
@@ -492,7 +508,8 @@ export async function uploadPanel(params: {
   function reset() {
     invalidate();
     reviewFn = undefined;
-    fundingSelects.clear();
+    walletFundingSelects.clear();
+    bankFundingSelects.clear();
     channelSelects.clear();
     mappingFields.replaceChildren();
     previewBtn.hidden = true;
@@ -503,10 +520,16 @@ export async function uploadPanel(params: {
   reset();
 
   async function persistMappingProfile(profile: NonNullable<PreviewResult["persistProfile"]>, silent = false) {
+    const existing = savedProfiles.find(
+      (p) =>
+        p.source_platform === profile.source_platform &&
+        p.source_account_id === profile.source_account_id,
+    );
+    const mergedMapping = mergePersistedMapping(existing?.mapping, profile.mapping);
     const res = await api<{ profile: SavedImportMappingProfile }>(base + "/import-mappings", "PUT", {
       source_platform: profile.source_platform,
       source_account_id: profile.source_account_id,
-      mapping: profile.mapping,
+      mapping: mergedMapping,
     });
     savedProfiles = [
       res.profile,
@@ -526,11 +549,9 @@ export async function uploadPanel(params: {
   }
 
   function buildWalletFields(bill: Wallet): () => PreviewResult {
-    const funding = activeAccountOptions(accounts, "funding_account");
-    const activeFundingIds = new Set(funding.map((o) => o.value));
+    const cnyFunding = filterWalletFundingAccounts(accounts);
+    const funding = activeAccountOptions(cnyFunding, "funding_account");
     const channels = activeAccountOptions(accounts, "payment_channel");
-    const activeChannelIds = new Set(channels.map((o) => o.value));
-    const activeBeneficiaryIds = new Set(beneficiaries.filter((b) => !b.is_archived).map((b) => b.id));
 
     const platformProfiles = savedProfiles
       .filter((p) => p.source_platform === bill.platform)
@@ -546,6 +567,15 @@ export async function uploadPanel(params: {
       node("h4", `${wx ? "微信" : "支付宝"}账单 · ${bill.period.first} 至 ${bill.period.last}`),
     );
     mappingFields.append(sectionTitle);
+    if (cnyFunding.length === 0 && accounts.some((a) => !a.is_archived && a.account_kind === "funding_account")) {
+      mappingFields.append(
+        node(
+          "p",
+          "微信/支付宝账单仅支持人民币（CNY）资金账户；当前空间尚无 CNY 资金账户，可点击右上角「+ 新建账户」创建。",
+          "review-block-hint",
+        ),
+      );
+    }
 
     const savedBanner = node("p", "", "muted detail");
     const methods = new Map<string, HTMLSelectElement>();
@@ -564,36 +594,30 @@ export async function uploadPanel(params: {
 
       const applySaved = (aliasKey: string) => {
         const matched = platformProfiles.find((p) => p.source_account_id === aliasKey);
-        if (!matched) {
-          savedBanner.textContent = "";
-          return;
+        const activeFundingIds = new Set(filterWalletFundingAccounts(accounts).map((a) => a.id));
+        const activeChannelIds = new Set(
+          accounts.filter((a) => !a.is_archived && a.account_kind === "payment_channel").map((a) => a.id),
+        );
+        const activeBeneficiaryIds = new Set(beneficiaries.filter((b) => !b.is_archived).map((b) => b.id));
+        const snapshot = resolveWalletProfileSelection({
+          profile: matched,
+          methodKeys: [...methods.keys()],
+          beneficiaryKeys: [...beneficiarySelects.keys()],
+          activeFundingIds,
+          activeChannelIds,
+          activeBeneficiaryIds,
+        });
+        source.value = snapshot.source_account_id;
+        channel.value = snapshot.channel_account_id;
+        for (const [methodName, el] of methods) {
+          el.value = snapshot.accounts[methodName] ?? "";
         }
-        const saved = extractWalletSavedMapping(matched);
-        source.value = matched.source_account_id;
-        let matchedCount = 0;
-        if (saved.channel_account_id && activeChannelIds.has(saved.channel_account_id)) {
-          channel.value = saved.channel_account_id;
-          matchedCount += 1;
+        for (const [personName, el] of beneficiarySelects) {
+          el.value = snapshot.beneficiaries[personName] ?? "";
         }
-        if (saved.accounts) {
-          for (const [methodName, acctId] of Object.entries(saved.accounts)) {
-            const el = methods.get(methodName);
-            if (el && activeFundingIds.has(acctId)) {
-              el.value = acctId;
-              matchedCount += 1;
-            }
-          }
-        }
-        if (saved.beneficiaries) {
-          for (const [personName, bId] of Object.entries(saved.beneficiaries)) {
-            const el = beneficiarySelects.get(personName);
-            if (el && activeBeneficiaryIds.has(bId)) {
-              el.value = bId;
-              matchedCount += 1;
-            }
-          }
-        }
-        savedBanner.textContent = `已自动套用「${matched.source_account_id}」映射方案（匹配 ${matchedCount} 项），确认无误可直接预览。`;
+        savedBanner.textContent = matched
+          ? `已自动套用「${matched.source_account_id}」映射方案（匹配 ${snapshot.matchedCount} 项），确认无误可直接预览。`
+          : "";
         invalidate();
       };
 
@@ -629,7 +653,7 @@ export async function uploadPanel(params: {
           continue;
         }
         const acctSelect = select(funding, "暂不指定（稍后待核）");
-        fundingSelects.add(acctSelect);
+        walletFundingSelects.add(acctSelect);
         methods.set(key, acctSelect);
         line(mappingFields, { [`资金账户 · ${key}`]: acctSelect });
       }
@@ -669,8 +693,8 @@ export async function uploadPanel(params: {
       heldActionSelects.push(actionSelect);
       const fromSelect = select(funding);
       const toSelect = select(funding);
-      fundingSelects.add(fromSelect);
-      fundingSelects.add(toSelect);
+      walletFundingSelects.add(fromSelect);
+      walletFundingSelects.add(toSelect);
 
       const fromWrap = field("流转转出", fromSelect);
       const toWrap = field("流转转入", toSelect);
@@ -741,6 +765,15 @@ export async function uploadPanel(params: {
     const currencyInput = textInput("bank-currency", space.base_currency);
     currencyInput.maxLength = 3;
     currencyInput.pattern = "[A-Za-z]{3}";
+    const fxRateInput = textInput("bank-fx-rate", "");
+    fxRateInput.inputMode = "decimal";
+    fxRateInput.placeholder = `1 外币 = ? ${space.base_currency}（如 7.25）`;
+    const fxRateWrap = field(`结算汇率（折合 ${space.base_currency}，无实结列时必填）`, fxRateInput);
+    const syncFxVisibility = () => {
+      const cur = currencyInput.value.trim().toUpperCase();
+      fxRateWrap.hidden = !cur || cur === space.base_currency;
+    };
+    currencyInput.addEventListener("input", syncFxVisibility);
 
     const labels = {
       date: "日期",
@@ -751,6 +784,7 @@ export async function uploadPanel(params: {
       event: "交易类型",
       balance: "余额",
       currency: "币种",
+      base_amount: "本位币实结",
       shared: "共同编号",
       original: "原单号",
       peer: "对端",
@@ -775,9 +809,20 @@ export async function uploadPanel(params: {
 
       profileSelect.addEventListener("change", () => {
         const hit = bankProfiles.find((p) => `${p.source_platform}::${p.source_account_id}` === profileSelect.value);
+        // Reset previous profile fields before applying the selected profile.
+        platform.value = "";
+        currencyInput.value = space.base_currency;
+        fxRateInput.value = "";
+        for (const { key, input } of selectors) {
+          const labelText = labels[key as keyof typeof labels];
+          input.value = header.find((name) => name === key || name === labelText) ?? "";
+        }
         if (!hit) {
           activeSavedBank = null;
           savedBanner.textContent = "";
+          syncFxVisibility();
+          update();
+          invalidate();
           return;
         }
         const saved = hit.mapping as unknown as PersistedBankMapping;
@@ -790,14 +835,17 @@ export async function uploadPanel(params: {
             if (colName && header.includes(colName)) input.value = colName;
           }
         }
+        syncFxVisibility();
         update();
         savedBanner.textContent = `已套用银行映射「${hit.source_platform}」，请填写本期账期与期初/期末余额。`;
         invalidate();
       });
     }
 
-    line(mappingFields, { "银行名称": platform, "账期": month, "账单币种": currencyInput });
-    mappingFields.append(columnsDiv, detailsDiv);
+    const headerRow = node("div", undefined, "toolbar");
+    headerRow.append(field("银行名称", platform), field("账期", month), field("账单币种", currencyInput), fxRateWrap);
+    mappingFields.append(headerRow, columnsDiv, detailsDiv);
+    syncFxVisibility();
 
     const selectors = Object.entries(labels).map(([key, label]) => {
       const input = select(
@@ -813,6 +861,7 @@ export async function uploadPanel(params: {
 
     function update() {
       rules.length = 0;
+      bankFundingSelects.clear();
       detailsDiv.replaceChildren();
       const cards = accounts.filter((a) => !a.is_archived && ["debit_card", "credit_card"].includes(a.funding_subtype ?? ""));
       const values = (key: string) => {
@@ -822,7 +871,7 @@ export async function uploadPanel(params: {
 
       for (const value of values("account")) {
         const accountSelect = select(activeAccountOptions(cards, "funding_account"));
-        fundingSelects.add(accountSelect);
+        bankFundingSelects.add(accountSelect);
         const source = alias("bank-alias");
         const debit = select(choices({ out: "流出", in: "流入" }), "");
         const start = textInput("opening");
@@ -837,7 +886,10 @@ export async function uploadPanel(params: {
         }
         accountSelect.addEventListener("change", () => {
           const card = cards.find((c) => c.id === accountSelect.value);
-          if (card) currencyInput.value = card.currency;
+          if (card) {
+            currencyInput.value = card.currency;
+            syncFxVisibility();
+          }
         });
 
         detailsDiv.append(node("h4", "银行账单账户 · " + value));
@@ -853,6 +905,9 @@ export async function uploadPanel(params: {
           const aliasVal = required(source);
           const debitDir = debit.value as "out" | "in";
           const cardObj = accounts.find((a) => a.id === fundingId);
+          if (cardObj && cardObj.currency !== map.currency) {
+            throw new ImportError(`银行卡「${cardObj.name}」的币种为 ${cardObj.currency}，与账单币种 ${map.currency} 不一致。`);
+          }
           map.accounts[value] = {
             source_account_id: aliasVal,
             funding_account_id: fundingId,
@@ -891,6 +946,17 @@ export async function uploadPanel(params: {
           .filter((s) => requiredColumns.includes(s.key) || s.input.value)
           .map(({ key, input }) => [key, required(input)]),
       ) as Bank["columns"];
+      let fxFields: { fx_rate_num: number; fx_rate_den: number } | undefined;
+      if (currency !== space.base_currency && !columns.base_amount) {
+        if (!fxRateInput.value.trim()) {
+          fxRateInput.focus();
+          throw new ImportError(
+            `外币账单（${currency}）与空间本位币（${space.base_currency}）不同，请选择「本位币实结列」或填写结算汇率。`,
+          );
+        }
+        const ratio = parseDecimalRatio(fxRateInput.value);
+        fxFields = { fx_rate_num: ratio.num, fx_rate_den: ratio.den };
+      }
       const map: Bank = {
         space_id: space.id,
         source_platform: required(platform),
@@ -899,6 +965,7 @@ export async function uploadPanel(params: {
         columns,
         accounts: Object.create(null),
         events: Object.create(null),
+        ...(fxFields ?? {}),
       };
       const savedAccounts: Record<string, { source_account_id: string; funding_account_id: string; debit: "out" | "in" }> = {};
       const savedEvents: Record<string, string> = {};
@@ -931,23 +998,31 @@ export async function uploadPanel(params: {
       if (/password|passphrase|secret|token|密码/i.test(key)) throw new ImportError("映射文件不能包含密码或凭据。");
       return value;
     });
-    const assertAccount = (id: string, kind: AccountItem["account_kind"] = "funding_account") => {
-      if (!accounts.some((a) => a.id === id && a.account_kind === kind && !a.is_archived)) {
+    const assertAccount = (
+      id: string,
+      kind: AccountItem["account_kind"] = "funding_account",
+      expectedCurrency?: string,
+    ) => {
+      const acct = accounts.find((a) => a.id === id && a.account_kind === kind && !a.is_archived);
+      if (!acct) {
         throw new ImportError("映射中的账户在当前空间不可用。");
+      }
+      if (expectedCurrency && acct.currency !== expectedCurrency) {
+        throw new ImportError(`映射中的账户「${acct.name}」币种为 ${acct.currency}，与账单币种 ${expectedCurrency} 不一致。`);
       }
     };
     if (bank) {
       const map = parsed as Bank;
       if (map?.space_id !== space.id) throw new ImportError("银行映射与当前空间不匹配。");
-      for (const entry of Object.values(map.accounts)) assertAccount(entry.funding_account_id);
+      for (const entry of Object.values(map.accounts)) assertAccount(entry.funding_account_id, "funding_account", map.currency);
       const result = bankPreview(bytes, map);
       return () => result;
     }
     const map = mapping(parsed);
-    for (const id of Object.values(map.accounts ?? {})) assertAccount(id);
+    for (const id of Object.values(map.accounts ?? {})) assertAccount(id, "funding_account", "CNY");
     for (const route of map.routes ?? []) {
-      assertAccount(route.from);
-      assertAccount(route.to);
+      assertAccount(route.from, "funding_account", "CNY");
+      assertAccount(route.to, "funding_account", "CNY");
     }
     if (map.channel_account_id) assertAccount(map.channel_account_id, "payment_channel");
     for (const id of Object.values(map.beneficiaries ?? {})) {

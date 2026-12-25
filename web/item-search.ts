@@ -9,6 +9,7 @@ export interface SearchableExpenseItem {
   readonly paid_on: string;
   readonly order_currency?: string;
   readonly allocated_order_cents?: number;
+  readonly refunded_order_cents?: number;
   readonly allocated_base_cents: number;
   readonly refunded_principal_base_cents: number;
   readonly reimbursement_deduction_base_cents?: number;

@@ -7,10 +7,16 @@ import {
   buildQuickIncomePayload,
   buildQuickRefundPayload,
   buildQuickTransferPayload,
+  computeRefundableOrderCents,
   extractWalletSavedMapping,
+  filterWalletFundingAccounts,
   formatBankCardTitle,
   formatMonthlyTotals,
+  mergePersistedMapping,
+  parseDecimalRatio,
   pickLatestProfile,
+  resolveAccountCurrency,
+  resolveWalletProfileSelection,
   selectHighSignalRowBadges,
 } from "../web/ux-helpers";
 import { createTestSeam } from "./helpers/seam";
@@ -31,7 +37,14 @@ describe("web/format — BigInt exact yuan/cents conversion & formatting", () =>
     expect(parseOptionalYuanToCents("   ")).toBeNull();
   });
 
-  it("rejects invalid precision, negatives when disallowed, zero when disallowed, and overflow", () => {
+  it("rejects invalid precision, European decimal commas, negatives when disallowed, zero when disallowed, and overflow", () => {
+    expect(parseYuanToCents("1,234.56")).toBe(123456);
+    expect(parseYuanToCents("-1,234,567.89", { allowNegative: true })).toBe(-123456789);
+    expect(() => parseYuanToCents("19,99")).toThrow();
+    expect(() => parseYuanToCents("12,34")).toThrow();
+    expect(() => parseYuanToCents("1,23.45")).toThrow();
+    expect(() => parseYuanToCents("1234,567")).toThrow();
+    expect(() => parseYuanToCents("1,,000")).toThrow();
     expect(() => parseYuanToCents("1.001")).toThrow();
     expect(() => parseYuanToCents("1e2")).toThrow();
     expect(() => parseYuanToCents("abc")).toThrow();
@@ -93,6 +106,207 @@ describe("web/router — clean URL routing round-trips & sanitization", () => {
     expect(fallback.spaceId).toBeNull();
     expect(fallback.month).toBe("");
     expect(fallback.settingsSection).toBe("accounts");
+
+    // P1-8: review tab month filter set & clear round-trips cleanly in URL
+    const reviewWithMonth = parseRoute("/review", "?space=sp_demo_1&month=2026-06&section=payments");
+    expect(reviewWithMonth.month).toBe("2026-06");
+    expect(formatRouteUrl(reviewWithMonth)).toBe("/review?space=sp_demo_1&month=2026-06&section=payments");
+    expect(formatRouteUrl({ ...reviewWithMonth, month: "" })).toBe("/review?space=sp_demo_1&section=payments");
+  });
+});
+
+describe("R1 P1 regression checks — currency sync, partial refund, profile reset/merge, FX ratio", () => {
+  it("parses decimal FX rates into exact reduced positive integer ratios", () => {
+    expect(parseDecimalRatio("7.25")).toEqual({ num: 29, den: 4 });
+    expect(parseDecimalRatio("7.2")).toEqual({ num: 36, den: 5 });
+    expect(parseDecimalRatio("1")).toEqual({ num: 1, den: 1 });
+    expect(() => parseDecimalRatio("0")).toThrow();
+    expect(() => parseDecimalRatio("-7.2")).toThrow();
+    expect(() => parseDecimalRatio("7,25")).toThrow();
+    expect(() => parseDecimalRatio("7.1234567")).toThrow();
+  });
+
+  it("syncs default foreign account currency, enforces same-currency transfer, and restricts wallet funding to CNY", () => {
+    const accounts = [
+      { id: "acct_usd", currency: "USD", account_kind: "funding_account", is_archived: false },
+      { id: "acct_cny", currency: "CNY", account_kind: "funding_account", is_archived: false },
+      { id: "acct_cny_old", currency: "CNY", account_kind: "funding_account", is_archived: true },
+      { id: "ch_wx", currency: "CNY", account_kind: "payment_channel", is_archived: false },
+    ];
+    expect(resolveAccountCurrency(accounts, "acct_usd", "CNY")).toBe("USD");
+    expect(resolveAccountCurrency(accounts, "acct_cny", "USD")).toBe("CNY");
+    expect(resolveAccountCurrency(accounts, "", "CNY")).toBe("CNY");
+
+    expect(filterWalletFundingAccounts(accounts).map((a) => a.id)).toEqual(["acct_cny"]);
+
+    expect(() =>
+      buildQuickTransferPayload({
+        fromAccountId: "acct_usd",
+        toAccountId: "acct_cny",
+        fromAccountCurrency: "USD",
+        toAccountCurrency: "CNY",
+        transferType: "bank_transfer",
+        amountYuan: "100.00",
+        currency: "USD",
+        baseCurrency: "CNY",
+        baseAmountYuan: "720.00",
+      }),
+    ).toThrow(/币种不一致/);
+
+    expect(
+      buildQuickTransferPayload({
+        fromAccountId: "acct_usd",
+        toAccountId: "acct_usd_2",
+        fromAccountCurrency: "USD",
+        toAccountCurrency: "USD",
+        transferType: "credit_repayment",
+        amountYuan: "100.00",
+        currency: "USD",
+        baseCurrency: "CNY",
+        baseAmountYuan: "720.00",
+      }),
+    ).toMatchObject({
+      currency: "USD",
+      amount_cents: 10000,
+      base_amount_cents: 72000,
+    });
+  });
+
+  it("computes remaining refundable order cents after partial refunds", () => {
+    expect(
+      computeRefundableOrderCents({
+        allocated_order_cents: 10000,
+        refunded_order_cents: 3500,
+        allocated_base_cents: 10000,
+        refunded_principal_base_cents: 3500,
+      }),
+    ).toBe(6500);
+
+    expect(
+      computeRefundableOrderCents({
+        allocated_order_cents: 5000,
+        refunded_order_cents: 1200,
+        allocated_base_cents: 36000,
+        refunded_principal_base_cents: 8640,
+      }),
+    ).toBe(3800);
+
+    expect(
+      computeRefundableOrderCents({
+        allocated_order_cents: 2000,
+        refunded_order_cents: 2000,
+        allocated_base_cents: 2000,
+        refunded_principal_base_cents: 2000,
+      }),
+    ).toBe(0);
+  });
+
+  it("clears stale channel, account, and beneficiary selections when switching saved wallet profiles", () => {
+    const profileA = {
+      space_id: "sp_1",
+      source_platform: "wechat",
+      source_account_id: "wallet_a",
+      mapping: {
+        kind: "wallet",
+        channel_account_id: "ch_wx",
+        accounts: { 零钱: "acct_1", 招行储蓄卡: "acct_2" },
+        beneficiaries: { 家人: "ben_1" },
+      },
+      updated_at: "2026-05-01T00:00:00.000Z",
+    };
+    const profileB = {
+      space_id: "sp_1",
+      source_platform: "wechat",
+      source_account_id: "wallet_b",
+      mapping: {
+        kind: "wallet",
+        accounts: { 零钱: "acct_3" },
+      },
+      updated_at: "2026-06-01T00:00:00.000Z",
+    };
+    const common = {
+      methodKeys: ["零钱", "招行储蓄卡"],
+      beneficiaryKeys: ["家人"],
+      activeFundingIds: new Set(["acct_1", "acct_2", "acct_3"]),
+      activeChannelIds: new Set(["ch_wx"]),
+      activeBeneficiaryIds: new Set(["ben_1"]),
+    };
+
+    const snapA = resolveWalletProfileSelection({ ...common, profile: profileA });
+    expect(snapA).toEqual({
+      source_account_id: "wallet_a",
+      channel_account_id: "ch_wx",
+      accounts: { 零钱: "acct_1", 招行储蓄卡: "acct_2" },
+      beneficiaries: { 家人: "ben_1" },
+      matchedCount: 4,
+    });
+
+    const snapB = resolveWalletProfileSelection({ ...common, profile: profileB });
+    expect(snapB).toEqual({
+      source_account_id: "wallet_b",
+      channel_account_id: "",
+      accounts: { 零钱: "acct_3", 招行储蓄卡: "" },
+      beneficiaries: { 家人: "" },
+      matchedCount: 1,
+    });
+
+    const cleared = resolveWalletProfileSelection({ ...common, profile: undefined });
+    expect(cleared).toEqual({
+      source_account_id: "",
+      channel_account_id: "",
+      accounts: { 零钱: "", 招行储蓄卡: "" },
+      beneficiaries: { 家人: "" },
+      matchedCount: 0,
+    });
+  });
+
+  it("merges subset mapping updates with previously persisted keys instead of wiping absent entries", () => {
+    const existingWallet = {
+      kind: "wallet",
+      channel_account_id: "ch_alipay",
+      accounts: { 余额宝: "acct_1", 招行卡: "acct_2", 工行卡: "acct_3" },
+      beneficiaries: { 家人: "ben_1", 室友: "ben_2" },
+    };
+    const subsetWallet = {
+      kind: "wallet",
+      accounts: { 余额宝: "acct_1_new" },
+    };
+    expect(mergePersistedMapping(existingWallet, subsetWallet)).toEqual({
+      kind: "wallet",
+      channel_account_id: "ch_alipay",
+      accounts: { 余额宝: "acct_1_new", 招行卡: "acct_2", 工行卡: "acct_3" },
+      beneficiaries: { 家人: "ben_1", 室友: "ben_2" },
+    });
+
+    const existingBank = {
+      kind: "bank",
+      currency: "USD",
+      columns: { date: "day", account: "acct", balance: "bal" },
+      accounts: {
+        CardA: { source_account_id: "card_a", funding_account_id: "f1", debit: "out" },
+        CardB: { source_account_id: "card_b", funding_account_id: "f2", debit: "out" },
+      },
+      events: { pay: "expense", back: "refund" },
+    };
+    const subsetBank = {
+      kind: "bank",
+      currency: "USD",
+      columns: { date: "day", account: "acct" },
+      accounts: {
+        CardA: { source_account_id: "card_a_v2", funding_account_id: "f1", debit: "out" },
+      },
+      events: { pay: "expense" },
+    };
+    expect(mergePersistedMapping(existingBank, subsetBank)).toEqual({
+      kind: "bank",
+      currency: "USD",
+      columns: { date: "day", account: "acct", balance: "bal" },
+      accounts: {
+        CardA: { source_account_id: "card_a_v2", funding_account_id: "f1", debit: "out" },
+        CardB: { source_account_id: "card_b", funding_account_id: "f2", debit: "out" },
+      },
+      events: { pay: "expense", back: "refund" },
+    });
   });
 });
 
@@ -297,6 +511,8 @@ describe("Tier-2 UI/UX invariants — no integer cents, no raw UUIDs, capped row
     const dictTs = readFileSync("web/dictionaries.ts", "utf8");
     const attachTs = readFileSync("web/attachments.ts", "utf8");
     const uploadTs = readFileSync("web/statement-upload.ts", "utf8");
+    const settingsTs = readFileSync("web/settings.ts", "utf8");
+    const mainTs = readFileSync("web/main.ts", "utf8");
     const stylesCss = readFileSync("web/styles.css", "utf8");
 
     expect(indexHtml).not.toContain("/healthz");
@@ -306,6 +522,12 @@ describe("Tier-2 UI/UX invariants — no integer cents, no raw UUIDs, capped row
     expect(attachTs).not.toMatch(/魔数|R2 对象存储/);
     expect(uploadTs).not.toContain("JSON.stringify(item, null, 2)");
     expect(uploadTs).not.toContain('account.currency === "CNY"');
+    // P1-9: global revoke & password-change copy states exact Web+OAuth scope and notes PAT/LifeLog unaffected
+    expect(settingsTs).toContain("Web 登录会话与 OAuth 授权");
+    expect(settingsTs).toContain("个人访问令牌（PAT）与 LifeLog 对账令牌不受影响");
+    expect(settingsTs).not.toContain("吊销已授权的外部应用");
+    expect(mainTs).toContain("Web 登录会话与 OAuth 授权");
+    expect(mainTs).toContain("PAT 与 LifeLog 对账令牌不受影响");
     expect(stylesCss).toContain(".ledger-card");
     expect(stylesCss).toContain(".badge-muted");
   });

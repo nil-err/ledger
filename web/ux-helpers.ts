@@ -103,6 +103,8 @@ export function buildQuickIncomePayload(input: QuickIncomeInput): Record<string,
 export interface QuickTransferInput {
   readonly fromAccountId: string;
   readonly toAccountId: string;
+  readonly fromAccountCurrency?: string;
+  readonly toAccountCurrency?: string;
   readonly transferType: QuickTransferType;
   readonly amountYuan: string;
   readonly currency: string;
@@ -115,8 +117,17 @@ export interface QuickTransferInput {
 export function buildQuickTransferPayload(input: QuickTransferInput): Record<string, unknown> {
   if (!input.fromAccountId || !input.toAccountId) throw new Error("请选择转出和转入资金账户。");
   if (input.fromAccountId === input.toAccountId) throw new Error("转出账户与转入账户不能相同。");
-  const amountCents = parseYuanToCents(input.amountYuan, { allowNegative: false, allowZero: false });
   const currency = input.currency.trim().toUpperCase();
+  if (!/^[A-Z]{3}$/.test(currency)) throw new Error("币种需为三个大写字母，例如 CNY。");
+  const fromCur = input.fromAccountCurrency?.trim().toUpperCase();
+  const toCur = input.toAccountCurrency?.trim().toUpperCase();
+  if (fromCur && toCur && fromCur !== toCur) {
+    throw new Error(`转出账户（${fromCur}）与转入账户（${toCur}）币种不一致，内部流转仅支持同币种账户互转。`);
+  }
+  if ((fromCur && fromCur !== currency) || (toCur && toCur !== currency)) {
+    throw new Error(`流转币种（${currency}）必须与账户币种一致。`);
+  }
+  const amountCents = parseYuanToCents(input.amountYuan, { allowNegative: false, allowZero: false });
   const payload: Record<string, unknown> = {
     from_account_id: input.fromAccountId,
     to_account_id: input.toAccountId,
@@ -279,4 +290,167 @@ export function extractWalletSavedMapping(profile: SavedImportMappingProfile): P
     ...(accounts ? { accounts } : {}),
     ...(beneficiaries ? { beneficiaries } : {}),
   };
+}
+
+export function parseDecimalRatio(raw: string): { readonly num: number; readonly den: number } {
+  const trimmed = raw.trim();
+  const match = /^(\d+)(?:\.(\d{1,6}))?$/.exec(trimmed);
+  if (!match) {
+    throw new Error("请输入有效的正数汇率（最多 6 位小数，例如 7.25）。");
+  }
+  const frac = match[2] ?? "";
+  const denBig = 10n ** BigInt(frac.length);
+  const numBig = BigInt(match[1]! + frac);
+  const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+  if (numBig <= 0n || numBig > maxSafe || denBig > maxSafe) {
+    throw new Error("汇率必须大于 0 且在允许范围内。");
+  }
+  const gcd = (a: bigint, b: bigint): bigint => (b === 0n ? a : gcd(b, a % b));
+  const d = gcd(numBig, denBig);
+  return { num: Number(numBig / d), den: Number(denBig / d) };
+}
+
+export function resolveAccountCurrency(
+  accounts: readonly { readonly id: string; readonly currency: string }[],
+  accountId: string | undefined,
+  fallbackCurrency: string,
+): string {
+  if (!accountId) return fallbackCurrency;
+  return accounts.find((a) => a.id === accountId)?.currency ?? fallbackCurrency;
+}
+
+export function filterWalletFundingAccounts<
+  T extends { readonly account_kind: string; readonly is_archived: boolean; readonly currency: string },
+>(accounts: readonly T[]): T[] {
+  return accounts.filter((a) => !a.is_archived && a.account_kind === "funding_account" && a.currency === "CNY");
+}
+
+export function computeRefundableOrderCents(item: {
+  readonly allocated_order_cents?: number;
+  readonly refunded_order_cents?: number;
+  readonly allocated_base_cents: number;
+  readonly refunded_principal_base_cents: number;
+}): number {
+  if (item.allocated_order_cents !== undefined) {
+    return Math.max(0, item.allocated_order_cents - (item.refunded_order_cents ?? 0));
+  }
+  return Math.max(0, item.allocated_base_cents - item.refunded_principal_base_cents);
+}
+
+export interface WalletMappingFormSnapshot {
+  readonly source_account_id: string;
+  readonly channel_account_id: string;
+  readonly accounts: Record<string, string>;
+  readonly beneficiaries: Record<string, string>;
+  readonly matchedCount: number;
+}
+
+export function resolveWalletProfileSelection(params: {
+  readonly profile: SavedImportMappingProfile | undefined;
+  readonly methodKeys: readonly string[];
+  readonly beneficiaryKeys: readonly string[];
+  readonly activeFundingIds: ReadonlySet<string>;
+  readonly activeChannelIds: ReadonlySet<string>;
+  readonly activeBeneficiaryIds: ReadonlySet<string>;
+}): WalletMappingFormSnapshot {
+  const accounts: Record<string, string> = {};
+  for (const key of params.methodKeys) accounts[key] = "";
+  const beneficiaries: Record<string, string> = {};
+  for (const key of params.beneficiaryKeys) beneficiaries[key] = "";
+
+  if (!params.profile) {
+    return {
+      source_account_id: "",
+      channel_account_id: "",
+      accounts,
+      beneficiaries,
+      matchedCount: 0,
+    };
+  }
+  const saved = extractWalletSavedMapping(params.profile);
+  let matchedCount = 0;
+  let channelId = "";
+  if (saved.channel_account_id && params.activeChannelIds.has(saved.channel_account_id)) {
+    channelId = saved.channel_account_id;
+    matchedCount += 1;
+  }
+  if (saved.accounts) {
+    for (const key of params.methodKeys) {
+      const acctId = saved.accounts[key];
+      if (acctId && params.activeFundingIds.has(acctId)) {
+        accounts[key] = acctId;
+        matchedCount += 1;
+      }
+    }
+  }
+  if (saved.beneficiaries) {
+    for (const key of params.beneficiaryKeys) {
+      const benId = saved.beneficiaries[key];
+      if (benId && params.activeBeneficiaryIds.has(benId)) {
+        beneficiaries[key] = benId;
+        matchedCount += 1;
+      }
+    }
+  }
+  return {
+    source_account_id: params.profile.source_account_id,
+    channel_account_id: channelId,
+    accounts,
+    beneficiaries,
+    matchedCount,
+  };
+}
+
+function asStringMap(value: unknown): Record<string, string> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof v === "string" && v) out[k] = v;
+  }
+  return out;
+}
+
+function asPlainRecord(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  return { ...(value as Record<string, unknown>) };
+}
+
+export function mergePersistedMapping(
+  existing: Record<string, unknown> | undefined,
+  incoming: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!existing) return { ...incoming };
+  const kind = incoming.kind ?? existing.kind;
+  if (kind === "wallet") {
+    const prevAccounts = asStringMap(existing.accounts ?? existing.account_map);
+    const nextAccounts = asStringMap(incoming.accounts ?? incoming.account_map);
+    const prevBeneficiaries = asStringMap(existing.beneficiaries);
+    const nextBeneficiaries = asStringMap(incoming.beneficiaries);
+    const prevChannel = typeof existing.channel_account_id === "string" && existing.channel_account_id
+      ? existing.channel_account_id
+      : undefined;
+    const nextChannel = typeof incoming.channel_account_id === "string" && incoming.channel_account_id
+      ? incoming.channel_account_id
+      : undefined;
+    const mergedChannel = nextChannel ?? prevChannel;
+    const mergedAccounts = { ...prevAccounts, ...nextAccounts };
+    const mergedBeneficiaries = { ...prevBeneficiaries, ...nextBeneficiaries };
+    return {
+      kind: "wallet",
+      ...(mergedChannel ? { channel_account_id: mergedChannel } : {}),
+      ...(Object.keys(mergedAccounts).length > 0 ? { accounts: mergedAccounts } : {}),
+      ...(Object.keys(mergedBeneficiaries).length > 0 ? { beneficiaries: mergedBeneficiaries } : {}),
+    };
+  }
+  if (kind === "bank") {
+    return {
+      ...existing,
+      ...incoming,
+      kind: "bank",
+      columns: { ...asStringMap(existing.columns), ...asStringMap(incoming.columns) },
+      accounts: { ...asPlainRecord(existing.accounts), ...asPlainRecord(incoming.accounts) },
+      events: { ...asStringMap(existing.events), ...asStringMap(incoming.events) },
+    };
+  }
+  return { ...existing, ...incoming };
 }

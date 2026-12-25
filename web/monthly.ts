@@ -361,7 +361,10 @@ function evidenceForm(
 ) {
   const form = node("form", undefined, "panel filter-panel");
   form.autocomplete = "off";
-  form.oninput = form.onchange = invalidate;
+  let hydrating = false;
+  form.oninput = form.onchange = () => {
+    if (!hydrating) invalidate();
+  };
   const entries = node("div", undefined, "filter-panel");
 
   function textField(label: string, name: string, value = "", pattern = ".*\\S.*", placeholder = "") {
@@ -401,7 +404,7 @@ function evidenceForm(
   }
 
   function addGroup(kind: "sources" | "statements", title: string, fields: HTMLElement[], referenceValue = "") {
-    invalidate();
+    if (!hydrating) invalidate();
     const group = node("fieldset", undefined, "reimb-subbox");
     group.name = kind;
     const row = node("div", undefined, "filter-form");
@@ -437,7 +440,7 @@ function evidenceForm(
       ],
       s?.reference ?? "",
     );
-    group.querySelector<HTMLInputElement>("input:not([type=hidden])")?.focus();
+    if (!hydrating) group.querySelector<HTMLInputElement>("input:not([type=hidden])")?.focus();
   }
 
   function addStatement(
@@ -467,7 +470,7 @@ function evidenceForm(
       ],
       prefill?.reference ?? "",
     );
-    group.querySelector<HTMLInputElement>("input:not([type=hidden])")?.focus();
+    if (!hydrating) group.querySelector<HTMLInputElement>("input:not([type=hidden])")?.focus();
   }
 
   const choices = node("div", undefined, "actions");
@@ -488,15 +491,20 @@ function evidenceForm(
   // Pre-fill saved or LetterRoost-ingested evidence draft (displayed in Yuan!)
   const draftNotice = node("p", "", "muted detail");
   if (initialDraft && (initialDraft.sources.length > 0 || initialDraft.statements.length > 0)) {
-    const cardById = new Map(report.balances.map((b) => [b.id, b]));
-    for (const src of initialDraft.sources) {
-      addSource(src);
+    hydrating = true;
+    try {
+      const cardById = new Map(report.balances.map((b) => [b.id, b]));
+      for (const src of initialDraft.sources) {
+        addSource(src);
+      }
+      for (const stmt of initialDraft.statements) {
+        const card = cardById.get(stmt.account_id);
+        if (card) addStatement(card, stmt);
+      }
+    } finally {
+      hydrating = false;
     }
-    for (const stmt of initialDraft.statements) {
-      const card = cardById.get(stmt.account_id);
-      if (card) addStatement(card, stmt);
-    }
-    draftNotice.textContent = `已自动载入预填凭证草稿（更新于 ${formatDateTime(initialDraft.updated_at)}），核对后可直接预览。`;
+    draftNotice.textContent = `已自动载入预填凭证草稿（更新于 ${formatDateTime(initialDraft.updated_at)}），核对无误可直接确认，修改后请重新预览。`;
   }
 
   const actions = node("div", undefined, "actions");

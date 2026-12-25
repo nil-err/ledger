@@ -176,15 +176,23 @@ export function planBankRows(
   }
 }
 
+function matchesBankAccount(
+  account: { funding_subtype: string; currency: string } | undefined,
+  subtype: "credit_card" | "debit_card",
+  currency: string,
+): boolean {
+  return Boolean(account && account.funding_subtype === subtype && account.currency === currency);
+}
+
 function validateBankRows(db: LedgerDb, space: string, incoming: DraftRow[], restricted: boolean): void {
   const accounts = new Map(
     db
-      .all<{ id: string; funding_subtype: string }>(
-        `SELECT id, funding_subtype FROM accounts
-         WHERE space_id=? AND account_kind='funding_account' AND is_archived=0 AND currency='CNY'`,
+      .all<{ id: string; funding_subtype: string; currency: string }>(
+        `SELECT id, funding_subtype, currency FROM accounts
+         WHERE space_id=? AND account_kind='funding_account' AND is_archived=0`,
         space,
       )
-      .map((a) => [a.id, a.funding_subtype]),
+      .map((a) => [a.id, a]),
   );
   for (const { data, source } of incoming) {
     if (!restricted || source.source_layer !== "bank_statement") throw new AuthError(403, "draft_grant_forbidden");
@@ -199,12 +207,12 @@ function validateBankRows(db: LedgerDb, space: string, incoming: DraftRow[], res
     }
     const kind = data.bank_kind === "credit_card" ? "credit_card" : "debit_card";
     if (
-      source.currency !== "CNY" ||
+      !/^[A-Z]{3}$/.test(source.currency) ||
       (source.direction === "transfer"
-        ? accounts.get(requiredText(data.from_account_id)) !== "debit_card" ||
-          accounts.get(requiredText(data.to_account_id)) !== "credit_card" ||
+        ? !matchesBankAccount(accounts.get(requiredText(data.from_account_id)), "debit_card", source.currency) ||
+          !matchesBankAccount(accounts.get(requiredText(data.to_account_id)), "credit_card", source.currency) ||
           data.transfer_type !== "credit_repayment"
-        : accounts.get(requiredText(data.funding_account_id)) !== kind ||
+        : !matchesBankAccount(accounts.get(requiredText(data.funding_account_id)), kind, source.currency) ||
           (source.direction !== "expense" && data.destination_account_id !== data.funding_account_id))
     ) {
       throw new AuthError(400, "invalid_bank_account");

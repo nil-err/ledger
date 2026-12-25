@@ -553,6 +553,9 @@ async function renderReview(view: Me, selected: SettingsSpace | undefined) {
         if (current()) inform(text, error);
       },
       month: route.month,
+      onMonthChange: (month: string) => {
+        if (current()) patchRoute({ month }, "replace");
+      },
       initialSection: route.reviewSection,
       onSectionChange: (section: ReviewSection) => {
         if (current()) patchRoute({ reviewSection: section }, "replace");
@@ -665,7 +668,7 @@ async function renderSettings(view: Me, selected: SettingsSpace | undefined, opt
         reviewBadgeCount = null;
         overviewFiltersBySpace.clear();
         updateUrl(parseRoute("/", ""), "replace");
-        await reload("已注销全部设备登录与外部授权，请重新登录。");
+        await reload("已注销所有设备的 Web 登录会话与 OAuth 授权，请重新登录（已签发的 PAT 与 LifeLog 对账令牌不受影响）。");
       },
       buildJoinForm: () => signIn(options, true),
     },

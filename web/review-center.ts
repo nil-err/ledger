@@ -74,7 +74,11 @@ function select(title: string, options: [string, string][]) {
   return field;
 }
 
-export function reviewFilters(data: ReviewQueueResponse, apply: (filtered: ReviewQueueResponse) => void) {
+export function reviewFilters(
+  data: ReviewQueueResponse,
+  apply: (filtered: ReviewQueueResponse, month: string) => void,
+  options?: { onMonthChange?: (month: string) => void },
+) {
   const bar = el("form", "", "actions");
   const month = el("input");
   month.type = "month";
@@ -105,7 +109,8 @@ export function reviewFilters(data: ReviewQueueResponse, apply: (filtered: Revie
     submit,
     button("清空", () => {
       bar.reset();
-      apply(data);
+      options?.onMonthChange?.("");
+      apply(data, "");
     }),
   );
   const total = data.counts.source_conflicts ?? 0;
@@ -121,53 +126,58 @@ export function reviewFilters(data: ReviewQueueResponse, apply: (filtered: Revie
   }
   bar.onsubmit = (event) => {
     event.preventDefault();
+    const nextMonth = month.value.trim();
+    options?.onMonthChange?.(nextMonth);
     const matches = (date: string, code: string, ...words: unknown[]) =>
-      date.startsWith(month.value) &&
+      date.startsWith(nextMonth) &&
       (!currency.value || currency.value.trim().toUpperCase() === code) &&
       words.join(" ").toLowerCase().includes(keyword.value.trim().toLowerCase());
-    apply({
-      ...data,
-      payments: data.payments.filter(
-        (p) =>
-          fromSource(p) &&
-          matches(
-            p.paid_on,
-            p.currency,
-            p.payment_id,
-            p.channel_account_name,
-            p.external_payment_no,
-            p.funding_account_name,
-            ...p.items.flatMap((i) => [i.merchant_name, i.title]),
-          ),
-      ),
-      order_items: data.order_items.filter(
-        (i) =>
-          fromSource(i) &&
-          matches(i.paid_on, i.payment_currency, i.payment_id, i.merchant_name, i.title),
-      ),
-      incomes: (data.incomes ?? []).filter(
-        (i) => fromSource(i) && matches(i.received_on, i.currency, i.id, i.title, i.counterparty_name),
-      ),
-      refunds: (data.refunds ?? []).filter(
-        (r) =>
-          fromSource(r) &&
-          matches(
-            r.refunded_on,
-            r.currency,
-            r.id,
-            r.counterparty_name,
-            r.original_external_order_no,
-            r.external_refund_no,
-            r.candidate_title,
-            r.candidate_merchant_name,
-          ),
-      ),
-      source_conflicts: (data.source_conflicts ?? []).filter(
-        (s) =>
-          (!source.value || source.value === s.source_account_id) &&
-          matches(s.occurred_on, s.currency, s.source_platform, s.source_row_key, s.counterparty_name),
-      ),
-    });
+    apply(
+      {
+        ...data,
+        payments: data.payments.filter(
+          (p) =>
+            fromSource(p) &&
+            matches(
+              p.paid_on,
+              p.currency,
+              p.payment_id,
+              p.channel_account_name,
+              p.external_payment_no,
+              p.funding_account_name,
+              ...p.items.flatMap((i) => [i.merchant_name, i.title]),
+            ),
+        ),
+        order_items: data.order_items.filter(
+          (i) =>
+            fromSource(i) &&
+            matches(i.paid_on, i.payment_currency, i.payment_id, i.merchant_name, i.title),
+        ),
+        incomes: (data.incomes ?? []).filter(
+          (i) => fromSource(i) && matches(i.received_on, i.currency, i.id, i.title, i.counterparty_name),
+        ),
+        refunds: (data.refunds ?? []).filter(
+          (r) =>
+            fromSource(r) &&
+            matches(
+              r.refunded_on,
+              r.currency,
+              r.id,
+              r.counterparty_name,
+              r.original_external_order_no,
+              r.external_refund_no,
+              r.candidate_title,
+              r.candidate_merchant_name,
+            ),
+        ),
+        source_conflicts: (data.source_conflicts ?? []).filter(
+          (s) =>
+            (!source.value || source.value === s.source_account_id) &&
+            matches(s.occurred_on, s.currency, s.source_platform, s.source_row_key, s.counterparty_name),
+        ),
+      },
+      nextMonth,
+    );
   };
   return bar;
 }

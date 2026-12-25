@@ -14,7 +14,7 @@ type Account = {
 };
 type Columns = {
   date: string; account: string; debit: string; credit: string; event: string; reference: string;
-  balance?: string; shared?: string; original?: string; peer?: string; currency?: string;
+  balance?: string; shared?: string; original?: string; peer?: string; currency?: string; base_amount?: string;
 };
 // One entry per known financial target, with a shared identifier (when available).
 type Evidence = {
@@ -26,6 +26,7 @@ export type Mapping = {
   space_id: string; source_platform: string; month: string; currency: string;
   columns: Columns; accounts: Record<string, Account>; events: Record<string, Event>;
   evidence?: Evidence[];
+  fx_rate_num?: number; fx_rate_den?: number;
 };
 
 function check(ok: unknown): asserts ok {
@@ -75,7 +76,7 @@ function read(bytes: Uint8Array, map: Mapping) {
   const { header, records } = bankTable(bytes);
   const names = Object.values(map.columns);
   const required = ["account","date","debit","credit","reference","event"];
-  const allowed = [...required,"balance","shared","original","peer","currency"];
+  const allowed = [...required,"balance","shared","original","peer","currency","base_amount"];
   check(required.every(k => Object.hasOwn(map.columns, k)) && Object.keys(map.columns).every(k => allowed.includes(k)) &&
     names.every(k => header.includes(k)) && new Set(names).size === names.length);
   return records.map((fields, i) => {
@@ -100,6 +101,8 @@ function read(bytes: Uint8Array, map: Mapping) {
     if (repayment && (!peer || peer.kind === account?.kind || !shared)) review.push("repayment_route");
     if (event && out !== (event === "expense" || (repayment && !card))) review.push("direction_conflict");
     const amount = safe(debit + credit);
+    const baseAmount = get("base_amount") ? cents(get("base_amount")) : null;
+    if (baseAmount !== null && (baseAmount < 0 || (amount > 0 && baseAmount <= 0))) review.push("invalid_fx_amount");
     const delta = !account || review.includes("invalid_amount_sides") || review.includes("currency_mismatch")
       ? null : out === card ? amount : -amount;
     const balance = get("balance") ? cents(get("balance")) : null;
@@ -113,6 +116,11 @@ function read(bytes: Uint8Array, map: Mapping) {
       to_account_id: repayment ? (card ? account : peer)?.funding_account_id : undefined,
       funding_account_id: repayment ? undefined : account?.funding_account_id,
       destination_account_id: event === "refund" || event === "income" ? account?.funding_account_id : undefined,
+      ...(baseAmount !== null
+        ? { base_amount_cents: baseAmount }
+        : map.fx_rate_num !== undefined && map.fx_rate_den !== undefined
+          ? { fx_rate_num: map.fx_rate_num, fx_rate_den: map.fx_rate_den }
+          : {}),
       ...(event === "refund" ? { external_refund_no: reference, original_external_order_no: original || undefined } : {}),
       ...(event === "income" ? { income_type: "real_income" } : {}),
     };
@@ -193,7 +201,9 @@ function statement(account: Account, entries: Entry[], unknown: boolean, running
 }
 
 function prepare(bytes: Uint8Array, map: Mapping) {
-  check(Object.keys(map).every(k => ["space_id","source_platform","month","currency","columns","accounts","events","evidence"].includes(k)));
+  check(Object.keys(map).every(k => ["space_id","source_platform","month","currency","columns","accounts","events","evidence","fx_rate_num","fx_rate_den"].includes(k)));
+  check((map.fx_rate_num === undefined) === (map.fx_rate_den === undefined) &&
+    (map.fx_rate_num === undefined || (safe(map.fx_rate_num) > 0 && safe(map.fx_rate_den!) > 0)));
   check(id(map.space_id) && /^[\w-]{1,128}$/.test(map.space_id) && id(map.source_platform) &&
     map.source_platform.length <= 64 && /^[A-Z]{3}$/.test(map.currency) && validDate(map.month + "-01"));
   const accounts = Object.values(map.accounts);

@@ -21,8 +21,15 @@ export interface ParseYuanOptions {
  * using pure string + BigInt arithmetic (zero floating-point rounding error).
  */
 export function parseOptionalYuanToCents(raw: string, allowNegative = false): number | null {
-  const cleaned = raw.trim().replace(/,/g, "");
-  if (!cleaned) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let cleaned = trimmed;
+  if (trimmed.includes(",")) {
+    if (!/^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?$/.test(trimmed)) {
+      throw new Error("请输入最多两位小数的有效金额（小数点请使用英文句点 .，例如 1,234.56）。");
+    }
+    cleaned = trimmed.replace(/,/g, "");
+  }
   const match = /^([+-])?(\d+)(?:\.(\d{1,2}))?$/.exec(cleaned);
   if (!match) {
     throw new Error("请输入最多两位小数的有效金额（例如 28.50）。");

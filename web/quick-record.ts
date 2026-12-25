@@ -15,6 +15,8 @@ import {
   buildQuickIncomePayload,
   buildQuickRefundPayload,
   buildQuickTransferPayload,
+  computeRefundableOrderCents,
+  resolveAccountCurrency,
 } from "./ux-helpers";
 export {
   buildQuickExpensePayload,
@@ -204,7 +206,7 @@ export function openQuickRecordModal(params: {
     const channelSelect = makeSelect("channel_account_id", [{ value: "", label: "无渠道 / 直连" }, ...channelOpts], "");
     const accountingSelect = makeSelect("accounting_type", ACCOUNTING_TYPE_OPTIONS, "daily_expense");
 
-    const currencyInput = textInput("currency", space.base_currency);
+    const currencyInput = textInput("currency", resolveAccountCurrency(accounts, defaultFunding, space.base_currency));
     currencyInput.required = true;
     currencyInput.maxLength = 3;
     currencyInput.pattern = "[A-Za-z]{3}";
@@ -219,18 +221,28 @@ export function openQuickRecordModal(params: {
     noteInput.maxLength = 500;
     noteInput.placeholder = "可选备注";
 
-    const syncCurrency = () => {
-      const selectedAcct = accounts.find((a) => a.id === fundingSelect.value);
-      if (selectedAcct && document.activeElement === fundingSelect) {
-        currencyInput.value = selectedAcct.currency;
-      }
+    const more = node("details", undefined, "modal-more");
+    more.append(node("summary", "外币与备注（可选）"));
+    const moreGrid = node("div", undefined, "modal-grid");
+    moreGrid.append(field("币种", currencyInput), baseWrap, field("备注", noteInput));
+    more.append(moreGrid);
+
+    const syncForeign = () => {
       const foreign = currencyInput.value.trim().toUpperCase() !== space.base_currency;
       baseWrap.hidden = !foreign;
       baseAmountInput.required = foreign;
+      if (foreign) more.open = true;
     };
-    fundingSelect.addEventListener("change", syncCurrency);
-    currencyInput.addEventListener("input", syncCurrency);
-    syncCurrency();
+    const syncAccountCurrency = () => {
+      const selectedAcct = accounts.find((a) => a.id === fundingSelect.value);
+      if (selectedAcct) {
+        currencyInput.value = selectedAcct.currency;
+      }
+      syncForeign();
+    };
+    fundingSelect.addEventListener("change", syncAccountCurrency);
+    currencyInput.addEventListener("input", syncForeign);
+    syncAccountCurrency();
 
     if (fundingOpts.length === 0) {
       form.append(inlineCreateAccountHint("还没有资金账户。你可以先记一笔（之后再补账户），或立刻新建一个。"));
@@ -248,12 +260,6 @@ export function openQuickRecordModal(params: {
       field("消费口径", accountingSelect),
     );
 
-    const more = node("details", undefined, "modal-more");
-    more.append(node("summary", "外币与备注（可选）"));
-    const moreGrid = node("div", undefined, "modal-grid");
-    moreGrid.append(field("币种", currencyInput), baseWrap, field("备注", noteInput));
-    more.append(moreGrid);
-
     const submitBtn = node("button", "保存支出", "primary");
     submitBtn.type = "submit";
     const cancelBtn = node("button", "取消");
@@ -270,6 +276,11 @@ export function openQuickRecordModal(params: {
       showError("");
       submitBtn.disabled = true;
       try {
+        const selectedAcct = accounts.find((a) => a.id === fundingSelect.value);
+        const cur = currencyInput.value.trim().toUpperCase();
+        if (selectedAcct && selectedAcct.currency !== cur) {
+          throw new Error(`所选资金账户币种为 ${selectedAcct.currency}，请与币种栏保持一致。`);
+        }
         const payload = buildQuickExpensePayload({
           title: titleInput.value,
           merchant: merchantInput.value,
@@ -323,10 +334,11 @@ export function openQuickRecordModal(params: {
     const typeSelect = makeSelect("income_type", labelOptions(INCOME_TYPE_LABELS), "real_income");
     const categorySelect = makeSelect("category_id", [{ value: "", label: "选择收入分类" }, ...catOpts], catOpts[0]?.value ?? "");
     categorySelect.required = true;
-    const destinationSelect = makeSelect("destination_account_id", [{ value: "", label: "暂不指定（进入待核对）" }, ...fundingOpts], fundingOpts[0]?.value ?? "");
+    const defaultDest = fundingOpts[0]?.value ?? "";
+    const destinationSelect = makeSelect("destination_account_id", [{ value: "", label: "暂不指定（进入待核对）" }, ...fundingOpts], defaultDest);
     const channelSelect = makeSelect("channel_account_id", [{ value: "", label: "无渠道 / 直连" }, ...channelOpts], "");
 
-    const currencyInput = textInput("currency", space.base_currency);
+    const currencyInput = textInput("currency", resolveAccountCurrency(accounts, defaultDest, space.base_currency));
     currencyInput.required = true;
     currencyInput.maxLength = 3;
     const baseAmountInput = textInput("base_amount", "");
@@ -337,18 +349,28 @@ export function openQuickRecordModal(params: {
     const noteInput = textInput("note", "");
     noteInput.maxLength = 500;
 
-    const syncCurrency = () => {
-      const selectedAcct = accounts.find((a) => a.id === destinationSelect.value);
-      if (selectedAcct && document.activeElement === destinationSelect) {
-        currencyInput.value = selectedAcct.currency;
-      }
+    const more = node("details", undefined, "modal-more");
+    more.append(node("summary", "外币与备注（可选）"));
+    const moreGrid = node("div", undefined, "modal-grid");
+    moreGrid.append(field("币种", currencyInput), baseWrap, field("备注", noteInput));
+    more.append(moreGrid);
+
+    const syncForeign = () => {
       const foreign = currencyInput.value.trim().toUpperCase() !== space.base_currency;
       baseWrap.hidden = !foreign;
       baseAmountInput.required = foreign;
+      if (foreign) more.open = true;
     };
-    destinationSelect.addEventListener("change", syncCurrency);
-    currencyInput.addEventListener("input", syncCurrency);
-    syncCurrency();
+    const syncAccountCurrency = () => {
+      const selectedAcct = accounts.find((a) => a.id === destinationSelect.value);
+      if (selectedAcct) {
+        currencyInput.value = selectedAcct.currency;
+      }
+      syncForeign();
+    };
+    destinationSelect.addEventListener("change", syncAccountCurrency);
+    currencyInput.addEventListener("input", syncForeign);
+    syncAccountCurrency();
 
     const grid = node("div", undefined, "modal-grid");
     grid.append(
@@ -361,12 +383,6 @@ export function openQuickRecordModal(params: {
       field("支付渠道（可选）", channelSelect),
       field("入账日期（留空为今日）", dateInput),
     );
-
-    const more = node("details", undefined, "modal-more");
-    more.append(node("summary", "外币与备注（可选）"));
-    const moreGrid = node("div", undefined, "modal-grid");
-    moreGrid.append(field("币种", currencyInput), baseWrap, field("备注", noteInput));
-    more.append(moreGrid);
 
     const submitBtn = node("button", "保存收入", "primary");
     submitBtn.type = "submit";
@@ -384,6 +400,11 @@ export function openQuickRecordModal(params: {
       showError("");
       submitBtn.disabled = true;
       try {
+        const selectedAcct = accounts.find((a) => a.id === destinationSelect.value);
+        const cur = currencyInput.value.trim().toUpperCase();
+        if (selectedAcct && selectedAcct.currency !== cur) {
+          throw new Error(`所选入账账户币种为 ${selectedAcct.currency}，请与币种栏保持一致。`);
+        }
         const payload = buildQuickIncomePayload({
           title: titleInput.value,
           counterparty: counterpartyInput.value,
@@ -424,8 +445,10 @@ export function openQuickRecordModal(params: {
       return;
     }
 
+    const activeFunding = accounts.filter((a) => !a.is_archived && a.account_kind === "funding_account");
     const fromSelect = makeSelect("from_account_id", fundingOpts, fundingOpts[0]?.value ?? "");
-    const toSelect = makeSelect("to_account_id", fundingOpts, fundingOpts[1]?.value ?? "");
+    const toSelect = node("select");
+    toSelect.name = "to_account_id";
     const typeSelect = makeSelect("transfer_type", TRANSFER_TYPE_OPTIONS, "bank_transfer");
     const amountInput = textInput("amount", "");
     amountInput.required = true;
@@ -440,23 +463,43 @@ export function openQuickRecordModal(params: {
     const baseAmountInput = textInput("base_amount", "");
     baseAmountInput.inputMode = "decimal";
     const baseWrap = field(`折合本位币（${space.base_currency}）`, baseAmountInput);
+    const sameCurrencyHint = node("p", "", "review-block-hint");
+    sameCurrencyHint.hidden = true;
 
-    const resolveCurrency = () =>
-      accounts.find((a) => a.id === fromSelect.value)?.currency ?? space.base_currency;
+    const submitBtn = node("button", "保存流转", "primary");
+    submitBtn.type = "submit";
 
-    const syncCurrency = () => {
+    const resolveCurrency = () => resolveAccountCurrency(activeFunding, fromSelect.value, space.base_currency);
+
+    const syncCurrencyAndPeers = () => {
       const cur = resolveCurrency();
+      const prevTo = toSelect.value;
+      const peers = activeFunding.filter((a) => a.id !== fromSelect.value && a.currency === cur);
+      toSelect.replaceChildren();
+      if (peers.length === 0) {
+        toSelect.add(new Option(`当前币种（${cur}）暂无其他可用资金账户`, ""));
+        sameCurrencyHint.textContent = `内部流转仅支持同币种账户互转；当前币种（${cur}）仅有 1 个资金账户。`;
+        sameCurrencyHint.hidden = false;
+        submitBtn.disabled = true;
+      } else {
+        for (const acct of peers) {
+          toSelect.add(new Option(`${acct.name}（${acct.currency}）`, acct.id));
+        }
+        toSelect.value = peers.some((a) => a.id === prevTo) ? prevTo : peers[0]!.id;
+        sameCurrencyHint.hidden = true;
+        submitBtn.disabled = false;
+      }
       const foreign = cur !== space.base_currency;
       baseWrap.hidden = !foreign;
       baseAmountInput.required = foreign;
     };
-    fromSelect.addEventListener("change", syncCurrency);
-    syncCurrency();
+    fromSelect.addEventListener("change", syncCurrencyAndPeers);
+    syncCurrencyAndPeers();
 
     const grid = node("div", undefined, "modal-grid");
     grid.append(
       field("转出账户", fromSelect),
-      field("转入账户", toSelect),
+      field("转入账户（仅同币种）", toSelect),
       field("流转类型", typeSelect),
       field("金额（元）", amountInput),
       baseWrap,
@@ -464,8 +507,6 @@ export function openQuickRecordModal(params: {
       field("备注（可选）", noteInput),
     );
 
-    const submitBtn = node("button", "保存流转", "primary");
-    submitBtn.type = "submit";
     const cancelBtn = node("button", "取消");
     cancelBtn.type = "button";
     cancelBtn.addEventListener("click", () => dialog.close());
@@ -473,7 +514,8 @@ export function openQuickRecordModal(params: {
     actions.append(cancelBtn, submitBtn);
 
     form.append(
-      node("p", "账户间互转、信用卡还款、零钱充值均不计入日常收支总额。", "muted detail"),
+      node("p", "账户间互转、信用卡还款、零钱充值均不计入日常收支总额（仅支持同币种互转）。", "muted detail"),
+      sameCurrencyHint,
       grid,
       actions,
     );
@@ -484,10 +526,14 @@ export function openQuickRecordModal(params: {
       showError("");
       submitBtn.disabled = true;
       try {
-        const currency = resolveCurrency();
+        const fromAcct = activeFunding.find((a) => a.id === fromSelect.value);
+        const toAcct = activeFunding.find((a) => a.id === toSelect.value);
+        const currency = fromAcct?.currency ?? space.base_currency;
         const payload = buildQuickTransferPayload({
           fromAccountId: fromSelect.value,
           toAccountId: toSelect.value,
+          ...(fromAcct ? { fromAccountCurrency: fromAcct.currency } : {}),
+          ...(toAcct ? { toAccountCurrency: toAcct.currency } : {}),
           transferType: typeSelect.value as TransferType,
           amountYuan: amountInput.value,
           currency,
@@ -521,7 +567,8 @@ export function openQuickRecordModal(params: {
     amountInput.inputMode = "decimal";
     amountInput.placeholder = "例如 28.50";
 
-    const currencyInput = textInput("currency", space.base_currency);
+    const defaultDest = fundingOpts[0]?.value ?? "";
+    const currencyInput = textInput("currency", resolveAccountCurrency(accounts, defaultDest, space.base_currency));
     currencyInput.required = true;
     currencyInput.maxLength = 3;
 
@@ -533,12 +580,19 @@ export function openQuickRecordModal(params: {
     counterpartyInput.maxLength = 200;
     counterpartyInput.placeholder = "未关联原消费时可填商户名";
 
-    const destinationSelect = makeSelect("destination_account_id", [{ value: "", label: "暂不指定" }, ...fundingOpts], fundingOpts[0]?.value ?? "");
+    const destinationSelect = makeSelect("destination_account_id", [{ value: "", label: "暂不指定" }, ...fundingOpts], defaultDest);
     const channelSelect = makeSelect("channel_account_id", [{ value: "", label: "无渠道 / 直连" }, ...channelOpts], "");
     const dateInput = textInput("refunded_on", "", "date");
     const noteInput = textInput("note", "");
     noteInput.maxLength = 500;
     noteInput.placeholder = "可选备注";
+
+    let lastAutoFilledAmount = "";
+    const syncCurrency = () => {
+      const foreign = currencyInput.value.trim().toUpperCase() !== space.base_currency;
+      baseWrap.hidden = !foreign;
+      baseAmountInput.required = foreign;
+    };
 
     const picker = createExpenseSearchPicker({
       api,
@@ -548,21 +602,34 @@ export function openQuickRecordModal(params: {
       placeholder: "不关联原单（记为待核退款）",
       onChange: (item) => {
         if (item) {
-          const remaining = Math.max(0, item.allocated_base_cents - item.refunded_principal_base_cents);
-          if (!amountInput.value.trim() && remaining > 0) {
-            amountInput.value = centsToYuanInput(item.allocated_order_cents ?? remaining);
+          const remainingOrder = computeRefundableOrderCents(item);
+          if (!amountInput.value.trim() || amountInput.value.trim() === lastAutoFilledAmount) {
+            lastAutoFilledAmount = remainingOrder > 0 ? centsToYuanInput(remainingOrder) : "";
+            amountInput.value = lastAutoFilledAmount;
           }
-          if (item.order_currency) currencyInput.value = item.order_currency;
+          const targetCur = item.order_currency ?? space.base_currency;
+          currencyInput.value = targetCur;
+          const currentDest = accounts.find((a) => a.id === destinationSelect.value);
+          if (currentDest && currentDest.currency !== targetCur) {
+            const matchingDest = accounts.find(
+              (a) => !a.is_archived && a.account_kind === "funding_account" && a.currency === targetCur,
+            );
+            destinationSelect.value = matchingDest?.id ?? "";
+          }
           syncCurrency();
         }
       },
     });
 
-    const syncCurrency = () => {
-      const foreign = currencyInput.value.trim().toUpperCase() !== space.base_currency;
-      baseWrap.hidden = !foreign;
-      baseAmountInput.required = foreign;
-    };
+    destinationSelect.addEventListener("change", () => {
+      if (!picker.select.value) {
+        const selectedAcct = accounts.find((a) => a.id === destinationSelect.value);
+        if (selectedAcct) {
+          currencyInput.value = selectedAcct.currency;
+          syncCurrency();
+        }
+      }
+    });
     currencyInput.addEventListener("input", syncCurrency);
     syncCurrency();
 
@@ -597,6 +664,11 @@ export function openQuickRecordModal(params: {
       showError("");
       submitBtn.disabled = true;
       try {
+        const destAcct = accounts.find((a) => a.id === destinationSelect.value);
+        const cur = currencyInput.value.trim().toUpperCase();
+        if (destAcct && destAcct.currency !== cur) {
+          throw new Error(`所选退款入账账户币种为 ${destAcct.currency}，与退款币种 ${cur} 不一致。`);
+        }
         const payload = buildQuickRefundPayload({
           orderItemId: picker.select.value,
           counterparty: counterpartyInput.value,
