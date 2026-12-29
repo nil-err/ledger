@@ -852,4 +852,536 @@ final class ReviewRegressionTests: XCTestCase {
       "2026-12-30"
     )
   }
+
+  // MARK: - R2 P1-1: Normal 401 during in-flight rotation waits instead of cancelling rotation; selectSpace & revokeSession preserve sentCredentials; refresh 401 handled directly.
+  func testR2_P1_1_InFlightRotationNotCancelledByOldToken401AndSentCredentialsTracked() async throws {
+    let clock = MutableClock()
+    let day0 = clock.now
+    let releaseRefresh = LockedBox<CheckedContinuation<Void, Never>?>(nil)
+    let releaseSelectSpace = LockedBox<CheckedContinuation<Void, Never>?>(nil)
+    let releaseRevokeDevice = LockedBox<CheckedContinuation<Void, Never>?>(nil)
+    let refreshCounter = LockedBox(0)
+    let failRefreshWith401 = LockedBox(false)
+
+    let transport = MockHTTPTransport { req in
+      if req.url.path == "/api/mobile/auth/refresh" {
+        if failRefreshWith401.value {
+          return try TestFixtures.problemResponse(status: 401, code: "session_expired")
+        }
+        let n = refreshCounter.withLock { c -> Int in
+          c += 1
+          return c
+        }
+        await withCheckedContinuation { cont in
+          releaseRefresh.withLock { $0 = cont }
+        }
+        let exp = SpaceDateHelper.formatISO8601(clock.now.addingTimeInterval(30 * 24 * 60 * 60))
+        let abs = SpaceDateHelper.formatISO8601(day0.addingTimeInterval(90 * 24 * 60 * 60))
+        return try TestFixtures.jsonResponse(
+          MobileSessionDTO(
+            token: "ldg_app_ROTATED_V\(n + 1)_00000000000000000000000000",
+            sessionID: "ses_v\(n + 1)",
+            expiresAt: exp,
+            absoluteExpiresAt: abs
+          )
+        )
+      }
+      if req.url.path.hasSuffix("/default") {
+        await withCheckedContinuation { cont in
+          releaseSelectSpace.withLock { $0 = cont }
+        }
+        return try TestFixtures.problemResponse(status: 401, code: "session_expired")
+      }
+      if req.url.path == "/api/mobile/auth/sessions/ses_other" {
+        await withCheckedContinuation { cont in
+          releaseRevokeDevice.withLock { $0 = cont }
+        }
+        return try TestFixtures.problemResponse(status: 401, code: "session_expired")
+      }
+      return HTTPResponse(statusCode: 204)
+    }
+
+    let (auth, _, _, _, _) = makeStack(transport: transport, clock: clock)
+    try await auth.establishAuthenticatedSession(
+      origin: TestFixtures.originA,
+      response: TestFixtures.loginResponse(
+        userID: "usr_alice",
+        displayName: "Alice",
+        token: "ldg_app_INITIAL_V1_000000000000000000000000000",
+        now: day0,
+        spaces: [TestFixtures.sharedSpace, spaceB]
+      )
+    )
+    let v1Creds = try XCTUnwrap(auth.activeSession?.credentials)
+    XCTAssertEqual(v1Creds.tokenVersion, 1)
+
+    // 1. Start silent refresh (still in flight -> activeSession is STILL tokenVersion 1!).
+    clock.advance(days: 8)
+    let refreshTask1 = Task { @MainActor in
+      await auth.refreshSessionIfNeeded()
+    }
+    await waitUntil { releaseRefresh.value != nil }
+    XCTAssertNotNil(releaseRefresh.value)
+
+    // A normal request that used v1 arrives with 401 BEFORE refresh v2 lands!
+    let normal401Error = LedgerAPIError.serverError(.init(statusCode: 401, code: "session_expired"))
+    let normal401Task = Task { @MainActor in
+      await auth.handlePassiveSessionInvalidation(for: v1Creds, error: normal401Error)
+    }
+    await waitUntil { auth.pendingRefreshWaiterCount == 1 }
+    XCTAssertEqual(auth.pendingRefreshWaiterCount, 1, "Normal 401 MUST wait on same-gen in-flight rotation rather than cancelling it")
+    XCTAssertTrue(auth.isAuthenticated, "Must NOT evict while same-gen rotation is still in flight")
+
+    // Release rotation -> tokenVersion bumps to 2; waiting 401 re-checks tokenVersion and drops cleanly!
+    releaseRefresh.withLock { cont in
+      cont?.resume()
+      cont = nil
+    }
+    await refreshTask1.value
+    let evictedDuringRotation = await normal401Task.value
+    XCTAssertFalse(evictedDuringRotation, "Old-token 401 arriving during rotation window MUST NOT evict rotated session")
+    XCTAssertTrue(auth.isAuthenticated)
+    XCTAssertEqual(auth.activeSession?.tokenVersion, 2)
+
+    // 2. selectSpace & revokeSession MUST evaluate 401 using their actual sentCredentials (v2), NOT activeSession?.credentials (v3)!
+    let selectTask = Task { @MainActor in
+      await auth.selectSpace(spaceB.id)
+    }
+    let otherDevice = SessionSummaryDTO(
+      id: "ses_other",
+      sessionKind: "mobile",
+      platform: "ios",
+      deviceLabel: "Old iPhone",
+      createdAt: SpaceDateHelper.formatISO8601(day0),
+      lastSeenAt: nil,
+      expiresAt: SpaceDateHelper.formatISO8601(day0.addingTimeInterval(30 * 86400)),
+      absoluteExpiresAt: SpaceDateHelper.formatISO8601(day0.addingTimeInterval(90 * 86400)),
+      isCurrent: false
+    )
+    let revokeTask = Task { @MainActor in
+      await auth.revokeSession(otherDevice)
+    }
+    await waitUntil { releaseSelectSpace.value != nil && releaseRevokeDevice.value != nil }
+    XCTAssertNotNil(releaseSelectSpace.value)
+    XCTAssertNotNil(releaseRevokeDevice.value)
+
+    // Rotate token v2 -> v3 while selectSpace and revokeSession are still in flight with v2
+    clock.advance(days: 8)
+    let refreshTask2 = Task { @MainActor in
+      await auth.refreshSessionIfNeeded()
+    }
+    await waitUntil { releaseRefresh.value != nil }
+    releaseRefresh.withLock { cont in
+      cont?.resume()
+      cont = nil
+    }
+    await refreshTask2.value
+    XCTAssertEqual(auth.activeSession?.tokenVersion, 3)
+
+    // Now both stale v2 requests return 401 -> MUST NOT evict v3!
+    releaseSelectSpace.withLock { cont in
+      cont?.resume()
+      cont = nil
+    }
+    releaseRevokeDevice.withLock { cont in
+      cont?.resume()
+      cont = nil
+    }
+    await selectTask.value
+    let revoked = await revokeTask.value
+    XCTAssertFalse(revoked)
+    XCTAssertTrue(auth.isAuthenticated, "Stale v2 401 from selectSpace/revokeSession MUST NOT evict v3 session")
+    XCTAssertEqual(auth.activeSession?.tokenVersion, 3)
+
+    // 3. Refresh request's OWN 401 MUST NOT deadlock and MUST invalidate the session cleanly.
+    clock.advance(days: 8)
+    failRefreshWith401.withLock { $0 = true }
+    await auth.refreshSessionIfNeeded()
+    XCTAssertFalse(auth.isAuthenticated, "Refresh request's own 401 must immediately invalidate session without deadlocking")
+  }
+
+  // MARK: - R2 P1-2: Cold-start `/me` removing active space wipes old snapshot data, filters, and QuickLook files (both reassigned & nil space).
+  func testR2_P1_2_ColdStartRefreshMeMembershipRemovalWipesOldSpaceDataAndQuickLook() async throws {
+    let clock = MutableClock()
+    let credStore = InMemorySessionStore()
+    let meSpacesBox = LockedBox<[SpaceDTO]>([spaceB])
+    let meDefaultSpaceBox = LockedBox<String?>(spaceB.id)
+
+    let transport = MockHTTPTransport { req in
+      if req.url.path == "/api/mobile/auth/me" {
+        let me = MeResponse(
+          user: UserDTO(id: "usr_alice", displayName: "Alice", isAdmin: false),
+          defaultSpaceID: meDefaultSpaceBox.value,
+          spaces: meSpacesBox.value,
+          totpEnabled: true,
+          remainingRecoveryCodes: 8,
+          reauthExpiresAt: nil,
+          damagedObjects: nil,
+          session: nil
+        )
+        return try TestFixtures.jsonResponse(me)
+      }
+      // Offline / error for Space B so it has NO new server response and NO snapshot!
+      throw LedgerAPIError.networkError(message: "offline", isOffline: true)
+    }
+
+    let (auth, _, overview, _, quickLook) = makeStack(transport: transport, clock: clock, credentialStore: credStore)
+    let day0 = clock.now
+    let storedSession = StoredNativeSession(
+      serverOrigin: TestFixtures.originA,
+      token: "ldg_app_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      sessionID: "ses_cold",
+      userID: "usr_alice",
+      displayName: "Alice",
+      isAdmin: false,
+      issuedAt: day0,
+      expiresAt: day0.addingTimeInterval(30 * 86400),
+      absoluteExpiresAt: day0.addingTimeInterval(90 * 86400),
+      defaultSpaceID: TestFixtures.sharedSpace.id,
+      spaces: [TestFixtures.sharedSpace, spaceB]
+    )
+    try credStore.save(storedSession)
+
+    // Cold-start restores old sharedSpace and hydrates its local snapshot + QuickLook temp file + active search filter
+    await auth.restoreSessionOnColdStart()
+    let scope = try XCTUnwrap(auth.currentScope)
+    let oldSnapshot = OverviewCachePayload(
+      summary: TestFixtures.sampleSummary(spaceID: TestFixtures.sharedSpace.id, dailyExpenseCents: 88_800),
+      firstPage: QueryLedgerResponse(
+        spaceID: TestFixtures.sharedSpace.id,
+        baseCurrency: "CNY",
+        timezone: "Asia/Shanghai",
+        totalCount: 0,
+        limit: 50,
+        offset: 0,
+        hasMore: false,
+        items: [],
+        incomes: [],
+        orphanRefunds: []
+      ),
+      reviewCount: nil
+    )
+    await auth.snapshotStore.save(oldSnapshot, name: "overview_default", spaceID: TestFixtures.sharedSpace.id, scope: scope)
+    await overview.loadForActiveSpace(forceRefresh: false)
+    overview.filter.search = "old-space-secret"
+    let qlGen = await quickLook.beginPreviewGeneration()
+    let qlURL = try await quickLook.writePreviewFile(
+      data: Data("receipt-secret".utf8),
+      attachmentID: "att_old",
+      filename: "old.jpg",
+      sessionGen: scope.sessionGen,
+      previewGeneration: qlGen
+    )
+    XCTAssertEqual(overview.summary?.dailyExpenseNetBaseCents, 88_800)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: qlURL.path))
+
+    // Wire onSessionChanged identically to LedgerAppModel
+    var syncTask: Task<Void, Never>?
+    auth.onSessionChanged = { session in
+      syncTask?.cancel()
+      syncTask = Task { @MainActor in
+        if session == nil {
+          overview.resetInMemoryState(resetFilters: true)
+        } else {
+          await overview.loadForActiveSpace(forceRefresh: true)
+        }
+      }
+    }
+
+    // 1. `/me` discovers membership in sharedSpace was revoked -> reassigned to spaceB (offline, no snapshot)
+    await auth.refreshMe()
+    await syncTask?.value
+
+    XCTAssertEqual(auth.activeSession?.activeSpaceID, spaceB.id)
+    XCTAssertNil(overview.summary, "Removed space's ¥888.00 snapshot MUST be wiped immediately on /me space change")
+    XCTAssertEqual(overview.filter.search, "", "Removed space's filters MUST be cleared")
+    XCTAssertFalse(FileManager.default.fileExists(atPath: qlURL.path), "QuickLook temp file MUST be cleared on /me space removal")
+
+    // 2. `/me` returns empty spaces -> activeSpaceID becomes nil and overview stays cleanly empty!
+    let bSnapshot = OverviewCachePayload(
+      summary: TestFixtures.sampleSummary(spaceID: spaceB.id, dailyExpenseCents: 55_500),
+      firstPage: QueryLedgerResponse(
+        spaceID: spaceB.id,
+        baseCurrency: "USD",
+        timezone: "America/Los_Angeles",
+        totalCount: 0,
+        limit: 50,
+        offset: 0,
+        hasMore: false,
+        items: [],
+        incomes: [],
+        orphanRefunds: []
+      ),
+      reviewCount: nil
+    )
+    await auth.snapshotStore.save(bSnapshot, name: "overview_default", spaceID: spaceB.id, scope: scope)
+    await overview.loadForActiveSpace(forceRefresh: false)
+    XCTAssertEqual(overview.summary?.dailyExpenseNetBaseCents, 55_500)
+
+    meSpacesBox.withLock { $0 = [] }
+    meDefaultSpaceBox.withLock { $0 = nil }
+    await auth.refreshMe()
+    await syncTask?.value
+
+    XCTAssertNil(auth.activeSession?.activeSpaceID)
+    XCTAssertNil(overview.summary, "When /me leaves zero spaces, old space summary MUST be wiped")
+    XCTAssertNil(overview.activeLoadedSpaceID)
+  }
+
+  // MARK: - R2 P1-4: Cold-start locked with pending Outbox drafts allows keep-only logout (no deadlock, never destroys drafts).
+  func testR2_P1_4_ColdStartLockedWithPendingDraftsAllowsKeepOnlyLogoutWithoutDestroy() async throws {
+    let clock = MutableClock()
+    let credStore = InMemorySessionStore()
+    let transport = MockHTTPTransport { _ in HTTPResponse(statusCode: 204) }
+    let (auth, _, _, outboxStore, _) = makeStack(
+      transport: transport,
+      clock: clock,
+      credentialStore: credStore,
+      biometricEvaluator: MockBiometricEvaluator(outcome: .unavailable(reason: "未配置设备密码"))
+    )
+
+    let day0 = clock.now
+    let stored = StoredNativeSession(
+      serverOrigin: TestFixtures.originA,
+      token: "ldg_app_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      sessionID: "ses_locked",
+      userID: "usr_alice",
+      displayName: "Alice",
+      isAdmin: false,
+      issuedAt: day0,
+      expiresAt: day0.addingTimeInterval(30 * 86400),
+      absoluteExpiresAt: day0.addingTimeInterval(90 * 86400),
+      defaultSpaceID: TestFixtures.sharedSpace.id,
+      spaces: [TestFixtures.sharedSpace]
+    )
+    try credStore.save(stored)
+
+    // Stage 1 pending offline draft for Alice before cold start
+    let draft = OutboxDraft(
+      origin: TestFixtures.originA,
+      userID: "usr_alice",
+      spaceID: TestFixtures.sharedSpace.id,
+      spaceName: TestFixtures.sharedSpace.name,
+      spaceTimezone: TestFixtures.sharedSpace.timezone,
+      baseCurrency: TestFixtures.sharedSpace.baseCurrency,
+      idempotencyKey: "app_locked_draft_01",
+      createdAt: day0,
+      updatedAt: day0,
+      payload: .expense(TestFixtures.samplePurchaseRequest(idempotencyKey: "app_locked_draft_01", amountCents: 3_600))
+    )
+    try await outboxStore.upsertDraft(draft, for: stored.partition)
+
+    // Cold-start with biometric lock enabled + biometrics unavailable
+    await auth.restoreSessionOnColdStart(biometricLockEnabled: true)
+    XCTAssertTrue(auth.isLockedByBiometrics)
+    let unlocked = await auth.unlockWithBiometrics()
+    XCTAssertFalse(unlocked)
+    XCTAssertTrue(auth.isLockedByBiometrics)
+
+    // Even calling requestLogout() while locked MUST route to keep-only locked flow (never Settings destructive dialog)
+    await auth.requestLogout(isRevokeAll: true)
+    XCTAssertNil(auth.pendingLogoutConfirmation, "Settings destructive confirmation MUST NOT activate while locked")
+    let lockedConfirm = try XCTUnwrap(auth.pendingLockedLogoutConfirmation)
+    XCTAssertEqual(lockedConfirm.pendingCount, 1)
+    XCTAssertFalse(lockedConfirm.isRevokeAll)
+
+    // Confirm keep-only lock-screen logout -> cleanly exits lock screen while preserving Alice's local draft!
+    await auth.confirmLockedScreenLogout(confirmation: lockedConfirm)
+    XCTAssertFalse(auth.isAuthenticated, "Locked user with unavailable biometrics MUST be able to sign out cleanly")
+    XCTAssertFalse(auth.isLockedByBiometrics)
+    XCTAssertNil(auth.pendingLockedLogoutConfirmation)
+
+    let survivingDrafts = await outboxStore.loadDrafts(for: stored.partition, now: clock.now)
+    XCTAssertEqual(survivingDrafts.count, 1, "Lock-screen logout MUST preserve local drafts and NEVER destroy them")
+    XCTAssertEqual(survivingDrafts.first?.idempotencyKey, "app_locked_draft_01")
+  }
+
+  // MARK: - R2 P1-5: Server-committed Stage 1 with local Outbox write failure returns committedLocallyUnpersisted and NEVER double-POSTs Stage 1.
+  func testR2_P1_5_ServerCommittedLocalOutboxWriteFailureNeverDoublePostsStageOne() async throws {
+    let clock = MutableClock()
+    let stage1Posts = LockedBox(0)
+    let attachmentUploads = LockedBox(0)
+    let outboxURLBox = LockedBox<URL?>(nil)
+
+    let transport = MockHTTPTransport { req in
+      if req.url.path.hasSuffix("/purchases") {
+        stage1Posts.withLock { $0 += 1 }
+        // Simulate local storage corruption / write failure AFTER server commits Stage 1!
+        if let url = outboxURLBox.value {
+          try Data("{corrupt-after-server-commit".utf8).write(to: url, options: .atomic)
+        }
+        let resp = PurchaseRecordResponse(
+          spaceID: TestFixtures.sharedSpace.id,
+          payment: .init(id: "pay_srv_99", amountCents: 4_800, baseAmountCents: 4_800, currency: "CNY", paidOn: "2026-12-30"),
+          order: .init(id: "ord_srv_99"),
+          items: [.init(id: "oi_srv_99")],
+          idempotentReplay: false
+        )
+        return try TestFixtures.jsonResponse(resp, status: 201)
+      }
+      if req.url.path.hasSuffix("/files") {
+        attachmentUploads.withLock { $0 += 1 }
+        return try TestFixtures.jsonResponse(
+          UploadAttachmentResponse(
+            file: AttachmentDTO(
+              id: "att_srv_99",
+              spaceID: TestFixtures.sharedSpace.id,
+              filename: "receipt.jpg",
+              mimeType: "image/jpeg",
+              sizeBytes: 4,
+              sha256: "abc",
+              uploadedByUserID: "usr_alice",
+              createdAt: "2026-12-30T00:00:00Z"
+            )
+          ),
+          status: 201
+        )
+      }
+      return HTTPResponse(statusCode: 204)
+    }
+
+    let (auth, coordinator, _, outboxStore, _) = makeStack(transport: transport, clock: clock)
+    try await auth.establishAuthenticatedSession(
+      origin: TestFixtures.originA,
+      response: TestFixtures.loginResponse(
+        userID: "usr_alice",
+        displayName: "Alice",
+        token: "ldg_app_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        now: clock.now
+      )
+    )
+    let partition = try XCTUnwrap(auth.activeSession?.partition)
+    let outboxURL = try await outboxStore.outboxFileURL(for: partition)
+    outboxURLBox.withLock { $0 = outboxURL }
+    await coordinator.syncWithActiveSession()
+
+    let receipt = PendingUploadAttachment(filename: "receipt.jpg", mimeType: "image/jpeg", data: Data([0xFF, 0xD8, 0xFF, 0xE0]))
+    let firstOutcome = try await coordinator.submitNewRecord(
+      space: TestFixtures.sharedSpace,
+      payload: .expense(TestFixtures.samplePurchaseRequest(idempotencyKey: "app_r2_p1_5_key", amountCents: 4_800)),
+      attachments: [receipt],
+      idempotencyKey: "app_r2_p1_5_key"
+    )
+
+    guard case .committedLocallyUnpersisted(let committedDraft, _, _) = firstOutcome else {
+      return XCTFail("Expected committedLocallyUnpersisted, got \(firstOutcome)")
+    }
+    XCTAssertEqual(stage1Posts.value, 1)
+    XCTAssertEqual(committedDraft.confirmedRecord?.resourceID, "pay_srv_99")
+    XCTAssertEqual(committedDraft.idempotencyKey, "app_r2_p1_5_key")
+
+    // Retry while local storage is still corrupted -> stays committedLocallyUnpersisted with ZERO extra Stage 1 POSTs!
+    let retryWhileBroken = await coordinator.retryLocalPersistenceAndAttachments(for: committedDraft)
+    if case .committedLocallyUnpersisted = retryWhileBroken {
+      // expected
+    } else {
+      XCTFail("Expected committedLocallyUnpersisted while storage still broken, got \(retryWhileBroken)")
+    }
+    XCTAssertEqual(stage1Posts.value, 1, "Retry MUST NEVER re-POST Stage 1!")
+
+    // Once storage recovers, retryLocalPersistenceAndAttachments persists locally & uploads ONLY Stage 2 receipt -> STILL 1 Stage 1 POST!
+    try FileManager.default.removeItem(at: outboxURL)
+    let retryRecovered = await coordinator.retryLocalPersistenceAndAttachments(for: committedDraft)
+    XCTAssertEqual(retryRecovered, .confirmed(resourceID: "pay_srv_99", replayed: false))
+    XCTAssertEqual(stage1Posts.value, 1, "Stage 1 MUST NEVER be called twice after server confirmation")
+    XCTAssertEqual(attachmentUploads.value, 1, "Stage 2 receipt upload must complete during local recovery")
+  }
+
+  // MARK: - R2 P1-6 & R2 P1-3: Explicit picker context binding (zero fallback to currentScope, rejects missing/switched/target-mismatched/obscured with 0 requests).
+  func testR2_P1_6_ExplicitPickerContextRejectsMissingSwitchedTargetMismatchAndObscuredZeroRequests() async throws {
+    let clock = MutableClock()
+    let transport = MockHTTPTransport { _ in
+      XCTFail("Zero HTTP requests may be sent when bound picker context is missing, mismatched, obscured, or switched")
+      return HTTPResponse(statusCode: 500)
+    }
+    let (auth, _, _, _, _) = makeStack(transport: transport, clock: clock)
+    try await auth.establishAuthenticatedSession(
+      origin: TestFixtures.originA,
+      response: TestFixtures.loginResponse(
+        userID: "usr_alice",
+        displayName: "Alice",
+        token: "ldg_app_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        now: clock.now
+      )
+    )
+    let aliceScope = try XCTUnwrap(auth.currentScope)
+    let sample = PendingUploadAttachment(filename: "r.jpg", mimeType: "image/jpeg", data: Data([0xFF, 0xD8, 0xFF, 0xE0]))
+
+    // 1. Missing binding (`nil`) MUST NOT fall back to `auth.currentScope`!
+    do {
+      _ = try await auth.uploadAttachmentWithBoundContext(
+        nil,
+        currentSpaceID: TestFixtures.sharedSpace.id,
+        currentTargetType: .payment,
+        currentTargetID: "pay_01",
+        attachment: sample
+      )
+      XCTFail("Missing bound picker context MUST fail without falling back to currentScope")
+    } catch LedgerAPIError.sessionScopeChanged {
+      // expected
+    }
+
+    let boundCtx = BoundAttachmentPickerContext(
+      expectedScope: aliceScope,
+      spaceID: TestFixtures.sharedSpace.id,
+      targetType: .payment,
+      targetID: "pay_01"
+    )
+
+    // 2. Target entry changed (`pay_01` -> `pay_02`) MUST reject silently!
+    do {
+      _ = try await auth.uploadAttachmentWithBoundContext(
+        boundCtx,
+        currentSpaceID: TestFixtures.sharedSpace.id,
+        currentTargetType: .payment,
+        currentTargetID: "pay_02",
+        attachment: sample
+      )
+      XCTFail("Mismatched targetID MUST reject upload")
+    } catch LedgerAPIError.sessionScopeChanged {
+      // expected
+    }
+
+    // 3. Privacy mask / biometric lock active (`shouldObscureContent == true`) MUST reject!
+    auth.handleIOSScenePhase(.background, privacyMaskEnabled: true, biometricLockEnabled: false, biometricTimeout: .oneMinute)
+    XCTAssertTrue(auth.shouldObscureContent)
+    do {
+      _ = try await auth.uploadAttachmentWithBoundContext(
+        boundCtx,
+        currentSpaceID: TestFixtures.sharedSpace.id,
+        currentTargetType: .payment,
+        currentTargetID: "pay_01",
+        attachment: sample
+      )
+      XCTFail("Obscured/locked state MUST reject attachment upload")
+    } catch LedgerAPIError.sessionScopeChanged {
+      // expected
+    }
+    auth.handleIOSScenePhase(.active, privacyMaskEnabled: true, biometricLockEnabled: false, biometricTimeout: .oneMinute)
+
+    // 4. Account/origin switched to Bob -> Alice's bound context MUST reject with 0 requests!
+    try await auth.establishAuthenticatedSession(
+      origin: originB,
+      response: TestFixtures.loginResponse(
+        userID: "usr_bob",
+        displayName: "Bob",
+        token: "ldg_app_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        now: clock.now
+      )
+    )
+    do {
+      _ = try await auth.uploadAttachmentWithBoundContext(
+        boundCtx,
+        currentSpaceID: TestFixtures.sharedSpace.id,
+        currentTargetType: .payment,
+        currentTargetID: "pay_01",
+        attachment: sample
+      )
+      XCTFail("Switched account MUST reject prior account's bound picker context")
+    } catch LedgerAPIError.sessionScopeChanged {
+      // expected
+    }
+
+    XCTAssertEqual(transport.recordedRequests.count, 0)
+  }
 }

@@ -75,10 +75,13 @@ public struct PrivacyLockOverlay: View {
   }
 }
 
-/// P1-5: Covers ALL presentation layers (root windows, Sheets, and macOS Settings window) whenever
-/// `authStore.shouldObscureContent` (`showPrivacyMask || isLockedByBiometrics`) is active.
+/// P1-5 + R2 P1-4: Covers ALL presentation layers (root windows, Sheets, and macOS Settings window) whenever
+/// `authStore.shouldObscureContent` (`showPrivacyMask || isLockedByBiometrics`) is active, and hosts an
+/// independent keep-only logout confirmation dialog when locked with pending drafts so cold-start lock screen
+/// never deadlocks (even when `SettingsView` is unmounted) and never exposes draft destruction before unlock.
 public struct LedgerPrivacyProtectedModifier: ViewModifier {
   @Bindable public var authStore: AuthSessionStore
+  @State private var lockedLogoutConfirmation: LogoutOutboxConfirmation?
 
   public func body(content: Content) -> some View {
     ZStack {
@@ -93,10 +96,45 @@ public struct LedgerPrivacyProtectedModifier: ViewModifier {
             Task { _ = await authStore.unlockWithBiometrics() }
           },
           onSignOut: authStore.isLockedByBiometrics ? {
-            Task { await authStore.requestLogout(isRevokeAll: false) }
+            Task {
+              lockedLogoutConfirmation = await authStore.requestLockedScreenLogout()
+            }
           } : nil
         )
       }
+    }
+    .onChange(of: authStore.isLockedByBiometrics) { _, locked in
+      if !locked {
+        lockedLogoutConfirmation = nil
+      }
+    }
+    .onChange(of: authStore.sessionGen) { _, _ in
+      lockedLogoutConfirmation = nil
+    }
+    .confirmationDialog(
+      "保留本地草稿并退出登录？",
+      isPresented: Binding(
+        get: { lockedLogoutConfirmation != nil },
+        set: { isPresented in
+          if !isPresented, let pending = lockedLogoutConfirmation {
+            lockedLogoutConfirmation = nil
+            authStore.cancelLockedScreenLogout(confirmationID: pending.id)
+          }
+        }
+      ),
+      presenting: lockedLogoutConfirmation
+    ) { confirm in
+      // R2 P1-4: Lock-screen confirmation ONLY allows keep-local-drafts logout or cancel — NEVER destroy!
+      Button("保留 \(confirm.pendingCount) 笔草稿并退出登录") {
+        lockedLogoutConfirmation = nil
+        Task { await authStore.confirmLockedScreenLogout(confirmation: confirm) }
+      }
+      Button("取消", role: .cancel) {
+        lockedLogoutConfirmation = nil
+        authStore.cancelLockedScreenLogout(confirmationID: confirm.id)
+      }
+    } message: { confirm in
+      Text("当前处于未解锁状态。为保护本地未提交的 \(confirm.pendingCount) 笔记账草稿，本次退出将仅安全保留草稿（切换其他账号登录时完全不可见），不可在锁屏状态销毁。")
     }
   }
 }

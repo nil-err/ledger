@@ -58,6 +58,7 @@ public final class OverviewStore {
   private var searchDebounceTask: Task<Void, Never>?
   private var loadedPartition: SubjectPartition?
   private var cancellationHookID: UUID?
+  private var spaceChangedHookID: UUID?
   private let pageSize: Int = 50
 
   public init(
@@ -73,6 +74,11 @@ public final class OverviewStore {
 
     self.cancellationHookID = authStore.registerSessionCancellationHook { [weak self] in
       self?.cancelAllTasks()
+    }
+    // R2 P1-2: Synchronously wipe displayed balances, streams, and filters whenever activeSpaceID changes
+    // (including cold-start `/me` discovering membership removal -> reassigned space or `nil`).
+    self.spaceChangedHookID = authStore.registerActiveSpaceChangedHook { [weak self] _ in
+      self?.resetInMemoryState(resetFilters: true)
     }
   }
 
@@ -196,14 +202,9 @@ public final class OverviewStore {
     if didChangeSubject {
       resetInMemoryState(resetFilters: true)
     } else if didChangeSpace {
-      // P1-8: Immediately clear prior Space's balances, items, charts & space-scoped filters
-      // so an offline switch to a Space without snapshot NEVER displays the old Space's totals!
-      cancelAllTasks()
-      clearDisplayedSpaceData()
-      filter.search = ""
-      filter.categoryID = nil
-      filter.fundingAccountID = nil
-      filter.channelAccountID = nil
+      // P1-8 + R2 P1-2: Immediately clear prior Space's balances, items, charts & ALL filters
+      // so switching spaces (or `/me` removing membership) NEVER retains stale totals or filters!
+      resetInMemoryState(resetFilters: true)
     }
 
     loadedPartition = partition

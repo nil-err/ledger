@@ -78,6 +78,16 @@ public struct OverviewView: View {
     }
     .sheet(isPresented: $isFilterSheetPresented) {
       OverviewFilterSheet(overviewStore: overviewStore)
+        .ledgerPrivacyProtected(authStore: authStore)
+    }
+    .onChange(of: authStore.shouldObscureContent) { _, obscured in
+      // R2 P1-3: Dismiss filter sheet immediately when privacy mask or biometric lock activates.
+      if obscured {
+        isFilterSheetPresented = false
+      }
+    }
+    .onChange(of: authStore.activeSession?.activeSpaceID) { _, _ in
+      isFilterSheetPresented = false
     }
     .onChange(of: appModel.searchFocusTrigger) { _, _ in
       isSearchFocused = true

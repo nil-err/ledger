@@ -5,6 +5,10 @@ public enum QuickRecordSubmitOutcome: Equatable, Sendable {
   case confirmed(resourceID: String, replayed: Bool)
   case savedOffline(draft: OutboxDraft)
   case recordConfirmedAttachmentsPartial(draft: OutboxDraft, failedCount: Int)
+  /// R2 P1-5: Stage 1 ALREADY committed on the server (carrying `confirmedRecord` & original `idempotencyKey`),
+  /// but local Outbox persistence failed. UI MUST freeze the form & key and allow ONLY local persistence /
+  /// Stage 2 attachment retry or dismiss+refresh — NEVER re-POST Stage 1!
+  case committedLocallyUnpersisted(draft: OutboxDraft, replayed: Bool, message: String)
   case stoppedUnknownAfter7d(draft: OutboxDraft)
   case needsAttention(draft: OutboxDraft, message: String)
   case storageError(message: String)
@@ -200,6 +204,66 @@ public final class OutboxCoordinator {
     return await task.value
   }
 
+  /// R2 P1-5: Retries ONLY local Outbox persistence and pending Stage 2 receipt uploads for a draft whose
+  /// Stage 1 record was ALREADY committed on the server (`confirmedRecord != nil`).
+  /// Structurally NEVER invokes Stage 1 (`executeStageOne`) so duplicate record creation is impossible!
+  public func retryLocalPersistenceAndAttachments(
+    for committedDraft: OutboxDraft
+  ) async -> QuickRecordSubmitOutcome {
+    guard committedDraft.confirmedRecord != nil else {
+      return .storageError(message: "缺少服务端已入账凭证，无法执行仅本地保存恢复。")
+    }
+    guard let session = authStore.activeSession,
+          session.origin == committedDraft.origin,
+          session.user.id == committedDraft.userID
+    else {
+      return .sessionInvalidated
+    }
+
+    let frozenScope = session.scope
+    let partition = session.partition
+    let partitionEpoch = await outboxStore.currentEpoch(for: partition)
+
+    let taskID = UUID()
+    let task = Task<QuickRecordSubmitOutcome, Never> { @MainActor [weak self] in
+      guard let self else { return .sessionInvalidated }
+      defer {
+        self.activeSubmissionTasks.removeValue(forKey: taskID)
+        if self.submittingDraftID == committedDraft.id {
+          self.submittingDraftID = nil
+        }
+      }
+      var draft = committedDraft
+      self.submittingDraftID = draft.id
+      draft.updatedAt = self.clock()
+
+      do {
+        try await self.outboxStore.upsertDraft(draft, for: partition, expectedEpoch: partitionEpoch)
+        self.storageErrorMessage = nil
+      } catch let error as OutboxStoreError where error == .partitionInvalidated {
+        return .sessionInvalidated
+      } catch {
+        self.storageErrorMessage = error.localizedDescription
+        return .committedLocallyUnpersisted(
+          draft: draft,
+          replayed: false,
+          message: error.localizedDescription
+        )
+      }
+
+      await self.reloadCurrentPartition()
+      return await self.finishStageTwoAndFinalize(
+        draft: draft,
+        replayed: false,
+        frozenScope: frozenScope,
+        partition: partition,
+        partitionEpoch: partitionEpoch
+      )
+    }
+    activeSubmissionTasks[taskID] = task
+    return await task.value
+  }
+
   private func runTrackedSubmission(
     id: UUID,
     frozenScope: SessionScope,
@@ -279,11 +343,21 @@ public final class OutboxCoordinator {
         replayed = confirmed.replayed
         do {
           try await outboxStore.upsertDraft(draft, for: partition, expectedEpoch: partitionEpoch)
+          storageErrorMessage = nil
         } catch let error as OutboxStoreError where error == .partitionInvalidated {
           return .sessionInvalidated
         } catch {
+          // R2 P1-5: Server ALREADY committed Stage 1! Return `.committedLocallyUnpersisted` carrying the
+          // confirmed record link & original idempotencyKey so the UI freezes form fields and NEVER re-POSTs.
           storageErrorMessage = error.localizedDescription
-          return .storageError(message: error.localizedDescription)
+          if authStore.isCurrentScope(frozenScope), let onRecordConfirmed {
+            await onRecordConfirmed()
+          }
+          return .committedLocallyUnpersisted(
+            draft: draft,
+            replayed: replayed,
+            message: error.localizedDescription
+          )
         }
         await reloadCurrentPartition()
       } catch let error as LedgerAPIError {
@@ -307,6 +381,26 @@ public final class OutboxCoordinator {
         )
       }
     }
+
+    return await finishStageTwoAndFinalize(
+      draft: draft,
+      replayed: replayed,
+      frozenScope: frozenScope,
+      partition: partition,
+      partitionEpoch: partitionEpoch
+    )
+  }
+
+  /// Executes Stage 2 receipt uploads (if any) and final local cleanup ONLY for an already-confirmed record.
+  /// Stage 1 is structurally unreachable here.
+  private func finishStageTwoAndFinalize(
+    draft initialDraft: OutboxDraft,
+    replayed: Bool,
+    frozenScope: SessionScope,
+    partition: SubjectPartition,
+    partitionEpoch: UInt64
+  ) async -> QuickRecordSubmitOutcome {
+    var draft = initialDraft
 
     // MARK: Stage 2 — Receipt Attachments Upload (only pending/failed attachments, never re-runs Stage 1)
     if let paymentID = draft.confirmedRecord?.paymentID, draft.pendingAttachmentCount > 0 {
@@ -353,16 +447,24 @@ public final class OutboxCoordinator {
           return .sessionInvalidated
         } catch let error as LedgerAPIError {
           if error.isSessionInvalidated {
+            let evicted = await authStore.handlePassiveSessionInvalidation(for: stage2Creds, error: error)
+            if evicted {
+              draft.stagedAttachments[idx].uploadStatus = .failed
+              draft.stagedAttachments[idx].lastError = error.localizedDescription
+              draft.status = .pending
+              draft.lastErrorCode = error.serverCode
+              draft.lastErrorMessage = "账单已入账，但小票上传因会话失效中断；重登录后可仅补传小票。"
+              draft.updatedAt = clock()
+              try? await outboxStore.upsertDraft(draft, for: partition, expectedEpoch: partitionEpoch)
+              await syncWithActiveSession()
+              return .sessionInvalidated
+            }
+            // R2 P1-1: Stale tokenVersion 401 during rotation — session stayed alive; mark attachment for safe retry.
+            failedCount += 1
             draft.stagedAttachments[idx].uploadStatus = .failed
-            draft.stagedAttachments[idx].lastError = error.localizedDescription
-            draft.status = .pending
-            draft.lastErrorCode = error.serverCode
-            draft.lastErrorMessage = "账单已入账，但小票上传因会话失效中断；重登录后可仅补传小票。"
-            draft.updatedAt = clock()
-            try? await outboxStore.upsertDraft(draft, for: partition, expectedEpoch: partitionEpoch)
-            await authStore.handlePassiveSessionInvalidation(for: stage2Creds, error: error)
-            await syncWithActiveSession()
-            return .sessionInvalidated
+            draft.stagedAttachments[idx].lastError = "令牌刚完成刷新，请重试补传小票。"
+            if firstError == nil { firstError = draft.stagedAttachments[idx].lastError }
+            continue
           }
           failedCount += 1
           draft.stagedAttachments[idx].uploadStatus = .failed
@@ -383,7 +485,21 @@ public final class OutboxCoordinator {
         draft.lastErrorCode = "attachment_upload_partial"
         draft.lastErrorMessage = "账单已正式入账，但有 \(failedCount) 张小票上传失败（\(firstError ?? "请重试")）。重试仅补传小票，不会重复记账。"
         draft.updatedAt = clock()
-        try? await outboxStore.upsertDraft(draft, for: partition, expectedEpoch: partitionEpoch)
+        do {
+          try await outboxStore.upsertDraft(draft, for: partition, expectedEpoch: partitionEpoch)
+        } catch let error as OutboxStoreError where error == .partitionInvalidated {
+          return .sessionInvalidated
+        } catch {
+          storageErrorMessage = error.localizedDescription
+          if authStore.isCurrentScope(frozenScope), let onRecordConfirmed {
+            await onRecordConfirmed()
+          }
+          return .committedLocallyUnpersisted(
+            draft: draft,
+            replayed: replayed,
+            message: error.localizedDescription
+          )
+        }
         await reloadCurrentPartition()
         if authStore.isCurrentScope(frozenScope), let onRecordConfirmed {
           await onRecordConfirmed()

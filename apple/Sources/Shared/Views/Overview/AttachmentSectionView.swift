@@ -24,12 +24,13 @@ public struct AttachmentSectionView: View {
   @State private var previewURLs: [URL] = []
   @State private var downloadingID: String?
   @State private var selectedPhotoItem: PhotosPickerItem?
+  @State private var isPhotoPickerPresented = false
   @State private var isFileImporterPresented = false
   @State private var isCameraPresented = false
   @State private var pendingDeleteAttachment: AttachmentDTO?
 
-  // P0-1 & P1-7: Frozen picker scopes + tracked cancellable tasks
-  @State private var frozenPickerScope: SessionScope?
+  // P0-1 + P1-7 + R2 P1-6: Explicit pre-bound picker context (NEVER falls back to currentScope) + cancellable tasks
+  @State private var boundPickerContext: BoundAttachmentPickerContext?
   @State private var activeUploadTask: Task<Void, Never>?
   @State private var activeDownloadTask: Task<Void, Never>?
 
@@ -137,52 +138,82 @@ public struct AttachmentSectionView: View {
     .onChange(of: authStore.sessionGen) { _, _ in
       teardownInFlightTasksAndPreviews()
     }
+    .onChange(of: authStore.activeSession?.activeSpaceID) { _, _ in
+      // R2 P1-2: Space switch or `/me` membership removal immediately closes QuickLook & wipes temp files.
+      teardownInFlightTasksAndPreviews()
+    }
+    .onChange(of: authStore.shouldObscureContent) { _, obscured in
+      // R2 P1-3: Privacy mask / biometric lock immediately closes & wipes QuickLook and dismisses pickers!
+      if obscured {
+        teardownInFlightTasksAndPreviews()
+        isPhotoPickerPresented = false
+        isFileImporterPresented = false
+        isCameraPresented = false
+        pendingDeleteAttachment = nil
+      }
+    }
     .onDisappear {
       teardownInFlightTasksAndPreviews()
     }
     .quickLookPreview($previewURL, in: previewURLs)
+    .photosPicker(
+      isPresented: $isPhotoPickerPresented,
+      selection: $selectedPhotoItem,
+      matching: .images
+    )
     .fileImporter(
       isPresented: $isFileImporterPresented,
       allowedContentTypes: [.image, .pdf],
       allowsMultipleSelection: false
     ) { result in
-      // P0-1: Use the scope frozen BEFORE the file importer was presented!
-      let capturedScope = frozenPickerScope
-      frozenPickerScope = nil
-      handleFileImport(result, frozenScope: capturedScope)
+      // R2 P1-6: Validate explicitly bound context — NEVER fall back to currentScope!
+      let context = boundPickerContext
+      boundPickerContext = nil
+      handleFileImport(result, context: context)
     }
     .onChange(of: selectedPhotoItem) { _, newItem in
       guard let newItem else { return }
-      // P0-1: Capture frozen scope BEFORE async `loadTransferable` begins!
-      guard let capturedScope = frozenPickerScope ?? authStore.currentScope else {
+      let context = boundPickerContext
+      boundPickerContext = nil
+      // R2 P1-6: Hard rule — if explicit pre-bound context is missing, scope changed, or target mismatched,
+      // silently discard with ZERO network requests! Never fall back to `authStore.currentScope`.
+      guard let context,
+            context.isValid(
+              in: authStore,
+              currentSpaceID: spaceID,
+              currentTargetType: targetType,
+              currentTargetID: targetID
+            )
+      else {
         selectedPhotoItem = nil
         return
       }
-      frozenPickerScope = nil
       activeUploadTask?.cancel()
-      let capturedSpace = spaceID
-      let capturedTargetType = targetType
-      let capturedTargetID = targetID
       activeUploadTask = authStore.trackTask {
-        await handlePhotoSelection(
-          newItem,
-          frozenScope: capturedScope,
-          spaceID: capturedSpace,
-          targetType: capturedTargetType,
-          targetID: capturedTargetID
-        )
+        await handlePhotoSelection(newItem, context: context)
         selectedPhotoItem = nil
       }
     }
     #if os(iOS)
     .sheet(isPresented: $isCameraPresented) {
       IOSCameraPicker { captured in
-        let capturedScope = frozenPickerScope
-        frozenPickerScope = nil
+        let context = boundPickerContext
+        boundPickerContext = nil
         isCameraPresented = false
-        guard let captured, let capturedScope else { return }
-        startScopedUpload(captured, frozenScope: capturedScope)
+        guard let captured,
+              let context,
+              context.isValid(
+                in: authStore,
+                currentSpaceID: spaceID,
+                currentTargetType: targetType,
+                currentTargetID: targetID
+              )
+        else {
+          return
+        }
+        startScopedUpload(captured, context: context)
       }
+      .ledgerPrivacyProtected(authStore: authStore)
     }
     #endif
     .confirmationDialog(
@@ -208,12 +239,23 @@ public struct AttachmentSectionView: View {
     }
   }
 
+  private func makeCurrentPickerContext() -> BoundAttachmentPickerContext? {
+    guard let scope = authStore.currentScope, !authStore.shouldObscureContent else { return nil }
+    return BoundAttachmentPickerContext(
+      expectedScope: scope,
+      spaceID: spaceID,
+      targetType: targetType,
+      targetID: targetID
+    )
+  }
+
   private var uploadMenu: some View {
     HStack(spacing: DesignTokens.Spacing.sm) {
       #if os(iOS)
       if IOSCameraPicker.isCameraAvailable {
         Button {
-          frozenPickerScope = authStore.currentScope
+          guard let context = makeCurrentPickerContext() else { return }
+          boundPickerContext = context
           isCameraPresented = true
         } label: {
           Label("拍照", systemImage: "camera")
@@ -223,28 +265,21 @@ public struct AttachmentSectionView: View {
       }
       #endif
 
-      PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+      // R2 P1-6: Explicit button action binds `expectedScope` + target BEFORE presenting `.photosPicker`
+      // (replaces unreliable `simultaneousGesture` + fallback to currentScope).
+      Button {
+        guard let context = makeCurrentPickerContext() else { return }
+        boundPickerContext = context
+        isPhotoPickerPresented = true
+      } label: {
         Label("相册", systemImage: "photo")
           .font(LedgerFont.meta.weight(.semibold))
-          .foregroundStyle(DesignTokens.textPrimary)
-          .padding(.horizontal, 10)
-          .padding(.vertical, 7)
-          .background(
-            DesignTokens.bgSurface,
-            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-          )
-          .overlay(
-            RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-              .strokeBorder(DesignTokens.borderStrong, lineWidth: 1)
-          )
       }
-      .buttonStyle(.plain)
-      .simultaneousGesture(TapGesture().onEnded {
-        frozenPickerScope = authStore.currentScope
-      })
+      .buttonStyle(LedgerSecondaryButtonStyle())
 
       Button {
-        frozenPickerScope = authStore.currentScope
+        guard let context = makeCurrentPickerContext() else { return }
+        boundPickerContext = context
         isFileImporterPresented = true
       } label: {
         Label("文件", systemImage: "doc.badge.plus")
@@ -254,14 +289,14 @@ public struct AttachmentSectionView: View {
     }
   }
 
-  /// P1-7 & P0-1: Synchronously cancels in-flight downloads/uploads, invalidates preview generation,
-  /// and wipes QuickLook temporary files so late completions can never recreate temp files.
+  /// P1-7 & P0-1 & R2 P1-3: Synchronously cancels in-flight downloads/uploads, invalidates preview generation,
+  /// clears bound picker context, and wipes QuickLook temporary files so late completions can never recreate temp files.
   private func teardownInFlightTasksAndPreviews() {
     activeDownloadTask?.cancel()
     activeDownloadTask = nil
     activeUploadTask?.cancel()
     activeUploadTask = nil
-    frozenPickerScope = nil
+    boundPickerContext = nil
     downloadingID = nil
     previewURL = nil
     previewURLs = []
@@ -309,9 +344,9 @@ public struct AttachmentSectionView: View {
     }
   }
 
-  /// P1-7: Tracks download task and binds a monotonic preview generation token.
+  /// P1-7 + R2 P1-3: Tracks download task and binds a monotonic preview generation token.
   private func startQuickLookDownload(for file: AttachmentDTO) {
-    guard let frozenScope = authStore.currentScope else { return }
+    guard let frozenScope = authStore.currentScope, !authStore.shouldObscureContent else { return }
     activeDownloadTask?.cancel()
     activeDownloadTask = authStore.trackTask {
       await openQuickLook(for: file, frozenScope: frozenScope)
@@ -347,7 +382,7 @@ public struct AttachmentSectionView: View {
         sessionGen: frozenScope.sessionGen,
         previewGeneration: previewGen
       )
-      guard !Task.isCancelled, authStore.isCurrentScope(frozenScope) else {
+      guard !Task.isCancelled, authStore.isCurrentScope(frozenScope), !authStore.shouldObscureContent else {
         await authStore.quickLookStore.clearSession(sessionGen: frozenScope.sessionGen)
         return
       }
@@ -370,30 +405,27 @@ public struct AttachmentSectionView: View {
     }
   }
 
-  private func startScopedUpload(_ item: PendingUploadAttachment, frozenScope: SessionScope) {
-    let capturedSpace = spaceID
-    let capturedTargetType = targetType
-    let capturedTargetID = targetID
+  private func startScopedUpload(_ item: PendingUploadAttachment, context: BoundAttachmentPickerContext) {
     activeUploadTask?.cancel()
     activeUploadTask = authStore.trackTask {
-      await upload(
-        item,
-        frozenScope: frozenScope,
-        spaceID: capturedSpace,
-        targetType: capturedTargetType,
-        targetID: capturedTargetID
-      )
+      await upload(item, context: context)
     }
   }
 
   private func upload(
     _ item: PendingUploadAttachment,
-    frozenScope: SessionScope,
-    spaceID: String,
-    targetType: AttachmentTargetType,
-    targetID: String
+    context: BoundAttachmentPickerContext
   ) async {
-    guard !Task.isCancelled, authStore.isCurrentScope(frozenScope) else { return }
+    guard !Task.isCancelled,
+          context.isValid(
+            in: authStore,
+            currentSpaceID: spaceID,
+            currentTargetType: targetType,
+            currentTargetID: targetID
+          )
+    else {
+      return
+    }
     guard item.data.count <= PendingUploadAttachment.maxSizeBytes else {
       errorMessage = "文件超过 20 MiB 上限。"
       return
@@ -402,25 +434,34 @@ public struct AttachmentSectionView: View {
     errorMessage = nil
     defer { isUploading = false }
     do {
-      let uploaded = try await authStore.uploadAttachmentScoped(
-        frozenScope: frozenScope,
-        spaceID: spaceID,
-        targetType: targetType,
-        targetID: targetID,
+      let uploaded = try await authStore.uploadAttachmentWithBoundContext(
+        context,
+        currentSpaceID: spaceID,
+        currentTargetType: targetType,
+        currentTargetID: targetID,
         attachment: item
       )
-      guard !Task.isCancelled, authStore.isCurrentScope(frozenScope) else { return }
+      guard !Task.isCancelled,
+            context.isValid(
+              in: authStore,
+              currentSpaceID: spaceID,
+              currentTargetType: targetType,
+              currentTargetID: targetID
+            )
+      else {
+        return
+      }
       attachments.insert(uploaded, at: 0)
     } catch LedgerAPIError.sessionScopeChanged {
       return
     } catch let error as LedgerAPIError {
-      if !error.isSessionInvalidated && authStore.isCurrentScope(frozenScope) {
+      if !error.isSessionInvalidated && authStore.isCurrentScope(context.expectedScope) {
         errorMessage = error.localizedDescription
       }
     } catch is CancellationError {
       return
     } catch {
-      if authStore.isCurrentScope(frozenScope) {
+      if authStore.isCurrentScope(context.expectedScope) {
         errorMessage = error.localizedDescription
       }
     }
@@ -455,20 +496,35 @@ public struct AttachmentSectionView: View {
 
   private func handlePhotoSelection(
     _ item: PhotosPickerItem,
-    frozenScope: SessionScope,
-    spaceID: String,
-    targetType: AttachmentTargetType,
-    targetID: String
+    context: BoundAttachmentPickerContext
   ) async {
-    guard !Task.isCancelled, authStore.isCurrentScope(frozenScope) else { return }
+    guard !Task.isCancelled,
+          context.isValid(
+            in: authStore,
+            currentSpaceID: spaceID,
+            currentTargetType: targetType,
+            currentTargetID: targetID
+          )
+    else {
+      return
+    }
     guard let data = try? await item.loadTransferable(type: Data.self) else {
-      if authStore.isCurrentScope(frozenScope) {
+      if authStore.isCurrentScope(context.expectedScope) {
         errorMessage = "无法读取所选相册图片。"
       }
       return
     }
-    // P0-1: Re-check frozen scope AFTER async photo read — abort if account/server switched!
-    guard !Task.isCancelled, authStore.isCurrentScope(frozenScope) else { return }
+    // P0-1 + R2 P1-6: Re-check bound context AFTER async photo read — abort silently if account/server/target switched!
+    guard !Task.isCancelled,
+          context.isValid(
+            in: authStore,
+            currentSpaceID: spaceID,
+            currentTargetType: targetType,
+            currentTargetID: targetID
+          )
+    else {
+      return
+    }
     let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
     let filename = "receipt-\(Int(Date().timeIntervalSince1970)).\(ext)"
     let mime = PendingUploadAttachment.inferMimeType(
@@ -477,15 +533,21 @@ public struct AttachmentSectionView: View {
     ) ?? "image/jpeg"
     await upload(
       PendingUploadAttachment(filename: filename, mimeType: mime, data: data),
-      frozenScope: frozenScope,
-      spaceID: spaceID,
-      targetType: targetType,
-      targetID: targetID
+      context: context
     )
   }
 
-  private func handleFileImport(_ result: Result<[URL], Error>, frozenScope: SessionScope?) {
-    guard let frozenScope, authStore.isCurrentScope(frozenScope) else { return }
+  private func handleFileImport(_ result: Result<[URL], Error>, context: BoundAttachmentPickerContext?) {
+    guard let context,
+          context.isValid(
+            in: authStore,
+            currentSpaceID: spaceID,
+            currentTargetType: targetType,
+            currentTargetID: targetID
+          )
+    else {
+      return
+    }
     guard case .success(let urls) = result, let url = urls.first else { return }
     let accessed = url.startAccessingSecurityScopedResource()
     defer { if accessed { url.stopAccessingSecurityScopedResource() } }
@@ -498,7 +560,7 @@ public struct AttachmentSectionView: View {
       }
       startScopedUpload(
         PendingUploadAttachment(filename: filename, mimeType: mime, data: data),
-        frozenScope: frozenScope
+        context: context
       )
     } catch {
       errorMessage = "读取文件失败：\(error.localizedDescription)"

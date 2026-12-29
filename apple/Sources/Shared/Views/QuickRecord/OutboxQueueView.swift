@@ -9,6 +9,7 @@ public struct OutboxQueueView: View {
 
   @State private var pendingDiscardDraft: OutboxDraft?
   @State private var feedbackMessage: String?
+  @State private var unpersistedCommitted: (draft: OutboxDraft, message: String)?
 
   public init(appModel: LedgerAppModel) {
     self.appModel = appModel
@@ -34,6 +35,21 @@ public struct OutboxQueueView: View {
               title: "本地草稿文件读取受阻（已保留原件并禁止覆盖）",
               detail: storageError
             )
+          }
+
+          if let unpersisted = unpersistedCommitted {
+            LedgerBanner(
+              tone: .warning,
+              icon: "checkmark.seal.fill",
+              title: "服务端已入账，仅本地记录/附件待补保存",
+              detail: "账目 ID：\(unpersisted.draft.confirmedRecord?.resourceID ?? "-")，原幂等键已冻结。\(unpersisted.message)",
+              actionTitle: "重试本地保存"
+            ) {
+              Task {
+                let outcome = await coordinator.retryLocalPersistenceAndAttachments(for: unpersisted.draft)
+                handleRetryOutcome(outcome)
+              }
+            }
           }
 
           if let feedbackMessage, !feedbackMessage.isEmpty {
@@ -194,15 +210,24 @@ public struct OutboxQueueView: View {
   private func retry(_ draft: OutboxDraft) async {
     feedbackMessage = nil
     let outcome = await coordinator.submitDraft(id: draft.id)
+    handleRetryOutcome(outcome)
+  }
+
+  private func handleRetryOutcome(_ outcome: QuickRecordSubmitOutcome) {
     switch outcome {
     case .confirmed(_, let replayed):
+      unpersistedCommitted = nil
       let msg = replayed ? "服务端幂等命中已有记录，已自动核清。" : "草稿已正式入账。"
       feedbackMessage = msg
       appModel.showToast(msg)
     case .savedOffline:
       feedbackMessage = "当前仍无法连接服务端，草稿继续安全保留。"
     case .recordConfirmedAttachmentsPartial(_, let failed):
+      unpersistedCommitted = nil
       feedbackMessage = "账单已入账，仍有 \(failed) 张小票上传失败，请稍后补传。"
+    case .committedLocallyUnpersisted(let committed, _, let message):
+      unpersistedCommitted = (committed, message)
+      feedbackMessage = "服务端已入账（ID：\(committed.confirmedRecord?.resourceID ?? "-")），仅本地状态/附件待补保存：\(message)"
     case .stoppedUnknownAfter7d(let updated):
       feedbackMessage = updated.lastErrorMessage
     case .needsAttention(_, let message):

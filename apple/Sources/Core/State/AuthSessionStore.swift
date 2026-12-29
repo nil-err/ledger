@@ -78,6 +78,41 @@ public struct LogoutOutboxConfirmation: Identifiable, Equatable, Sendable {
   }
 }
 
+/// R2 P1-6: Explicit attachment picker binding captured BEFORE presenting photo/camera/file pickers.
+/// Callbacks MUST validate this context and MUST NEVER fall back to `authStore.currentScope`.
+public struct BoundAttachmentPickerContext: Equatable, Sendable {
+  public let expectedScope: SessionScope
+  public let spaceID: String
+  public let targetType: AttachmentTargetType
+  public let targetID: String
+
+  public init(
+    expectedScope: SessionScope,
+    spaceID: String,
+    targetType: AttachmentTargetType,
+    targetID: String
+  ) {
+    self.expectedScope = expectedScope
+    self.spaceID = spaceID
+    self.targetType = targetType
+    self.targetID = targetID
+  }
+
+  @MainActor
+  public func isValid(
+    in authStore: AuthSessionStore,
+    currentSpaceID: String,
+    currentTargetType: AttachmentTargetType,
+    currentTargetID: String
+  ) -> Bool {
+    authStore.isCurrentScope(expectedScope)
+      && !authStore.shouldObscureContent
+      && spaceID == currentSpaceID
+      && targetType == currentTargetType
+      && targetID == currentTargetID
+  }
+}
+
 public enum ReauthHost: String, Equatable, Sendable {
   case mainWindow
   case settingsWindow
@@ -164,9 +199,10 @@ public final class AuthSessionStore {
   public private(set) var isLoadingSessions: Bool = false
   public private(set) var sessionsErrorMessage: String?
 
-  // MARK: - Active Logout Hard Confirmation (item:893 + P1-2)
+  // MARK: - Active Logout Hard Confirmation (item:893 + P1-2 + R2 P1-4)
 
   public var pendingLogoutConfirmation: LogoutOutboxConfirmation?
+  public var pendingLockedLogoutConfirmation: LogoutOutboxConfirmation?
 
   // MARK: - Biometric Lock & Privacy Mask State (P1-5)
 
@@ -179,9 +215,11 @@ public final class AuthSessionStore {
 
   public var onSessionChanged: ((ActiveSession?) -> Void)?
   private var cancelSessionHooks: [UUID: @MainActor () -> Void] = [:]
+  private var activeSpaceChangedHooks: [UUID: @MainActor (String?) -> Void] = [:]
   private var inFlightTasks: [UUID: Task<Void, Never>] = [:]
   private var activeRefreshTask: Task<Void, Never>?
   private var activeRefreshTaskID: UUID?
+  private var activeRefreshScope: SessionScope?
   private var refreshWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 
   public var pendingRefreshWaiterCount: Int {
@@ -250,6 +288,25 @@ public final class AuthSessionStore {
     cancelSessionHooks.removeValue(forKey: id)
   }
 
+  /// Registers a synchronous callback fired whenever `activeSession?.activeSpaceID` changes
+  /// (including when `/me` removes membership in the previously selected space -> reassigned or `nil`).
+  @discardableResult
+  public func registerActiveSpaceChangedHook(_ hook: @escaping @MainActor (String?) -> Void) -> UUID {
+    let id = UUID()
+    activeSpaceChangedHooks[id] = hook
+    return id
+  }
+
+  public func removeActiveSpaceChangedHook(_ id: UUID) {
+    activeSpaceChangedHooks.removeValue(forKey: id)
+  }
+
+  private func notifyActiveSpaceChanged(_ newSpaceID: String?) {
+    for hook in activeSpaceChangedHooks.values {
+      hook(newSpaceID)
+    }
+  }
+
   // MARK: - P1-1 Rotation Waiter Barrier & Frozen-Scope Credential Resolution
 
   /// Resolves the freshest credentials for a pre-frozen `SessionScope`.
@@ -308,6 +365,35 @@ public final class AuthSessionStore {
   }
 
   // MARK: - P0-1 Scoped Attachment Upload Gate (Cross-Account / Cross-Origin Protection)
+
+  /// R2 P1-6: Uploads an attachment ONLY when an explicitly pre-bound picker context exists,
+  /// matches the still-active `SessionScope`, matches the target `(spaceID, targetType, targetID)`,
+  /// and content is not obscured. NEVER falls back to `currentScope` — missing/mismatched context sends 0 requests.
+  public func uploadAttachmentWithBoundContext(
+    _ context: BoundAttachmentPickerContext?,
+    currentSpaceID: String,
+    currentTargetType: AttachmentTargetType,
+    currentTargetID: String,
+    attachment: PendingUploadAttachment
+  ) async throws -> AttachmentDTO {
+    guard let context,
+          context.isValid(
+            in: self,
+            currentSpaceID: currentSpaceID,
+            currentTargetType: currentTargetType,
+            currentTargetID: currentTargetID
+          )
+    else {
+      throw LedgerAPIError.sessionScopeChanged
+    }
+    return try await uploadAttachmentScoped(
+      frozenScope: context.expectedScope,
+      spaceID: context.spaceID,
+      targetType: context.targetType,
+      targetID: context.targetID,
+      attachment: attachment
+    )
+  }
 
   /// Uploads an attachment ONLY if the caller's pre-frozen `SessionScope` and target space are still active
   /// after any async photo/file reading and any in-flight token rotation.
@@ -589,6 +675,7 @@ public final class AuthSessionStore {
     activeSessions = []
     dismissAllReauthPrompts(succeeded: false)
     pendingLogoutConfirmation = nil
+    pendingLockedLogoutConfirmation = nil
     cancelAllInFlightTasks()
 
     await quickLookStore.clearAll()
@@ -654,6 +741,7 @@ public final class AuthSessionStore {
         if self.activeRefreshTaskID == refreshID {
           self.activeRefreshTask = nil
           self.activeRefreshTaskID = nil
+          self.activeRefreshScope = nil
           self.wakeAllRefreshWaiters()
         }
       }
@@ -692,18 +780,27 @@ public final class AuthSessionStore {
         self.activeSession = next
       } catch let error as LedgerAPIError {
         if error.isSessionInvalidated {
-          await self.handlePassiveSessionInvalidation(for: capturedCredentials, error: error)
+          // R2 P1-1: Refresh request's own 401 is handled directly (`isFromRefreshRequest: true`) without waiting on itself.
+          await self.handlePassiveSessionInvalidation(
+            for: capturedCredentials,
+            error: error,
+            isFromRefreshRequest: true
+          )
         }
       } catch {
         // Transient network errors never log out or clear cache.
       }
     }
     activeRefreshTaskID = refreshID
+    activeRefreshScope = capturedCredentials.scope
     activeRefreshTask = task
     await task.value
   }
 
   /// Refreshes `/api/mobile/auth/me` to keep spaces, TOTP status, and reauth window synchronized.
+  /// R2 P1-2: If membership removal causes `activeSpaceID` to change (or become `nil`), synchronously
+  /// clears QuickLook temp files & registered space observers and emits `onSessionChanged` so stale
+  /// removed-space balances/streams/filters are wiped and reloaded for the new space (or empty state).
   public func refreshMe() async {
     guard let frozenScope = activeSession?.scope else { return }
     let creds: LedgerAPIClient.RequestCredentials
@@ -716,17 +813,34 @@ public final class AuthSessionStore {
     do {
       let me = try await api.fetchMe(credentials: creds)
       guard isCurrentScope(frozenScope), var current = activeSession else { return }
+      let previousSpaceID = current.activeSpaceID
       current.spaces = me.spaces
+      let fallbackSpaceID: String? = {
+        if let def = me.defaultSpaceID, me.spaces.contains(where: { $0.id == def }) {
+          return def
+        }
+        return me.spaces.first?.id
+      }()
       if let activeID = current.activeSpaceID, !me.spaces.contains(where: { $0.id == activeID }) {
-        current.activeSpaceID = me.defaultSpaceID ?? me.spaces.first?.id
+        current.activeSpaceID = fallbackSpaceID
       } else if current.activeSpaceID == nil {
-        current.activeSpaceID = me.defaultSpaceID ?? me.spaces.first?.id
+        current.activeSpaceID = fallbackSpaceID
       }
+      let spaceDidChange = current.activeSpaceID != previousSpaceID
+
       current.totpEnabled = me.totpEnabled
       current.remainingRecoveryCodes = me.remainingRecoveryCodes
       current.reauthExpiresAt = SpaceDateHelper.parseISO8601(me.reauthExpiresAt)
       activeSession = current
       try? credentialStore.save(current.toStored())
+
+      if spaceDidChange {
+        QuickLookTempStore.clearAllSynchronously(baseDirectory: quickLookStore.baseDirectory)
+        await quickLookStore.clearSession(sessionGen: current.sessionGen)
+        guard isCurrentScope(frozenScope) else { return }
+        notifyActiveSpaceChanged(current.activeSpaceID)
+        onSessionChanged?(current)
+      }
     } catch let error as LedgerAPIError {
       if error.isSessionInvalidated {
         await handlePassiveSessionInvalidation(for: creds, error: error)
@@ -749,23 +863,28 @@ public final class AuthSessionStore {
     current.activeSpaceID = spaceID
     activeSession = current
     try? credentialStore.save(current.toStored())
+    QuickLookTempStore.clearAllSynchronously(baseDirectory: quickLookStore.baseDirectory)
     await quickLookStore.clearSession(sessionGen: current.sessionGen)
+    guard isCurrentScope(frozenScope) else { return }
+    notifyActiveSpaceChanged(spaceID)
     onSessionChanged?(current)
 
-    // Best-effort persist default space on server.
+    // Best-effort persist default space on server; keep exact `sentCredentials` for 401 tokenVersion matching (R2 P1-1).
+    var sentCredentials: LedgerAPIClient.RequestCredentials?
     do {
       let creds = try await resolveActiveCredentials(forFrozenScope: frozenScope)
+      sentCredentials = creds
       try await api.setDefaultSpace(spaceID: spaceID, credentials: creds)
     } catch let error as LedgerAPIError where error.isSessionInvalidated {
-      if let creds = activeSession?.credentials, creds.scope == frozenScope {
-        await handlePassiveSessionInvalidation(for: creds, error: error)
+      if let sentCredentials {
+        await handlePassiveSessionInvalidation(for: sentCredentials, error: error)
       }
     } catch {
       // Non-fatal if offline or scope changed.
     }
   }
 
-  // MARK: - Red-Team C1 + P1-1: Generation & TokenVersion-Guarded Passive 401 Handling
+  // MARK: - Red-Team C1 + P1-1 + R2 P1-1: Generation, TokenVersion & Rotation-Window 401 Handling
 
   @discardableResult
   public func handleErrorIfSessionExpired(
@@ -778,7 +897,7 @@ public final class AuthSessionStore {
     return await handlePassiveSessionInvalidation(for: credentials, error: error)
   }
 
-  /// Backward-compatible scope-only entry point (matches active session's current `tokenVersion`).
+  /// Backward-compatible scope-only entry point (captures active session's current `tokenVersion`).
   @discardableResult
   public func handleErrorIfSessionExpired(_ error: LedgerAPIError, scope: SessionScope) async -> Bool {
     guard error.isSessionInvalidated else {
@@ -788,12 +907,23 @@ public final class AuthSessionStore {
   }
 
   /// Processes passive 401 ONLY if BOTH `(origin, userID, sessionGen)` AND `tokenVersion` match the active session.
-  /// Stale-token 401s arriving during/after a 7-day rotation (`tokenVersion` mismatch) are safely discarded (P1-1)!
+  /// R2 P1-1: A non-refresh request's 401 arriving while a same-generation silent token rotation is in flight
+  /// NEVER cancels the rotation; it waits for the rotation to settle and re-checks `tokenVersion` so a newly
+  /// rotated token is never evicted by a revoked-old-token 401!
   @discardableResult
   public func handlePassiveSessionInvalidation(
     for credentials: LedgerAPIClient.RequestCredentials,
-    error: LedgerAPIError? = nil
+    error: LedgerAPIError? = nil,
+    isFromRefreshRequest: Bool = false
   ) async -> Bool {
+    guard isCurrentCredentials(credentials) else {
+      return false
+    }
+    if !isFromRefreshRequest,
+       activeRefreshTask != nil,
+       activeRefreshScope == credentials.scope {
+      await waitForInFlightRotation()
+    }
     guard isCurrentCredentials(credentials) else {
       return false
     }
@@ -805,10 +935,14 @@ public final class AuthSessionStore {
     for scope: SessionScope,
     error: LedgerAPIError? = nil
   ) async -> Bool {
-    guard isCurrentScope(scope) else {
+    guard let currentCreds = activeSession?.credentials, currentCreds.scope == scope else {
       return false
     }
-    return await finalizePassiveInvalidation(scope: scope, error: error)
+    return await handlePassiveSessionInvalidation(
+      for: currentCreds,
+      error: error,
+      isFromRefreshRequest: false
+    )
   }
 
   private func finalizePassiveInvalidation(scope: SessionScope, error: LedgerAPIError?) async -> Bool {
@@ -822,6 +956,7 @@ public final class AuthSessionStore {
     showPrivacyMask = false
     dismissAllReauthPrompts(succeeded: false)
     pendingLogoutConfirmation = nil
+    pendingLockedLogoutConfirmation = nil
     cancelAllInFlightTasks()
 
     try? credentialStore.delete()
@@ -846,6 +981,11 @@ public final class AuthSessionStore {
   // MARK: - Active Logout (item:893 + P1-2 Immutable Confirmation Snapshot & Scope Verification)
 
   public func requestLogout(isRevokeAll: Bool = false) async {
+    // R2 P1-4 defense-in-depth: While locked, never open destructive settings confirmation; route to keep-only locked flow.
+    if isLockedByBiometrics {
+      _ = await requestLockedScreenLogout()
+      return
+    }
     guard let session = activeSession else { return }
     let frozenScope = session.scope
     let count = await outboxStore.unfinishedDraftCount(for: session.partition, now: clock())
@@ -861,6 +1001,50 @@ public final class AuthSessionStore {
     await performLogout(for: frozenScope, draftDisposition: .keepLocalDrafts, isRevokeAll: isRevokeAll)
   }
 
+  /// R2 P1-4: Lock-screen sign-out flow that works on cold start even when `SettingsView` is unmounted
+  /// and NEVER exposes local draft destruction to an unauthenticated/locked user.
+  /// Returns a confirmation snapshot when pending drafts exist (keep-only); otherwise signs out immediately and returns `nil`.
+  @discardableResult
+  public func requestLockedScreenLogout() async -> LogoutOutboxConfirmation? {
+    guard let session = activeSession else { return nil }
+    let frozenScope = session.scope
+    let count = await outboxStore.unfinishedDraftCount(for: session.partition, now: clock())
+    guard isCurrentScope(frozenScope) else { return nil }
+    if count > 0 {
+      let confirmation = LogoutOutboxConfirmation(
+        scope: frozenScope,
+        pendingCount: count,
+        isRevokeAll: false
+      )
+      pendingLockedLogoutConfirmation = confirmation
+      return confirmation
+    }
+    await performLogout(for: frozenScope, draftDisposition: .keepLocalDrafts, isRevokeAll: false)
+    return nil
+  }
+
+  /// R2 P1-4: Completes lock-screen logout strictly preserving all local Outbox drafts (never destroys drafts).
+  public func confirmLockedScreenLogout(confirmation: LogoutOutboxConfirmation) async {
+    if pendingLockedLogoutConfirmation?.id == confirmation.id {
+      pendingLockedLogoutConfirmation = nil
+    }
+    await performLogout(
+      for: confirmation.scope,
+      draftDisposition: .keepLocalDrafts,
+      isRevokeAll: false
+    )
+  }
+
+  public func cancelLockedScreenLogout(confirmationID: UUID? = nil) {
+    if let confirmationID {
+      if pendingLockedLogoutConfirmation?.id == confirmationID {
+        pendingLockedLogoutConfirmation = nil
+      }
+    } else {
+      pendingLockedLogoutConfirmation = nil
+    }
+  }
+
   /// P1-2: Accepts the immutable confirmation snapshot captured BEFORE SwiftUI dismisses `.confirmationDialog`,
   /// preventing `isRevokeAll` from silently downgrading to single-device logout.
   public func confirmLogout(
@@ -870,9 +1054,11 @@ public final class AuthSessionStore {
     if pendingLogoutConfirmation?.id == confirmation.id {
       pendingLogoutConfirmation = nil
     }
+    // R2 P1-4 defense-in-depth: Never allow destroying local drafts while device is locked!
+    let effectiveDisposition: LogoutDraftDisposition = isLockedByBiometrics ? .keepLocalDrafts : draftDisposition
     await performLogout(
       for: confirmation.scope,
-      draftDisposition: draftDisposition,
+      draftDisposition: effectiveDisposition,
       isRevokeAll: confirmation.isRevokeAll
     )
   }
@@ -943,6 +1129,7 @@ public final class AuthSessionStore {
     showPrivacyMask = false
     dismissAllReauthPrompts(succeeded: false)
     pendingLogoutConfirmation = nil
+    pendingLockedLogoutConfirmation = nil
     cancelAllInFlightTasks()
 
     try? credentialStore.delete()
@@ -976,10 +1163,13 @@ public final class AuthSessionStore {
 
   /// Runs a Reauth-protected operation. On `403 reauth_required`, pauses WITHOUT logging out,
   /// opens `ReauthSheet` on the single active host (`activeReauthHost`), and replays ONCE upon verification.
+  /// R2 P1-1: When `handleSessionInvalidatedOn401` is true, 401 errors are routed using the EXACT
+  /// `sentCredentials` (including `tokenVersion`) that triggered the 401, never re-reading `activeSession?.credentials`.
   public func executeWithReauth<T: Sendable>(
     frozenScope: SessionScope? = nil,
     host: ReauthHost? = nil,
     reason: String,
+    handleSessionInvalidatedOn401: Bool = false,
     operation: @escaping @Sendable (LedgerAPIClient.RequestCredentials) async throws -> T
   ) async throws -> T {
     guard let scope = frozenScope ?? activeSession?.scope else {
@@ -1010,7 +1200,15 @@ public final class AuthSessionStore {
         throw error
       }
       let replayCreds = try await resolveActiveCredentials(forFrozenScope: scope)
-      return try await operation(replayCreds)
+      do {
+        return try await operation(replayCreds)
+      } catch let replayError as LedgerAPIError where replayError.isSessionInvalidated && handleSessionInvalidatedOn401 {
+        await handlePassiveSessionInvalidation(for: replayCreds, error: replayError)
+        throw replayError
+      }
+    } catch let error as LedgerAPIError where error.isSessionInvalidated && handleSessionInvalidatedOn401 {
+      await handlePassiveSessionInvalidation(for: initialCreds, error: error)
+      throw error
     }
   }
 
@@ -1087,11 +1285,9 @@ public final class AuthSessionStore {
       dismissReauthPrompt(promptID: prompt.id, succeeded: true)
     } catch let error as LedgerAPIError {
       if error.isSessionInvalidated {
-        if isCurrentCredentials(creds) {
-          dismissReauthPrompt(promptID: prompt.id, succeeded: false)
-          await handlePassiveSessionInvalidation(for: creds, error: error)
-        } else if reauthPrompt?.id == prompt.id {
-          // Stale tokenVersion 401 during rotation: stop spinner and allow retry without logging out!
+        // R2 P1-1: Wait for any in-flight same-gen rotation before deciding whether to evict!
+        let evicted = await handlePassiveSessionInvalidation(for: creds, error: error)
+        if !evicted, reauthPrompt?.id == prompt.id {
           var updated = reauthPrompt ?? prompt
           updated.isSubmitting = false
           updated.errorMessage = "令牌刚完成刷新，请重试验证。"
@@ -1188,7 +1384,8 @@ public final class AuthSessionStore {
     do {
       try await executeWithReauth(
         frozenScope: frozenScope,
-        reason: "踢出设备「\(target.displayTitle)」需要先验证当前密码"
+        reason: "踢出设备「\(target.displayTitle)」需要先验证当前密码",
+        handleSessionInvalidatedOn401: true
       ) { activeCreds in
         try await self.api.revokeSession(sessionID: target.id, credentials: activeCreds)
       }
@@ -1196,8 +1393,12 @@ public final class AuthSessionStore {
       activeSessions.removeAll { $0.id == target.id }
       return true
     } catch let error as LedgerAPIError {
-      if error.isSessionInvalidated, let creds = activeSession?.credentials, creds.scope == frozenScope {
-        await handlePassiveSessionInvalidation(for: creds, error: error)
+      if error.isSessionInvalidated {
+        // R2 P1-1: Already evaluated against the exact `sentCredentials` inside `executeWithReauth`.
+        // If session stayed alive (stale tokenVersion during rotation), surface a safe retry hint without logging out.
+        if isCurrentScope(frozenScope) {
+          sessionsErrorMessage = "令牌刚完成刷新，请重试踢出操作。"
+        }
       } else if !error.isReauthRequired && isCurrentScope(frozenScope) {
         sessionsErrorMessage = error.localizedDescription
       }
@@ -1305,6 +1506,7 @@ public final class AuthSessionStore {
     case .authenticated:
       isLockedByBiometrics = false
       biometricUnlockError = nil
+      pendingLockedLogoutConfirmation = nil
       return true
     case .failed(let reason):
       isLockedByBiometrics = true
@@ -1344,6 +1546,7 @@ public final class AuthSessionStore {
     activeRefreshTask?.cancel()
     activeRefreshTask = nil
     activeRefreshTaskID = nil
+    activeRefreshScope = nil
     wakeAllRefreshWaiters()
 
     for hook in cancelSessionHooks.values {

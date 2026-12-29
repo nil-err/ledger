@@ -55,14 +55,14 @@ public struct SettingsView: View {
     .confirmationDialog(
       "存在未提交的本地记账草稿",
       isPresented: Binding(
-        get: { authStore.pendingLogoutConfirmation != nil },
+        get: { authStore.pendingLogoutConfirmation != nil && !authStore.isLockedByBiometrics },
         set: { isPresented in
           if !isPresented {
             authStore.cancelPendingLogout()
           }
         }
       ),
-      presenting: authStore.pendingLogoutConfirmation
+      presenting: authStore.isLockedByBiometrics ? nil : authStore.pendingLogoutConfirmation
     ) { confirm in
       // P1-2: Capture immutable `confirm` snapshot (preserving `isRevokeAll` and `scope`) before SwiftUI clears binding!
       Button("保留 \(confirm.pendingCount) 笔草稿（待本人下次重登重试）") {

@@ -52,6 +52,9 @@ public struct QuickRecordSheet: View {
   @State private var isSubmitting = false
   @State private var validationError: String?
   @State private var partialFailureDraft: OutboxDraft?
+  /// R2 P1-5: Frozen state when Stage 1 ALREADY committed on the server but local Outbox persistence failed.
+  /// Locks all form fields & original `idempotencyKey` and only permits local persistence/attachment retry or dismiss+refresh.
+  @State private var unpersistedCommittedState: (draft: OutboxDraft, message: String)?
 
   @FocusState private var isAmountFocused: Bool
 
@@ -85,11 +88,17 @@ public struct QuickRecordSheet: View {
     currencyCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() != baseCurrency
   }
 
+  private var isFormFrozenAfterServerCommit: Bool {
+    partialFailureDraft != nil || unpersistedCommittedState != nil
+  }
+
   public var body: some View {
     NavigationStack {
       ScrollView {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
-          if let partial = partialFailureDraft {
+          if let unpersisted = unpersistedCommittedState {
+            committedLocallyUnpersistedCard(unpersisted.draft, message: unpersisted.message)
+          } else if let partial = partialFailureDraft {
             partialAttachmentRecoveryCard(partial)
           } else {
             formBody
@@ -104,9 +113,14 @@ public struct QuickRecordSheet: View {
       .inlineNavigationTitleStyle()
       .toolbar {
         ToolbarItem(placement: PlatformToolbarRole.cancellation.placement) {
-          Button("关闭") { dismiss() }
+          Button("关闭") {
+            if unpersistedCommittedState != nil {
+              Task { await appModel.overviewStore.refresh(includeDictionaries: false) }
+            }
+            dismiss()
+          }
         }
-        if partialFailureDraft == nil {
+        if !isFormFrozenAfterServerCommit {
           ToolbarItem(placement: PlatformToolbarRole.confirmation.placement) {
             Button {
               Task { await submit() }
@@ -150,8 +164,15 @@ public struct QuickRecordSheet: View {
             appendAttachment(captured)
           }
         }
+        .ledgerPrivacyProtected(authStore: appModel.authStore)
       }
       #endif
+      .onChange(of: appModel.authStore.shouldObscureContent) { _, obscured in
+        if obscured {
+          isCameraPresented = false
+          isFileImporterPresented = false
+        }
+      }
     }
     #if os(macOS)
     .frame(minWidth: 520, idealWidth: 560, minHeight: 560)
@@ -659,6 +680,37 @@ public struct QuickRecordSheet: View {
     }
   }
 
+  private func committedLocallyUnpersistedCard(_ draft: OutboxDraft, message: String) -> some View {
+    LedgerCard(topAccent: DesignTokens.warning) {
+      VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
+        LedgerBanner(
+          tone: .warning,
+          icon: "checkmark.seal.fill",
+          title: "服务端已入账，仅本地记录/附件待补保存",
+          detail: "服务端已确认创建账目（ID：\(draft.confirmedRecord?.resourceID ?? "-")，原幂等键已冻结：\(draft.idempotencyKey)），仅本地状态写入受阻（\(message)）。表单已锁定，绝不会重复触发记账。"
+        )
+        HStack(spacing: DesignTokens.Spacing.md) {
+          Button("关闭并返回刷新") {
+            Task { await appModel.overviewStore.refresh(includeDictionaries: false) }
+            dismiss()
+          }
+          .buttonStyle(LedgerSecondaryButtonStyle())
+
+          Button("重试本地保存与附件上传") {
+            Task {
+              isSubmitting = true
+              defer { isSubmitting = false }
+              let outcome = await appModel.outboxCoordinator.retryLocalPersistenceAndAttachments(for: draft)
+              handleOutcome(outcome)
+            }
+          }
+          .buttonStyle(LedgerPrimaryButtonStyle())
+          .disabled(isSubmitting)
+        }
+      }
+    }
+  }
+
   private func partialAttachmentRecoveryCard(_ draft: OutboxDraft) -> some View {
     LedgerCard(topAccent: DesignTokens.warning) {
       VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
@@ -722,11 +774,14 @@ public struct QuickRecordSheet: View {
   }
 
   private func rotateKeyForPayloadChange() {
+    guard !isFormFrozenAfterServerCommit else { return }
     submissionKey = "app_\(UUID().uuidString.lowercased())"
     lastPayloadSignature = ""
   }
 
   private func submit() async {
+    // R2 P1-5 hard guard: once Stage 1 committed on server, form & key are frozen — NEVER trigger another POST!
+    guard !isFormFrozenAfterServerCommit else { return }
     guard let space else {
       validationError = "未找到活跃空间，请先刷新或重新登录。"
       return
@@ -915,7 +970,11 @@ public struct QuickRecordSheet: View {
       appModel.showToast("网络不可用：已保存为未提交本地草稿（不计入正式总览）。")
       dismiss()
     case .recordConfirmedAttachmentsPartial(let draft, _):
+      unpersistedCommittedState = nil
       partialFailureDraft = draft
+    case .committedLocallyUnpersisted(let draft, _, let message):
+      partialFailureDraft = nil
+      unpersistedCommittedState = (draft, message)
     case .stoppedUnknownAfter7d(let draft):
       validationError = draft.lastErrorMessage ?? "已超过 7 天幂等窗口，请人工核对。"
     case .needsAttention(_, let message):

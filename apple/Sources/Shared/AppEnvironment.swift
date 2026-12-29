@@ -58,6 +58,7 @@ public final class LedgerAppModel {
   public var toastMessage: String?
 
   private var toastTask: Task<Void, Never>?
+  private var sessionSyncTask: Task<Void, Never>?
 
   public init(
     authStore: AuthSessionStore = AuthSessionStore()
@@ -68,14 +69,25 @@ public final class LedgerAppModel {
 
     self.authStore.onSessionChanged = { [weak self] session in
       guard let self else { return }
-      Task { @MainActor in
-        if session == nil {
-          self.overviewStore.resetInMemoryState()
-          await self.outboxCoordinator.syncWithActiveSession()
+      self.sessionSyncTask?.cancel()
+      if session == nil {
+        self.overviewStore.resetInMemoryState(resetFilters: true)
+        self.isQuickRecordPresented = false
+        self.isOutboxSheetPresented = false
+        self.sessionSyncTask = Task { @MainActor [weak self] in
+          await self?.outboxCoordinator.syncWithActiveSession()
+        }
+      } else {
+        // R2 P1-2: If active space changed (or became nil after `/me` membership removal), wipe old display immediately.
+        let previousSpaceID = self.overviewStore.activeLoadedSpaceID
+        if session?.activeSpace == nil || (previousSpaceID != nil && previousSpaceID != session?.activeSpaceID) {
+          self.overviewStore.resetInMemoryState(resetFilters: true)
           self.isQuickRecordPresented = false
-          self.isOutboxSheetPresented = false
-        } else {
+        }
+        self.sessionSyncTask = Task { @MainActor [weak self] in
+          guard let self, !Task.isCancelled else { return }
           await self.outboxCoordinator.syncWithActiveSession()
+          guard !Task.isCancelled else { return }
           await self.overviewStore.loadForActiveSpace(forceRefresh: true)
         }
       }
@@ -93,6 +105,7 @@ public final class LedgerAppModel {
       await authStore.refreshSessionIfNeeded()
       await authStore.refreshMe()
     }
+    await sessionSyncTask?.value
   }
 
   public func openQuickRecord(kind: QuickRecordKind = .expense) {
