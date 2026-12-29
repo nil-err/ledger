@@ -14,6 +14,7 @@
   - `PRAGMA synchronous = NORMAL;`
   - `PRAGMA busy_timeout = 5000;`
   - `PRAGMA foreign_keys = ON;`
+  - `PRAGMA temp_store = MEMORY;`
   - 所有写操作在单连接同步 `BEGIN IMMEDIATE ... COMMIT / ROLLBACK` 事务内原子提交，彻底消除分布式/乐观锁重试与竞态窗口。
 - **文件对象存储**：内容寻址本地文件目录 `<DATA_DIR>/objects/<sha256>`（`src/platform/object-store.ts` 封装 `FileObjectStore`）：
   - 仅接受合法 64 位小写 hex SHA-256 摘要，杜绝路径穿越；

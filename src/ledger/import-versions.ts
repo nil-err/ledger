@@ -1,3 +1,4 @@
+import { excelWallTime, isClosedStatus } from "../../statements/transaction-fields";
 import { AuthError } from "../auth/identity";
 import type { LedgerDb } from "../platform/sqlite";
 import { computeRequestHashSync } from "./idempotency";
@@ -24,10 +25,16 @@ export type Incoming = DraftRow & {
   review?: Plan;
 };
 
-function digest(data: Record<string, unknown>): string {
+function digest(platform: string, data: Record<string, unknown>): string {
   // File position and observation time are not changes to a transaction.
   // Local linking hints affect approval, but do not revise a bank transaction.
   const { source_row_key, source_updated_at, ...content } = data;
+  // Keep the original cells for audit. Only the comparison uses second precision.
+  const raw = content.raw_payload;
+  if (platform === "wechat" && raw && typeof raw === "object" && "交易时间" in raw) {
+    const time = excelWallTime(raw.交易时间);
+    if (time) content.raw_payload = { ...raw, 交易时间: time };
+  }
   if (content.bank_csv === "linked") {
     content.bank_csv = "new";
     delete content.evidence_target;
@@ -44,8 +51,21 @@ function updatedAt(data: Record<string, unknown>): string | null {
   return new Date(value).toISOString();
 }
 
-function describe({ source, data }: DraftRow) {
+function describe(db: LedgerDb, space: string, { source, data }: DraftRow) {
   const account = optionalText(data.source_account_id ?? data.channel_account_id) ?? "";
+  // A closure has lost its original direction. Reuse only a posted event,
+  // never a draft, a conflict, or an unrelated account's ignored row.
+  const posted = source.direction === "neutral" && isClosedStatus(source.raw_status) && source.external_trade_no
+    ? db.get<{ key: string; unscoped: string }>(
+        `SELECT s.source_event_key AS key, json_remove(s.source_event_key, '$[1]') AS unscoped
+         FROM source_records s JOIN import_batches b ON b.space_id = s.space_id AND b.id = s.import_batch_id
+         WHERE s.space_id = ? AND s.external_trade_no = ? AND s.source_platform = ? AND s.source_layer = ?
+           AND json_extract(s.source_event_key, '$[1]') = ? AND s.direction != 'neutral'
+           AND s.disposition IN ('linked','enriched') AND b.status = 'committed'
+         ORDER BY (s.direction = 'expense') DESC, s.rowid LIMIT 1`,
+        space, source.external_trade_no, source.source_platform, source.source_layer, account,
+      )
+    : undefined;
   const event = data.direction ?? source.direction;
   // A refund's merchant order identifies its parent, never the refund itself.
   const preferred =
@@ -59,7 +79,10 @@ function describe({ source, data }: DraftRow) {
   const number = preferred ?? source.external_trade_no;
   const key = JSON.stringify([source.source_layer, account, event, number ?? [source.source_row_key]]);
   const unscoped = JSON.stringify([source.source_layer, event, number ?? [source.source_row_key]]);
-  return { key, unscoped, number, hash: digest(data), time: updatedAt(data) };
+  return {
+    key: posted?.key ?? key, unscoped: posted?.unscoped ?? unscoped, number,
+    hash: digest(source.source_platform, data), time: updatedAt(data), closure: !!posted,
+  };
 }
 
 function difference(base: Snapshot, source: Snapshot, latest: Snapshot) {
@@ -92,13 +115,13 @@ export function classifySourceRows(
   platform: string,
   rows: DraftRow[],
 ): Incoming[] {
-  const versions = rows.map(describe);
+  const versions = rows.map((row) => describe(db, space, row));
   const keys = rows.map(({ source }) => source.source_row_key);
   const existing = db.all<Stored>(
     `SELECT s.id, s.import_batch_id, s.amount_cents, s.currency, s.raw_status, s.source_event_key,
         s.source_digest, s.source_updated_at, s.direction, b.status AS batch_status,
         json_remove(s.source_event_key, '$[1]') AS unscoped,
-        CASE WHEN s.source_digest IS NULL THEN json_extract(s.planned_action_json, '$.data') END AS legacy_data
+        CASE WHEN s.source_digest IS NULL OR s.source_platform = 'wechat' THEN json_extract(s.planned_action_json, '$.data') END AS legacy_data
       FROM source_records s LEFT JOIN import_batches b ON b.space_id = s.space_id AND b.id = s.import_batch_id
       WHERE s.space_id = ? AND s.source_platform = ?
         AND json_remove(s.source_event_key, '$[1]') IN (SELECT value FROM json_each(?)) ORDER BY s.rowid`,
@@ -125,10 +148,13 @@ export function classifySourceRows(
       if (record.direction !== "neutral") throw new AuthError(409, "source_event_in_progress");
       reversibleNoise.add(record.source_event_key);
     }
-    if (record.legacy_data) record.source_digest = digest(JSON.parse(record.legacy_data));
+    // Older WeChat digests include the unrounded serial. Compare normalized
+    // content without changing the stored digest cited by revision history.
+    const normalized = record.legacy_data ? digest(platform, JSON.parse(record.legacy_data)) : record.source_digest;
+    record.source_digest ??= normalized;
     const key = record.source_event_key;
     const history = events.get(key) ?? { base: record, latest: record, seen: new Set<string>() };
-    if (record.source_digest) history.seen.add(record.source_digest);
+    if (normalized) history.seen.add(normalized);
     if ((record.source_updated_at ?? "") > (history.latest.source_updated_at ?? "")) history.latest = record;
     events.set(key, history);
   }
@@ -136,7 +162,7 @@ export function classifySourceRows(
   const incoming: Incoming[] = [];
   for (const [index, row] of rows.entries()) {
     const { source, data } = row;
-    const { key, hash, time, number, unscoped } = versions[index]!;
+    const { key, hash, time, number, unscoped, closure } = versions[index]!;
     const history = events.get(key);
     if (history?.seen.has(hash)) continue;
     if (reversibleNoise.has(key)) throw new AuthError(409, "source_event_in_progress");
@@ -150,6 +176,7 @@ export function classifySourceRows(
       amount_cents: source.amount_cents,
     };
     const revision = history ? difference(history.base, snapshot, history.latest) : null;
+    if (revision && closure) revision.reason = "source_status_changed";
     let lock = revision?.reason;
     if (!history) {
       if (source.direction === "neutral" && data.needs_review === true) {

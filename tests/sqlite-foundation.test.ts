@@ -15,7 +15,7 @@ import { applyMigrations, LedgerDb, loadMigrationsFromDir } from "../src/platfor
 const MIGRATIONS_DIR = resolve(import.meta.dirname, "../migrations");
 
 describe("SQLite foundation (WAL, PRAGMAs, transactions, clean migrations, FileObjectStore)", () => {
-  it("enforces WAL, NORMAL synchronous, busy_timeout=5000, foreign_keys=ON on real file DB (L-01)", ({ onTestFinished }) => {
+  it("enforces WAL, NORMAL synchronous, busy_timeout=5000, foreign_keys=ON and temp_store=MEMORY on real file DB (L-01)", ({ onTestFinished }) => {
     const dir = mkdtempSync(join(tmpdir(), "ledger-sqlite-"));
     onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -26,6 +26,10 @@ describe("SQLite foundation (WAL, PRAGMAs, transactions, clean migrations, FileO
     expect(db.value<number>("PRAGMA synchronous", "synchronous")).toBe(1); // NORMAL
     expect(db.value<number>("PRAGMA busy_timeout", "timeout")).toBe(5000);
     expect(db.value<number>("PRAGMA foreign_keys", "foreign_keys")).toBe(1);
+    expect(db.value<number>("PRAGMA temp_store", "temp_store")).toBe(2);
+    const reader = LedgerDb.open(join(dir, "ledger.sqlite"), { readOnly: true });
+    onTestFinished(() => reader.close());
+    expect(reader.value<number>("PRAGMA temp_store", "temp_store")).toBe(2);
   });
 
   it("applies consolidated clean baseline migration idempotently with zero legacy D1/R2 tables", () => {

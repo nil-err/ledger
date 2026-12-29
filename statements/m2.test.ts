@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { createApp } from "../src/app";
+import { computeRequestHashSync } from "../src/ledger/idempotency";
 import type { LedgerEnv } from "../src/env";
 import { FileObjectStore } from "../src/platform/object-store";
 import { applyMigrations, LedgerDb, loadMigrationsFromDir } from "../src/platform/sqlite";
@@ -225,6 +226,31 @@ it("uploads through imports:draft, retries lost creation and chunk replies, clea
         "n",
       ),
     ).toBe(2);
+
+    // Simulate a pre-upgrade digest that still includes the exact Excel serial.
+    const resaved = [...separate];
+    resaved[0] = "46000.500000001";
+    const reimport = async () => upload(await prepare("wechat", xlsx(resaved), { source_account_id, accounts }), undefined, () => {});
+    expect((await reimport()).row_count).toBe(0);
+    const { source_row_key, source_updated_at, ...legacy } = (await prepare("wechat", xlsx(separate), { source_account_id, accounts })).rows[0]!;
+    db.run("UPDATE source_records SET source_digest = ? WHERE external_trade_no = 'another-purchase'", computeRequestHashSync(legacy));
+    resaved[0] = "46000.499999999";
+    expect((await reimport()).row_count).toBe(0);
+    expect(db.get(`SELECT json_extract(raw_payload_json, '$.交易时间') AS serial FROM source_records
+      WHERE external_trade_no = 'another-purchase'`)).toEqual({ serial: "46000.5" });
+    for (const [column, value, reason] of [
+      [0, "46000.500012", "source_content_changed"],
+      [10, "示例备注", "source_content_changed"],
+      [7, "交易关闭", "source_status_changed"],
+      [5, "4.25", "source_amount_conflict"],
+    ] as const) {
+      resaved[column] = value;
+      const changed = await reimport();
+      await finish("commit", changed.id);
+      expect(db.get("SELECT disposition, disposition_reason FROM source_records WHERE import_batch_id = ?", changed.id))
+        .toEqual({ disposition: "conflict", disposition_reason: reason });
+      resaved[column] = separate[column]!;
+    }
   } finally {
     db.close();
     rmSync(temp, { recursive: true, force: true });

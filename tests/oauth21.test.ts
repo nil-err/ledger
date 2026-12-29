@@ -130,7 +130,7 @@ async function setup(overrides: Partial<LedgerEnv> = {}) {
 describe("T4 OAuth discovery, consent and MCP credentials", () => {
   it("applies the baseline schema with foreign keys and publishes discovery contracts", async () => {
     const app = await setup();
-    expect(app.migrationResult?.applied).toEqual(["0001_init.sql"]);
+    expect(app.migrationResult?.applied).toEqual(app.migrations.map((file) => file.name));
     expect(app.db.value<number>("PRAGMA foreign_keys", "foreign_keys")).toBe(1);
     for (const path of ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"]) {
       const discovery = await app.fetch(path);

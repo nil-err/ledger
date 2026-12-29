@@ -13,7 +13,7 @@ export LEDGER_IMAGE="ledger:$(git rev-parse --short=12 HEAD)"
 docker buildx build --load -t "$LEDGER_IMAGE" .
 ```
 
-默认按宿主机原生架构构建（`amd64` / `arm64` 均可直接构建与运行；仅跨架构构建时按需传入 `--platform`）。多阶段 `Dockerfile` 在构建阶段编译静态前端与 `dist/server/main.mjs`，运行镜像仅含 Node 24、静态资产、单文件服务端与 `migrations/0001_init.sql`，并内置每 30 秒检查 `/health` 的 `HEALTHCHECK`。
+默认按宿主机原生架构构建（`amd64` / `arm64` 均可直接构建与运行；仅跨架构构建时按需传入 `--platform`）。多阶段 `Dockerfile` 在构建阶段编译静态前端与 `dist/server/main.mjs`，运行镜像仅含 Node 24、静态资产、单文件服务端与 `migrations/` 下的 SQL 迁移，并内置每 30 秒检查 `/health` 的 `HEALTHCHECK`。
 
 ## 首启与 HTTPS 反代
 
@@ -25,7 +25,7 @@ docker buildx build --load -t "$LEDGER_IMAGE" .
    - 保留 `Origin`、`Sec-Fetch-Site`、`Cookie`、多个 `Set-Cookie`、`Authorization`、`Content-Length`、`If-None-Match` 与查询串；
    - 关闭静态以外的缓存，严禁在访问日志中记录请求体、Cookie、Authorization 或查询参数；
    - 放行至少 32 MiB 请求体（账单原件上限 32 MiB，附件上限 20 MiB），拒绝外部直连容器端口。
-4. **启动与健康检查**：
+4. **启动与健康检查**：Compose 保持根文件系统只读，给 `/tmp` 挂载 64 MiB 可写 tmpfs 供临时文件使用。自定义容器配置时请保留该挂载，SQLite 数据库与原件仍持久化在 `/data`。
 
 ```sh
 export LEDGER_DATA_DIR="/path/to/ledger-data"
@@ -52,6 +52,7 @@ Ledger 在打开 SQLite 时固定启用：
 - `PRAGMA synchronous = NORMAL;`
 - `PRAGMA busy_timeout = 5000;`
 - `PRAGMA foreign_keys = ON;`
+- `PRAGMA temp_store = MEMORY;`
 
 可在服务运行时执行一致性在线热备份（不要直接 `cp` 正在写入的 `.sqlite` 单文件）：
 

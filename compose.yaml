@@ -5,6 +5,8 @@ services:
     restart: unless-stopped
     stop_grace_period: 75s
     read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]
