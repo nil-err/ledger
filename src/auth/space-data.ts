@@ -39,7 +39,7 @@ export class SpaceData {
 
   private owner(householdOnly = false) {
     const { db, clock, session, id } = this;
-    assertLiveWebSession(db, clock, session.id, session.user.id);
+    assertLiveWebSession(db, clock, session.id, session.user.id, { kind: "web" });
     assertSpaceWrite(db, id, session.user.id, "owner", householdOnly ? "household" : null,
       new AuthError(403, "space_access_required"));
     return db.get<{ name: string }>("SELECT * FROM spaces WHERE id = ?", id)!;

@@ -11,7 +11,13 @@ export async function setup(prefix?: number) {
     envOverrides: { BOOTSTRAP_SECRET: invite },
   });
   const { db, migrations } = app;
-  if (prefix) applyMigrations(db, migrations.slice(0, prefix));
+  if (prefix) {
+    applyMigrations(db, migrations.slice(0, prefix));
+    // Legacy-prefix fixtures drive the current HTTP session layer, which needs the 0006 auth-only
+    // columns/tables. Pre-create exactly those (no ledger table is touched and the migration is not
+    // recorded), so the ledger snapshots below still prove 0004/0005 leave business rows unchanged.
+    db.exec(migrations.find((file) => file.name.startsWith("0006_"))!.sql);
+  }
   const headers = new Headers({
     "Content-Type": "application/json",
     Origin: app.env.PUBLIC_ORIGIN!,

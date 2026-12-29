@@ -1,6 +1,6 @@
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
-import { AuthError } from "../auth/identity";
+import { AuthError, MOBILE_TOKEN_PREFIX } from "../auth/identity";
 import { authenticateOAuthAccess } from "../auth/oauth-access";
 import {
   assertPatActive,
@@ -268,6 +268,10 @@ export function registerMcpRoutes(
       return c.json({ error: "unauthorized" }, 401);
     }
 
+    // Native `ldg_app_` interactive sessions never reach the AI Agent channel.
+    if (bearer.token?.startsWith(MOBILE_TOKEN_PREFIX)) {
+      return c.json({ error: "credential_not_allowed" }, 403);
+    }
     const pat = bearer.token ? authenticatePat(c.env.DB, clock, bearer.token) : null;
     if (pat && (pat.principal.scopes.includes(DRAFT_SCOPE) || pat.principal.scopes.includes(INGEST_SCOPE))) {
       c.header("WWW-Authenticate", buildWwwAuthenticate(publicOrigin, { error: "insufficient_scope", scope: "ledger:read" }));

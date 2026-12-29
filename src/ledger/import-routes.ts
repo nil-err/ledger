@@ -1,4 +1,5 @@
 import type { Hono } from "hono";
+import { recordSecurityEvent } from "../auth/audit";
 import { assertLiveWebSession, AuthError } from "../auth/identity";
 import { assertPatActive, DRAFT_SCOPE, INGEST_SCOPE } from "../auth/pat";
 import { patOnlyMiddleware } from "../auth/pat-middleware";
@@ -169,18 +170,29 @@ export function registerImportRoutes(app: Hono<WebEnv>, { clock }: AppDeps) {
         ) {
           throw new AuthError(400, "invalid_arguments");
         }
-        return c.json(
-          manageImportBatch(
-            actor(c, pat),
-            {
-              action,
-              space_id: selected ?? body.space_id,
-              batch_id: c.req.param("batchId"),
-              batch_size: body.batch_size,
-            },
-            c.env.OBJECTS,
-          ),
+        const result = manageImportBatch(
+          actor(c, pat),
+          {
+            action,
+            space_id: selected ?? body.space_id,
+            batch_id: c.req.param("batchId"),
+            batch_size: body.batch_size,
+          },
+          c.env.OBJECTS,
         );
+        // Mobile sessions share the `web` idempotency namespace; record the real channel separately.
+        const session = pat ? undefined : c.get("session");
+        recordSecurityEvent(c.env.DB, clock, {
+          ...(session
+            ? { actorKind: session.kind, actorId: session.user.id, sessionId: session.id }
+            : { actorKind: "pat" as const, actorId: c.get("patPrincipal")?.userId ?? null }),
+          event: "import_" + action,
+          targetType: "import_batch",
+          targetId: c.req.param("batchId"),
+          outcome: "ok",
+          userAgent: c.req.header("User-Agent") ?? null,
+        });
+        return c.json(result);
       });
     }
   }

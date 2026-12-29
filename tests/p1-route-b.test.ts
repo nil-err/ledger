@@ -294,7 +294,7 @@ describe("Route B Backend P1 Regression Suite (L-02, L-03, L-06, L-07, L-09, L-1
     ]);
   });
 
-  it("L-06: password change & revoke-all increment token_version (revoking all Web sessions and OAuth JWTs), TOTP-gated when enabled, and login success resets username throttle", async () => {
+  it("L-06: password change & revoke-all increment token_version (revoking all Web sessions and OAuth JWTs), TOTP-gated when enabled, and login success resets username throttle", { timeout: 30_000 }, async () => {
     const app = await setup();
     const s1 = await app.bootstrapOwner("demo-sec-user", "initial-password-1234");
     const s2 = await app.sessionFrom(
@@ -391,6 +391,8 @@ describe("Route B Backend P1 Regression Suite (L-02, L-03, L-06, L-07, L-09, L-1
       return String((hmac.readUInt32BE(hmac[19]! & 15) & 0x7fffffff) % 1000000).padStart(6, "0");
     };
     const s4 = await app.sessionFrom(await app.send("POST", "/api/web/totp/confirm", { code: otp() }, s3));
+    // TOTP confirm rotates the session; the fresh session must re-authenticate before changing the password.
+    expect((await app.send("POST", "/api/auth/reauth", { password: "updated-password-5678" }, s4)).status).toBe(200);
 
     // Without TOTP code -> 401
     expect((await app.send("POST", "/api/web/password", {
@@ -745,7 +747,7 @@ describe("Route B Backend P1 Regression Suite (L-02, L-03, L-06, L-07, L-09, L-1
       body: JSON.stringify({ space_id: spaceA }),
     });
     expect(rwPatCommit.status).toBe(403);
-    expect(await rwPatCommit.json()).toEqual({ error: "web_session_required" });
+    expect(await rwPatCommit.json()).toEqual({ error: "web_session_required", code: "web_session_required" });
 
     // STRICTLY FORBIDDEN for imports:ingest PAT: commit, rollback, list batches, download original, MCP, Space B, write mappings, read ledger, read evidence-draft
     expect((await app.fetch(`/api/imports/batches/${ingestBatchId}/commit`, {

@@ -197,6 +197,9 @@ describe("T2 admin bootstrap and local login", () => {
     expect(attempts.map(r => r.status).sort()).toEqual([200, 401]);
     app.clock.advanceByMinutes(1);
     if (mode === "disable") {
+      // The confirm-issued session is fresh: TOTP disable requires its own 10-minute Reauth first.
+      expect((await post("disable", { password, code: otp() }, bound)).status).toBe(403);
+      expect((await app.request("/api/auth/reauth", "POST", { password }, bound)).status).toBe(200);
       expect((await post("disable", { password: "wrong-password", code: otp() }, bound)).status).toBe(401);
       expect((await post("disable", { password, code: otp() }, bound)).status).toBe(200);
     } else {
@@ -322,7 +325,7 @@ describe("T2 invite redemption and Space-first access", () => {
       ] as const) {
         const response = await app.request(path, method, body, admin, headers);
         expect(response.status, path).toBe(403);
-        expect(await response.json(), path).toEqual({ error });
+        expect(await response.json(), path).toEqual({ error, code: error });
       }
     }
     expect(app.counts()).toEqual(before);

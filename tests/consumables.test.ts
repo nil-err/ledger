@@ -38,7 +38,7 @@ it("adds 0005 without changing existing business schemas or data and claims prio
       db.all("SELECT * FROM " + t),
     ]);
   const before = snapshot();
-  expect(applyMigrations(db, migrations).applied).toEqual(["0005_consumables.sql"]);
+  expect(applyMigrations(db, migrations.slice(0, 5)).applied).toEqual(["0005_consumables.sql"]);
   expect(snapshot()).toEqual(before);
   expect((await list()).unclaimed).toHaveLength(1);
   expect(await run("claim", { order_item_id, new_consumable_name: "示例耗材" })).toMatchObject({

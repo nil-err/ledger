@@ -140,7 +140,7 @@ async function expectJson<T>(response: Response, status: number): Promise<T> {
 
 async function expectError(response: Response, status: number, error: string) {
   expect(response.status, await response.clone().text()).toBe(status);
-  expect(await response.json()).toEqual({ error });
+  expect(await response.json()).toEqual({ error, code: error });
 }
 
 describe("T7 combined payments, frozen allocation adjustments, and item-level refunds on real SQLite", () => {

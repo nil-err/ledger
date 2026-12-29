@@ -1,0 +1,829 @@
+openapi: 3.1.0
+info:
+  title: Ledger HTTP API (pilot contract)
+  version: 0.3.0
+  summary: Authentication, sessions, TOTP, overview/ledger queries, quick record writes and import batches.
+  description: |
+    Pilot OpenAPI 3.1 contract for the self-hosted Ledger server. It locks the
+    authentication layers (Web Cookie session, native `ldg_app_` Bearer session),
+    the 10-minute re-authentication window, active session management, TOTP,
+    overview and ledger queries, quick record writes and import batch actions.
+
+    Credential layers (prefix-routed, never mixed):
+    - **Web session**: `HttpOnly` Cookie (`__Host-ledger_session` over HTTPS, `ledger_session` locally),
+      7-day sliding / 14-day absolute lifetime. Every non-GET request requires same-origin `Origin`,
+      optional `Sec-Fetch-Site: same-origin` and the `X-CSRF-Token` double-submit header.
+    - **Native session**: `Authorization: Bearer ldg_app_<43 base64url>`, 30-day sliding / 90-day absolute
+      lifetime. Never reads Cookies, never uses CSRF, rejects cross-site `Origin` / `Sec-Fetch-Site`.
+      Allowed on the personal high-frequency loop including human-confirmed import `commit` / `rollback`;
+      denied on `/mcp`, `/api/admin/*`, `/api/tokens*`, `/api/spaces/{spaceId}/dissolve`,
+      `/api/spaces/{spaceId}/reconciliation/grants*` and OAuth consent (`403 web_session_required` or
+      `403 credential_not_allowed`).
+    - **PAT (`ldg_pat_`) and OAuth 2.1 access tokens** are machine credentials. They can never call
+      import `commit` (`403`). Draft-only `rollback` stays available to `ledger:write` PATs for draft
+      cleanup; a committed batch can never be rolled back by any credential (`409`).
+
+    Errors keep the legacy `{ "error", "code", "details"? }` JSON shape. Clients that send
+    `Accept: application/problem+json` receive RFC 9457 Problem Details instead (`Vary: Accept`).
+    OAuth 2.1 endpoints and the MCP JSON-RPC endpoint keep their own error protocols.
+
+    All money amounts are integer minor units (`*_cents`), never floating point.
+  license:
+    name: MIT
+servers:
+  - url: https://ledger.example.com
+security:
+  - webSession: []
+  - nativeSession: []
+tags:
+  - name: auth
+  - name: sessions
+  - name: totp
+  - name: ledger
+  - name: imports
+paths:
+  /api/auth/login:
+    post:
+      tags: [auth]
+      operationId: webLogin
+      summary: Web password login (sets the session Cookie, Max-Age 14 days)
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/OriginHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebLoginRequest"
+      responses:
+        "200":
+          description: Logged in. `Set-Cookie` carries the new session.
+          headers:
+            Set-Cookie:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebLoginResponse"
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/LoginChallenge" }
+        "403": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /api/mobile/auth/login:
+    post:
+      tags: [auth]
+      operationId: mobileLogin
+      summary: Native Apple direct login issuing a `ldg_app_` Bearer token (never sets Cookies)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MobileLoginRequest"
+      responses:
+        "200":
+          description: Native session issued.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MobileLoginResponse"
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/LoginChallenge" }
+        "403": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /api/mobile/auth/refresh:
+    post:
+      tags: [sessions]
+      operationId: mobileRefresh
+      summary: Rotate the native token; inherits `absolute_expires_at` (never extends past day 90)
+      security:
+        - nativeSession: []
+      responses:
+        "200":
+          description: New token issued, the presented token is revoked.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MobileSession"
+        "401": { $ref: "#/components/responses/SessionExpired" }
+        "403": { $ref: "#/components/responses/Error" }
+  /api/mobile/auth/logout:
+    post:
+      tags: [sessions]
+      operationId: mobileLogout
+      summary: Idempotent logout of the presented native token (no Reauth)
+      security:
+        - nativeSession: []
+      responses:
+        "204": { description: Revoked (also for an already expired or revoked token). }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+  /api/mobile/auth/me:
+    get:
+      tags: [auth]
+      operationId: mobileMe
+      security:
+        - nativeSession: []
+      responses:
+        "200":
+          description: Current user, spaces and security state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "401": { $ref: "#/components/responses/SessionExpired" }
+  /api/mobile/auth/sessions:
+    get:
+      tags: [sessions]
+      operationId: mobileListSessions
+      security:
+        - nativeSession: []
+      responses:
+        "200":
+          description: Active sessions of the current user.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionList"
+        "401": { $ref: "#/components/responses/SessionExpired" }
+  /api/mobile/auth/sessions/{sessionId}:
+    delete:
+      tags: [sessions]
+      operationId: mobileRevokeSession
+      summary: Revoke one native session (current session needs no Reauth; others require it)
+      security:
+        - nativeSession: []
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+      responses:
+        "204": { description: Revoked. }
+        "401": { $ref: "#/components/responses/SessionExpired" }
+        "403": { $ref: "#/components/responses/ReauthRequired" }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/mobile/auth/revoke-all:
+    post:
+      tags: [sessions]
+      operationId: mobileRevokeAll
+      summary: Sign out everywhere (requires Reauth; bumps token_version, also revokes OAuth families)
+      security:
+        - nativeSession: []
+      responses:
+        "200":
+          description: All sessions revoked.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ok"
+        "401": { $ref: "#/components/responses/SessionExpired" }
+        "403": { $ref: "#/components/responses/ReauthRequired" }
+  /api/auth/reauth:
+    post:
+      tags: [auth]
+      operationId: reauth
+      summary: Open the 10-minute high-risk window on the current session (Web Cookie or `ldg_app_`)
+      parameters:
+        - $ref: "#/components/parameters/CsrfHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [password]
+              properties:
+                password: { type: string, minLength: 12, maxLength: 256 }
+      responses:
+        "200":
+          description: Window opened.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReauthResponse"
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /api/web/me:
+    get:
+      tags: [auth]
+      operationId: webMe
+      security:
+        - webSession: []
+        - nativeSession: []
+      responses:
+        "200":
+          description: Current user, spaces and security state (`csrf_token` for Web sessions only).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "401": { $ref: "#/components/responses/Error" }
+  /api/web/sessions:
+    get:
+      tags: [sessions]
+      operationId: webListSessions
+      security:
+        - webSession: []
+      responses:
+        "200":
+          description: Active Web and native sessions of the current user.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionList"
+        "401": { $ref: "#/components/responses/Error" }
+  /api/web/sessions/{sessionId}:
+    delete:
+      tags: [sessions]
+      operationId: webRevokeSession
+      summary: Revoke any own session (current session needs no Reauth; others require it)
+      security:
+        - webSession: []
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+        - $ref: "#/components/parameters/CsrfHeader"
+      responses:
+        "204": { description: Revoked. }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/ReauthRequired" }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/web/sessions/revoke-all:
+    post:
+      tags: [sessions]
+      operationId: webRevokeAll
+      summary: Sign out everywhere (requires Reauth)
+      security:
+        - webSession: []
+      parameters:
+        - $ref: "#/components/parameters/CsrfHeader"
+      responses:
+        "200":
+          description: All sessions revoked and the Cookie cleared.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ok"
+        "403": { $ref: "#/components/responses/ReauthRequired" }
+  /api/web/password:
+    post:
+      tags: [auth]
+      operationId: changePassword
+      summary: Change password (requires Reauth plus current password and TOTP code when enabled)
+      security:
+        - webSession: []
+      parameters:
+        - $ref: "#/components/parameters/CsrfHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [current_password, new_password]
+              properties:
+                current_password: { type: string }
+                new_password: { type: string, minLength: 12, maxLength: 256 }
+                code: { type: string, pattern: "^[0-9]{6}$" }
+      responses:
+        "200":
+          description: Password changed; every other session revoked, a fresh Cookie issued.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, csrf_token]
+                properties:
+                  ok: { type: boolean, const: true }
+                  csrf_token: { type: string }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/ReauthRequired" }
+  /api/web/totp/{action}:
+    post:
+      tags: [totp]
+      operationId: configureTotp
+      summary: TOTP start / confirm / disable / recovery-codes (all but confirm require Reauth)
+      security:
+        - webSession: []
+      parameters:
+        - name: action
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [start, confirm, disable, recovery-codes]
+        - $ref: "#/components/parameters/CsrfHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                password:
+                  type: string
+                  description: Required by `start` and `disable`.
+                code:
+                  type: string
+                  description: |
+                    Legacy single field. 6-digit TOTP code for `confirm`, `disable` and `recovery-codes`;
+                    `disable` also accepts a recovery code here.
+                totp_code:
+                  type: string
+                  pattern: "^[0-9]{6}$"
+                  description: 6-digit TOTP code (`confirm`, `disable`, `recovery-codes`); alias of `code`.
+                recovery_code:
+                  type: string
+                  description: |
+                    `disable` only - one-time recovery code `XXXX-XXXX-XXXX` (or the legacy 43-character code),
+                    consumed atomically, so TOTP can be turned off after losing the authenticator.
+      responses:
+        "200":
+          description: |
+            `start` returns `{ uri, recovery }`; `confirm` returns `{ ok, recovery_codes, remaining_recovery_codes }`;
+            `disable` returns `{ ok, recovery_code_used? }`; `recovery-codes` returns `{ recovery_codes, remaining_recovery_codes }`.
+            Plaintext recovery codes are returned exactly once.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TotpResult"
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/ReauthRequired" }
+        "409": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/spaces/{spaceId}/summary:
+    get:
+      tags: [ledger]
+      operationId: spaceSummary
+      summary: Monthly overview totals in the space base currency
+      security:
+        - webSession: []
+        - nativeSession: []
+      parameters:
+        - $ref: "#/components/parameters/SpaceId"
+        - $ref: "#/components/parameters/DateFrom"
+        - $ref: "#/components/parameters/DateTo"
+      responses:
+        "200":
+          description: Summary object (all amounts integer `*_cents`).
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+  /api/spaces/{spaceId}/ledger:
+    get:
+      tags: [ledger]
+      operationId: spaceLedger
+      summary: Unified ledger stream query
+      security:
+        - webSession: []
+        - nativeSession: []
+      parameters:
+        - $ref: "#/components/parameters/SpaceId"
+        - $ref: "#/components/parameters/DateFrom"
+        - $ref: "#/components/parameters/DateTo"
+        - name: search
+          in: query
+          schema: { type: string }
+        - name: record_type
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: Ledger page.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+  /api/spaces/{spaceId}/purchases:
+    post:
+      tags: [ledger]
+      operationId: recordPurchase
+      summary: Quick record a purchase (idempotent)
+      security:
+        - webSession: []
+        - nativeSession: []
+      parameters:
+        - $ref: "#/components/parameters/SpaceId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/CsrfHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/QuickRecordRequest"
+      responses:
+        "201":
+          description: Recorded (a replay with the same key and body returns the original result).
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "200":
+          description: Idempotent replay.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/spaces/{spaceId}/import-batches/{batchId}/commit:
+    post:
+      tags: [imports]
+      operationId: commitImportBatch
+      summary: Human-confirmed import commit (Web or `ldg_app_` only; PAT/OAuth always 403)
+      security:
+        - webSession: []
+        - nativeSession: []
+      parameters:
+        - $ref: "#/components/parameters/SpaceId"
+        - $ref: "#/components/parameters/BatchId"
+        - $ref: "#/components/parameters/CsrfHeader"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BatchStepRequest"
+      responses:
+        "200":
+          description: One bounded commit step; repeat until `status` is `committed`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportBatch"
+        "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/spaces/{spaceId}/import-batches/{batchId}/rollback:
+    post:
+      tags: [imports]
+      operationId: rollbackImportBatch
+      summary: Draft-only rollback (committed batches return 409)
+      security:
+        - webSession: []
+        - nativeSession: []
+      parameters:
+        - $ref: "#/components/parameters/SpaceId"
+        - $ref: "#/components/parameters/BatchId"
+        - $ref: "#/components/parameters/CsrfHeader"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BatchStepRequest"
+      responses:
+        "200":
+          description: One bounded rollback step; repeat until `status` is `rolled_back`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportBatch"
+        "409": { $ref: "#/components/responses/Error" }
+  /api/imports/batches/{batchId}/commit:
+    post:
+      tags: [imports]
+      operationId: patCommitImportBatch
+      summary: Hard boundary - machine credentials can never commit
+      security:
+        - patToken: []
+      parameters:
+        - $ref: "#/components/parameters/BatchId"
+      responses:
+        "403":
+          description: Always `web_session_required` (or `credential_not_allowed` for `ldg_app_`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+components:
+  securitySchemes:
+    webSession:
+      type: apiKey
+      in: cookie
+      name: __Host-ledger_session
+      description: Web Cookie session; non-GET requests also need `X-CSRF-Token` and same-origin headers.
+    nativeSession:
+      type: http
+      scheme: bearer
+      bearerFormat: "ldg_app_<43 base64url>"
+    patToken:
+      type: http
+      scheme: bearer
+      bearerFormat: "ldg_pat_<43 base64url>"
+  parameters:
+    SpaceId:
+      name: spaceId
+      in: path
+      required: true
+      schema: { type: string, maxLength: 128 }
+    BatchId:
+      name: batchId
+      in: path
+      required: true
+      schema: { type: string, maxLength: 128 }
+    SessionId:
+      name: sessionId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    DateFrom:
+      name: date_from
+      in: query
+      schema: { type: string, format: date }
+    DateTo:
+      name: date_to
+      in: query
+      schema: { type: string, format: date }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Stable per logical operation; records are kept 7 days. Never rotate the key on retry.
+      schema: { type: string, minLength: 1, maxLength: 128 }
+    CsrfHeader:
+      name: X-CSRF-Token
+      in: header
+      required: false
+      description: Required for Web Cookie writes; never sent by native clients.
+      schema: { type: string, pattern: "^[A-Za-z0-9_-]{43}$" }
+    OriginHeader:
+      name: Origin
+      in: header
+      required: false
+      schema: { type: string, format: uri }
+  responses:
+    Error:
+      description: Legacy error JSON (or RFC 9457 Problem Details when negotiated).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    LoginChallenge:
+      description: |
+        `invalid_credentials` (never reveals account or 2FA state), `totp_required` (only after the password
+        matched; `details.totp_required = true`) or `totp_invalid` (wrong, replayed or used code).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    SessionExpired:
+      description: "`session_expired` with `details.reason` of `expired` or `revoked`."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    ReauthRequired:
+      description: "`reauth_required` with `details.reauth_window_seconds = 600` (do not log out; ask for the password)."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: reauth_required
+            code: reauth_required
+            details: { reauth_window_seconds: 600 }
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    RateLimited:
+      description: "`try_later` (login / reauth throttle)."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string, description: Stable machine code (legacy key). }
+        code: { type: string, description: Same value as `error`. }
+        details:
+          type: object
+          additionalProperties: true
+    Problem:
+      type: object
+      description: RFC 9457 Problem Details (`Content-Type application/problem+json`, `Vary Accept`).
+      required: [type, title, status, code, error, request_id]
+      properties:
+        type: { type: string, examples: ["urn:ledger:problem:reauth_required"] }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        code: { type: string }
+        error: { type: string }
+        request_id: { type: string, format: uuid }
+        details:
+          type: object
+          additionalProperties: true
+    Ok:
+      type: object
+      required: [ok]
+      properties:
+        ok: { type: boolean, const: true }
+    WebLoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username: { type: string, pattern: "^[a-zA-Z0-9._-]{3,64}$" }
+        password: { type: string, minLength: 12, maxLength: 256 }
+        invite_code: { type: string, pattern: "^[A-Za-z0-9_-]{43}$" }
+        code:
+          type: string
+          description: Legacy single field - 6-digit TOTP or recovery code.
+        totp_code: { type: string, pattern: "^[0-9]{6}$" }
+        recovery_code:
+          type: string
+          description: One-time recovery code `XXXX-XXXX-XXXX` (or the legacy 43-character code).
+    WebLoginResponse:
+      type: object
+      required: [ok]
+      properties:
+        ok: { type: boolean, const: true }
+        recovery_code_used: { type: boolean }
+        remaining_recovery_codes: { type: integer, minimum: 0 }
+        totp_disabled_by_recovery:
+          type: boolean
+          description: Only for the legacy single recovery code, which keeps its original disable semantics.
+    MobileLoginRequest:
+      type: object
+      additionalProperties: false
+      required: [username, password, platform]
+      properties:
+        username: { type: string, pattern: "^[a-zA-Z0-9._-]{3,64}$" }
+        password: { type: string, minLength: 12, maxLength: 256 }
+        code: { type: string }
+        totp_code: { type: string, pattern: "^[0-9]{6}$" }
+        recovery_code: { type: string }
+        platform: { type: string, enum: [ios, macos] }
+        device_label: { type: string, minLength: 1, maxLength: 120 }
+    MobileSession:
+      type: object
+      required: [token, session_id, session_kind, platform, device_label, expires_at, absolute_expires_at]
+      properties:
+        token: { type: string, pattern: "^ldg_app_[A-Za-z0-9_-]{43}$" }
+        session_id: { type: string, format: uuid }
+        session_kind: { type: string, const: mobile }
+        platform: { type: string, enum: [ios, macos] }
+        device_label: { type: string }
+        expires_at: { type: string, format: date-time, description: "min(now + 30d, absolute_expires_at)" }
+        absolute_expires_at: { type: string, format: date-time, description: "first login + 90d, inherited on rotation" }
+    MobileLoginResponse:
+      allOf:
+        - $ref: "#/components/schemas/MobileSession"
+        - type: object
+          required: [totp_enabled, recovery_code_used, remaining_recovery_codes, user, spaces]
+          properties:
+            totp_enabled: { type: boolean }
+            recovery_code_used: { type: boolean }
+            remaining_recovery_codes: { type: integer, minimum: 0 }
+            reauth_expires_at: { type: [string, "null"], format: date-time }
+            user: { $ref: "#/components/schemas/User" }
+            default_space_id: { type: [string, "null"] }
+            spaces:
+              type: array
+              items: { $ref: "#/components/schemas/Space" }
+    ReauthResponse:
+      type: object
+      required: [reauthed, reauth_expires_at, reauth_window_seconds]
+      properties:
+        reauthed: { type: boolean, const: true }
+        reauth_expires_at: { type: string, format: date-time }
+        reauth_window_seconds: { type: integer, const: 600 }
+    User:
+      type: object
+      required: [id, display_name, is_admin]
+      properties:
+        id: { type: string }
+        display_name: { type: string }
+        is_admin: { type: boolean }
+    Space:
+      type: object
+      required: [id, kind, name, timezone, base_currency, role]
+      properties:
+        id: { type: string }
+        kind: { type: string, enum: [personal, household] }
+        name: { type: string }
+        timezone: { type: string, examples: ["Asia/Shanghai"] }
+        base_currency: { type: string, minLength: 3, maxLength: 3 }
+        base_currency_locked: { type: integer }
+        role: { type: string, enum: [owner, member] }
+    Me:
+      type: object
+      required: [user, spaces, totp_enabled, remaining_recovery_codes, reauth_expires_at, session]
+      properties:
+        user: { $ref: "#/components/schemas/User" }
+        default_space_id: { type: [string, "null"] }
+        spaces:
+          type: array
+          items: { $ref: "#/components/schemas/Space" }
+        totp_enabled: { type: boolean }
+        remaining_recovery_codes: { type: integer, minimum: 0 }
+        reauth_expires_at: { type: [string, "null"], format: date-time }
+        csrf_token: { type: string, description: Web sessions only. }
+        damaged_objects: { type: integer }
+        session:
+          type: object
+          properties:
+            id: { type: string }
+            session_kind: { type: string, enum: [web, mobile] }
+            platform: { type: [string, "null"], enum: [web, ios, macos, null] }
+            device_label: { type: [string, "null"] }
+            expires_at: { type: string, format: date-time }
+            absolute_expires_at: { type: [string, "null"], format: date-time }
+    SessionSummary:
+      type: object
+      required: [id, session_kind, created_at, expires_at, is_current]
+      properties:
+        id: { type: string }
+        session_kind: { type: string, enum: [web, mobile] }
+        platform: { type: [string, "null"], enum: [web, ios, macos, null] }
+        device_label: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+        last_seen_at: { type: [string, "null"], format: date-time }
+        expires_at: { type: string, format: date-time }
+        absolute_expires_at: { type: [string, "null"], format: date-time }
+        is_current: { type: boolean }
+    SessionList:
+      type: object
+      required: [sessions]
+      properties:
+        sessions:
+          type: array
+          items: { $ref: "#/components/schemas/SessionSummary" }
+    TotpResult:
+      type: object
+      properties:
+        ok: { type: boolean }
+        recovery_code_used: { type: boolean, description: "`disable` consumed a recovery code." }
+        uri: { type: string }
+        recovery: { type: string, description: Legacy single recovery code from `start`. }
+        recovery_codes:
+          type: array
+          minItems: 8
+          maxItems: 8
+          items: { type: string, pattern: "^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$" }
+        remaining_recovery_codes: { type: integer, minimum: 0 }
+    QuickRecordRequest:
+      type: object
+      description: |
+        Quick purchase record (single item shape; multi-item `items[]` is also accepted). Amounts are
+        integer minor units; floats and values beyond 2^53-1 are rejected. The `Idempotency-Key` header,
+        when sent, must equal `idempotency_key`.
+      required: [idempotency_key, amount_cents, title, category_id]
+      properties:
+        idempotency_key: { type: string, minLength: 1, maxLength: 128 }
+        amount_cents:
+          type: integer
+          minimum: 1
+          maximum: 9007199254740991
+        currency: { type: string, minLength: 3, maxLength: 3, description: Defaults to the space base currency. }
+        merchant_name: { type: string }
+        title: { type: string }
+        category_id: { type: string }
+        accounting_type: { type: string, examples: [daily_expense, asset_purchase] }
+        funding_account_id: { type: string }
+        paid_on: { type: string, format: date, description: Defaults to today in the space timezone. }
+      additionalProperties: true
+    BatchStepRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        batch_size: { type: integer, minimum: 1, maximum: 300 }
+        space_id: { type: string }
+    ImportBatch:
+      type: object
+      required: [id, status]
+      properties:
+        id: { type: string }
+        status:
+          type: string
+          enum: [draft, committing, committed, rolling_back, rolled_back]
+      additionalProperties: true
