@@ -90,6 +90,11 @@ public final class OverviewStore {
     reviewCount?.totalCount ?? summary?.needsReviewCount ?? 0
   }
 
+  public func updateReviewCount(_ latest: ReviewQueueCountDTO) {
+    guard authStore.activeSession?.activeSpaceID == latest.spaceID else { return }
+    reviewCount = latest
+  }
+
   public var hasAnyLoadedData: Bool {
     summary != nil || !items.isEmpty || !incomes.isEmpty || !orphanRefunds.isEmpty
   }

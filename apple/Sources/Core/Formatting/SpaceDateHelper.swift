@@ -203,6 +203,29 @@ public enum SpaceDateHelper: Sendable {
     return String(format: "%02d:%02d", minutes, secs)
   }
 
+  /// Returns current `YYYY-MM` in the given Space IANA timezone.
+  public static func currentMonth(now: Date = Date(), timezoneIdentifier: String) -> String {
+    let cal = calendar(for: timezoneIdentifier)
+    let comps = cal.dateComponents([.year, .month], from: now)
+    let year = comps.year ?? 2026
+    let month = comps.month ?? 1
+    return String(format: "%04d-%02d", year, month)
+  }
+
+  /// Shifts a `YYYY-MM` string by `delta` months (e.g., `-1` for previous month, `+1` for next month).
+  public static func shiftMonthString(_ yyyyMM: String, delta: Int) -> String {
+    let parts = yyyyMM.split(separator: "-")
+    guard parts.count == 2,
+          let year = Int(parts[0]),
+          let month = Int(parts[1]),
+          (1...12).contains(month)
+    else {
+      return yyyyMM
+    }
+    let (nextYear, nextMonth) = shiftMonth(year: year, month: month, delta: delta)
+    return String(format: "%04d-%02d", max(1970, nextYear), nextMonth)
+  }
+
   private static func firstDayOfMonth(year: Int, month: Int) -> String {
     String(format: "%04d-%02d-01", year, month)
   }

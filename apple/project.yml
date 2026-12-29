@@ -27,6 +27,8 @@ targets:
       - path: ../design-tokens/generated/DesignTokens.swift
       - path: ../design-tokens/generated/Colors.xcassets
       - path: Resources/Assets.xcassets
+      - path: Resources/StatementEngine
+        buildPhase: resources
       - path: Sources/Core
       - path: Sources/Shared
       - path: Sources/iOS
@@ -96,6 +98,8 @@ targets:
       - path: ../design-tokens/generated/DesignTokens.swift
       - path: ../design-tokens/generated/Colors.xcassets
       - path: Resources/Assets.xcassets
+      - path: Resources/StatementEngine
+        buildPhase: resources
       - path: Sources/Core
       - path: Sources/Shared
       - path: Sources/macOS
@@ -142,6 +146,8 @@ targets:
     type: bundle.unit-test
     platform: macOS
     sources:
+      - path: Resources/StatementEngine
+        buildPhase: resources
       - path: Sources/Core
       - path: Tests/LedgerCoreTests
     settings:
