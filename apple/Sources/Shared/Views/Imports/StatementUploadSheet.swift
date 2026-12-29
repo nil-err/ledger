@@ -88,27 +88,36 @@ public struct StatementUploadSheet: View {
           if file.fileExtension == "csv" && file.filename.lowercased().contains("bank") {
             inputKind = .bank
           }
-          await runOfflineInspect(clearPasswordsAfter: false)
+          await runOfflineInspect()
         }
       }
       .onChange(of: scenePhase) { _, phase in
         // Hard bottom line: wipe in-memory passwords immediately when entering `.background`!
         if phase == .background {
           wipePasswords()
+          inspectResult = nil
+          builtDraft = nil
         }
       }
       .onChange(of: appModel.authStore.shouldObscureContent) { _, obscured in
         if obscured {
           wipePasswords()
+          inspectResult = nil
+          builtDraft = nil
           dismiss()
         }
       }
       .onChange(of: appModel.modalResetGeneration) { _, _ in
         wipePasswords()
+        inspectResult = nil
+        builtDraft = nil
         dismiss()
       }
       .onDisappear {
         wipePasswords()
+        inspectResult = nil
+        builtDraft = nil
+        store.clearPendingIncomingFile()
       }
     }
     #if os(macOS)
@@ -198,7 +207,7 @@ public struct StatementUploadSheet: View {
           inspectResult = nil
           builtDraft = nil
           parseError = nil
-          Task { await runOfflineInspect(clearPasswordsAfter: false) }
+          Task { await runOfflineInspect() }
         }
       }
     }
@@ -228,7 +237,7 @@ public struct StatementUploadSheet: View {
           }
 
           Button("离线解密并解析") {
-            Task { await runOfflineInspect(clearPasswordsAfter: false) }
+            Task { await runOfflineInspect() }
           }
           .buttonStyle(LedgerPrimaryButtonStyle())
           .disabled(isParsing)
@@ -541,18 +550,23 @@ public struct StatementUploadSheet: View {
 
   // MARK: - Actions
 
-  private func runOfflineInspect(clearPasswordsAfter: Bool) async {
-    guard isBoundStillValid, let file = store.pendingIncomingFile else { return }
+  /// P1-1: Unconditionally wipes in-memory passwords immediately on BOTH success and failure.
+  /// Subsequent draft generation reuses the passwordless `inspectResult.preparedWallet` intermediate records.
+  private func runOfflineInspect() async {
+    guard isBoundStillValid, let file = store.pendingIncomingFile else {
+      wipePasswords()
+      return
+    }
     isParsing = true
     parseError = nil
     builtDraft = nil
     let zipPass = passwords.zipPassword
     let xlsxPass = passwords.xlsxPassword
+    // Clear UI `@State` passwords immediately before entering async engine so plaintext never lingers in memory.
+    wipePasswords()
     defer {
       isParsing = false
-      if clearPasswordsAfter {
-        wipePasswords()
-      }
+      wipePasswords()
     }
 
     do {
@@ -564,7 +578,7 @@ public struct StatementUploadSheet: View {
         xlsxPassword: xlsxPass.isEmpty ? nil : xlsxPass
       )
       guard isBoundStillValid else {
-        wipePasswords()
+        inspectResult = nil
         return
       }
       inspectResult = result
@@ -579,6 +593,9 @@ public struct StatementUploadSheet: View {
       }
       if err.requiresXlsxPassword {
         showXlsxPasswordField = true
+        if file.filename.lowercased().hasSuffix(".zip") {
+          showZipPasswordField = true
+        }
       }
       parseError = err.localizedDescription
     } catch {
@@ -659,9 +676,7 @@ public struct StatementUploadSheet: View {
 
     isParsing = true
     parseError = nil
-    let zipPass = passwords.zipPassword
-    let xlsxPass = passwords.xlsxPassword
-    // Clear in-memory passwords immediately once handed off to ephemeral JSC call!
+    // P1-1: Never retains or reads passwords during draft generation — reuses passwordless `preparedWallet` from inspect!
     wipePasswords()
     defer { isParsing = false }
 
@@ -672,8 +687,7 @@ public struct StatementUploadSheet: View {
         origin: boundOrigin,
         spaceID: boundSpaceID,
         mapping: mappingInput,
-        zipPassword: zipPass.isEmpty ? nil : zipPass,
-        xlsxPassword: xlsxPass.isEmpty ? nil : xlsxPass
+        preparedWallet: inspectResult?.preparedWallet
       )
       guard isBoundStillValid else { return }
       builtDraft = result
@@ -750,7 +764,11 @@ public struct StatementUploadSheet: View {
       boundScope: boundScope,
       boundSpaceID: boundSpaceID
     ) {
-      appModel.showToast("草稿批次已上传，请核对后点击确认正式入账。")
+      appModel.showToast(
+        "草稿批次已上传，请核对后点击确认正式入账。",
+        forScope: boundScope,
+        spaceID: boundSpaceID
+      )
       uploadedBatch = created
     }
   }

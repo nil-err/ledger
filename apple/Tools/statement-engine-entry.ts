@@ -535,6 +535,13 @@ export function inspectStatementFile(inputJson: string, onDone: (resultJson: str
       bank_headers: [],
       errors: bill.errors,
       sample_rows: buildWalletSampleRows(bill, 50),
+      // Passwordless intermediate representation so subsequent draft generation never needs passwords again (P1-1).
+      prepared_wallet: {
+        platform: bill.platform,
+        extension: bill.extension,
+        truncated_footer_lines: bill.truncated_footer_lines,
+        records: bill.records,
+      },
     };
   };
 
@@ -555,6 +562,12 @@ export function buildWalletDraftPlan(inputJson: string, onDone: (resultJson: str
       space_id: string;
       zip_password?: string;
       xlsx_password?: string;
+      prepared_wallet?: {
+        platform: "wechat" | "alipay";
+        extension: string;
+        truncated_footer_lines: number;
+        records: { line: number; fields: Record<string, string> }[];
+      };
       mapping: WalletMapping;
     };
     if (hasCredentialKey(args.mapping)) {
@@ -565,19 +578,31 @@ export function buildWalletDraftPlan(inputJson: string, onDone: (resultJson: str
       throw new ImportError("账单文件为空或超出 32 MiB 限制");
     }
 
-    const rawBill = await prepareFile(args.filename, bytes, {}, {
-      zip: args.zip_password || undefined,
-      xlsx: args.xlsx_password || undefined,
-    });
     const validated = validateWalletMapping(args.mapping);
-    const mapped = mapRecords(
-      rawBill.platform,
-      rawBill.original,
-      rawBill.records,
-      validated,
-      rawBill.truncated_footer_lines,
-    );
-    const billWithExt = { ...mapped, extension: rawBill.extension };
+    let billWithExt: ReturnType<typeof mapRecords>;
+    if (args.prepared_wallet) {
+      const mapped = mapRecords(
+        args.prepared_wallet.platform,
+        bytes,
+        args.prepared_wallet.records,
+        validated,
+        args.prepared_wallet.truncated_footer_lines,
+      );
+      billWithExt = { ...mapped, extension: args.prepared_wallet.extension };
+    } else {
+      const rawBill = await prepareFile(args.filename, bytes, {}, {
+        zip: args.zip_password || undefined,
+        xlsx: args.xlsx_password || undefined,
+      });
+      const mapped = mapRecords(
+        rawBill.platform,
+        rawBill.original,
+        rawBill.records,
+        validated,
+        rawBill.truncated_footer_lines,
+      );
+      billWithExt = { ...mapped, extension: rawBill.extension };
+    }
 
     const heldCount = billWithExt.review.filter((r) => r.held).length;
     const missingAccountCount = billWithExt.review.length - heldCount;

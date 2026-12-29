@@ -100,6 +100,7 @@ public struct MonthlyEvidenceSheet: View {
   @Bindable public var appModel: LedgerAppModel
   public let boundScope: SessionScope
   public let boundSpaceID: String
+  public let boundMonth: String
 
   @Environment(\.dismiss) private var dismiss
 
@@ -113,15 +114,18 @@ public struct MonthlyEvidenceSheet: View {
   @State private var quickLookURL: URL?
   @State private var quickLookURLs: [URL] = []
   @State private var loadedReferenceFilename: String?
+  @State private var isViewVisible = false
 
   public init(
     appModel: LedgerAppModel,
     boundScope: SessionScope,
-    boundSpaceID: String
+    boundSpaceID: String,
+    boundMonth: String? = nil
   ) {
     self.appModel = appModel
     self.boundScope = boundScope
     self.boundSpaceID = boundSpaceID
+    self.boundMonth = boundMonth ?? appModel.monthlyStore.selectedMonth
   }
 
   private var store: MonthlyStore { appModel.monthlyStore }
@@ -139,6 +143,7 @@ public struct MonthlyEvidenceSheet: View {
   private var isBoundContextValid: Bool {
     appModel.authStore.isCurrentScope(boundScope)
       && appModel.authStore.activeSession?.activeSpaceID == boundSpaceID
+      && store.selectedMonth == boundMonth
       && !appModel.authStore.shouldObscureContent
   }
 
@@ -167,12 +172,12 @@ public struct MonthlyEvidenceSheet: View {
           Button("仅预览") {
             Task { await apply(saveDraft: false) }
           }
-          .disabled(store.isSubmitting)
+          .disabled(store.isSubmitting || !store.evidenceDraftLoadState.isLoaded)
 
           Button("保存草稿并预览") {
             Task { await apply(saveDraft: true) }
           }
-          .disabled(store.isSubmitting)
+          .disabled(store.isSubmitting || !store.evidenceDraftLoadState.isLoaded)
         }
       }
     }
@@ -182,10 +187,12 @@ public struct MonthlyEvidenceSheet: View {
     .presentationDetents([.large])
     #endif
     .onAppear {
+      isViewVisible = true
       sourceRows = store.editableSources.map(EditableSourceRow.init(dto:))
       statementRows = store.editableStatements.map(EditableStatementRow.init(dto:))
     }
     .onDisappear {
+      isViewVisible = false
       teardownLocalQuickLook()
     }
     .onChange(of: appModel.modalResetGeneration) { _, _ in
@@ -569,10 +576,11 @@ public struct MonthlyEvidenceSheet: View {
         sources: sources,
         statements: statements,
         boundScope: boundScope,
-        boundSpaceID: boundSpaceID
+        boundSpaceID: boundSpaceID,
+        expectedMonth: boundMonth
       )
       if ok {
-        appModel.showToast("月度对账凭证草稿已保存")
+        appModel.showToast("月度对账凭证草稿已保存", forScope: boundScope, spaceID: boundSpaceID)
         dismiss()
       }
     } else {
@@ -621,7 +629,7 @@ public struct MonthlyEvidenceSheet: View {
       if accessed { url.stopAccessingSecurityScopedResource() }
     }
     do {
-      let data = try Data(contentsOf: url)
+      let data = try BoundedFileReader.readData(at: url, maxBytes: PendingUploadAttachment.maxSizeBytes)
       let filename = url.lastPathComponent
       loadedReferenceFilename = filename
 
@@ -635,18 +643,21 @@ public struct MonthlyEvidenceSheet: View {
 
       let quickLookStore = appModel.authStore.quickLookStore
       let sessionGen = boundScope.sessionGen
+      let gen = quickLookStore.beginPreviewGenerationSynchronously()
       Task { @MainActor in
-        let gen = await quickLookStore.beginPreviewGeneration()
-        guard isBoundContextValid else { return }
+        guard isViewVisible, isBoundContextValid, quickLookStore.activePreviewGenerationSynchronously() == gen else {
+          return
+        }
         if let localURL = try? await quickLookStore.writePreviewFile(
           data: data,
-          attachmentID: "monthly-ref-\(store.selectedMonth)",
+          attachmentID: "monthly-ref-\(boundMonth)",
           filename: filename,
           sessionGen: sessionGen,
           previewGeneration: gen
         ) {
-          guard isBoundContextValid else {
-            await quickLookStore.clearAll()
+          guard isViewVisible, isBoundContextValid, quickLookStore.activePreviewGenerationSynchronously() == gen else {
+            try? FileManager.default.removeItem(at: localURL)
+            quickLookStore.invalidateAndClearSynchronously()
             return
           }
           quickLookURLs = [localURL]
@@ -662,6 +673,6 @@ public struct MonthlyEvidenceSheet: View {
     quickLookURL = nil
     quickLookURLs = []
     boundPickerContext = nil
-    QuickLookTempStore.clearAllSynchronously(baseDirectory: appModel.authStore.quickLookStore.baseDirectory)
+    appModel.authStore.quickLookStore.invalidateAndClearSynchronously()
   }
 }

@@ -86,9 +86,10 @@ public final class LedgerAppModel {
     self.reimbursementsStore = ReimbursementsStore(authStore: authStore)
 
     // Synchronous teardown BEFORE any `await` whenever `activeSpaceID` changes (A -> B or A -> nil).
+    // Preserves partitioned consumable pending idempotency keys across space switches (P1-3).
     self.spaceChangedHookID = self.authStore.registerActiveSpaceChangedHook { [weak self] newSpaceID in
       guard let self else { return }
-      self.resetAllFeatureStoresAndModalsSynchronously()
+      self.resetAllFeatureStoresAndModalsSynchronously(clearPendingIdempotencyKeys: false)
       self.lastSyncedSpaceID = newSpaceID
     }
 
@@ -97,14 +98,14 @@ public final class LedgerAppModel {
       self.sessionSyncTask?.cancel()
       if session == nil {
         self.lastSyncedSpaceID = nil
-        self.resetAllFeatureStoresAndModalsSynchronously()
+        self.resetAllFeatureStoresAndModalsSynchronously(clearPendingIdempotencyKeys: true)
         self.sessionSyncTask = Task { @MainActor [weak self] in
           await self?.outboxCoordinator.syncWithActiveSession()
         }
       } else {
         let nextSpaceID = session?.activeSpaceID
         if session?.activeSpace == nil || (self.lastSyncedSpaceID != nil && self.lastSyncedSpaceID != nextSpaceID) {
-          self.resetAllFeatureStoresAndModalsSynchronously()
+          self.resetAllFeatureStoresAndModalsSynchronously(clearPendingIdempotencyKeys: false)
         }
         self.lastSyncedSpaceID = nextSpaceID
         self.sessionSyncTask = Task { @MainActor [weak self] in
@@ -152,9 +153,10 @@ public final class LedgerAppModel {
     return overviewStore.reviewBadgeCount
   }
 
-  /// Synchronous teardown called on logout, space switch, and privacy lock.
-  public func resetAllFeatureStoresAndModalsSynchronously() {
+  /// Synchronous teardown called on logout, space switch, and privacy lock (P0-4 + P1-2 + P1-3).
+  public func resetAllFeatureStoresAndModalsSynchronously(clearPendingIdempotencyKeys: Bool = true) {
     modalResetGeneration &+= 1
+    clearToast()
     isQuickRecordPresented = false
     isOutboxSheetPresented = false
     isStatementUploadPresented = false
@@ -162,18 +164,20 @@ public final class LedgerAppModel {
     reviewQueueStore.resetInMemoryState()
     importStore.resetInMemoryState()
     fixedAssetsStore.resetInMemoryState()
-    consumablesStore.resetInMemoryState()
+    consumablesStore.resetInMemoryState(clearPendingKeys: clearPendingIdempotencyKeys)
     monthlyStore.resetInMemoryState()
     reimbursementsStore.resetInMemoryState()
-    QuickLookTempStore.clearAllSynchronously(baseDirectory: authStore.quickLookStore.baseDirectory)
+    authStore.quickLookStore.invalidateAndClearSynchronously()
   }
 
-  /// Dismisses active sensitive sheets & wipes QuickLook / transient import state when privacy mask or lock activates.
+  /// Dismisses active sensitive sheets, clears transient toast, cancels downloads & wipes QuickLook when privacy mask or lock activates.
   public func handlePrivacyObscured() {
     modalResetGeneration &+= 1
+    clearToast()
     isStatementUploadPresented = false
     importStore.clearPendingIncomingFile()
-    QuickLookTempStore.clearAllSynchronously(baseDirectory: authStore.quickLookStore.baseDirectory)
+    importStore.cancelOriginalDownloadAndInvalidateQuickLook()
+    authStore.quickLookStore.invalidateAndClearSynchronously()
   }
 
   public func bootstrap(biometricLockEnabled: Bool = false) async {
@@ -204,11 +208,11 @@ public final class LedgerAppModel {
       if accessed { url.stopAccessingSecurityScopedResource() }
     }
     do {
-      let data = try Data(contentsOf: url)
+      let data = try BoundedFileReader.readData(at: url, maxBytes: IncomingStatementFile.maxSizeBytes)
       let file = IncomingStatementFile(filename: url.lastPathComponent, data: data, receivedAt: authStore.clock())
       guard importStore.acceptIncomingFile(file, context: context) else {
         if let err = importStore.errorMessage {
-          showToast(err)
+          showToast(err, forScope: context.expectedScope, spaceID: context.spaceID)
         }
         return false
       }
@@ -216,7 +220,7 @@ public final class LedgerAppModel {
       isStatementUploadPresented = true
       return true
     } catch {
-      showToast("无法读取账单文件：\(error.localizedDescription)")
+      showToast("无法读取账单文件：\(error.localizedDescription)", forScope: context.expectedScope, spaceID: context.spaceID)
       return false
     }
   }
@@ -242,6 +246,29 @@ public final class LedgerAppModel {
       await authStore.refreshMe()
       await authStore.loadActiveSessions()
     }
+  }
+
+  public func clearToast() {
+    toastTask?.cancel()
+    toastTask = nil
+    toastMessage = nil
+  }
+
+  /// Scoped toast for post-`await` async mutations: silently drops the toast if cancelled,
+  /// privacy-obscured, logged out, or switched to another account/space (P0-4).
+  public func showToast(
+    _ message: String,
+    forScope expectedScope: SessionScope,
+    spaceID expectedSpaceID: String
+  ) {
+    guard !Task.isCancelled,
+          authStore.isCurrentScope(expectedScope),
+          authStore.activeSession?.activeSpaceID == expectedSpaceID,
+          !authStore.shouldObscureContent
+    else {
+      return
+    }
+    showToast(message)
   }
 
   public func showToast(_ message: String) {

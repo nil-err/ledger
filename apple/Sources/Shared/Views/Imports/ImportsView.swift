@@ -245,7 +245,7 @@ public struct ImportsView: View {
     let accessed = url.startAccessingSecurityScopedResource()
     defer { if accessed { url.stopAccessingSecurityScopedResource() } }
     do {
-      let data = try Data(contentsOf: url)
+      let data = try BoundedFileReader.readData(at: url, maxBytes: IncomingStatementFile.maxSizeBytes)
       let file = IncomingStatementFile(filename: url.lastPathComponent, data: data, receivedAt: authStore.clock())
       if store.acceptIncomingFile(file, context: context) {
         appModel.isStatementUploadPresented = true

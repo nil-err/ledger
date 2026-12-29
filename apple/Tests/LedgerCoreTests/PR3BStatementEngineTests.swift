@@ -308,6 +308,14 @@ final class PR3BStatementEngineTests: XCTestCase {
     XCTAssertTrue(uploadPaths.contains("POST /api/spaces/spc_household_01/import-batches/imp_demo_01/chunks"))
     XCTAssertFalse(uploadPaths.contains(where: { $0.contains("/commit") }), "Draft upload must NEVER auto-commit!")
 
+    // P0-1: commitBatch for any unloaded batch ID MUST be rejected with zero /commit calls!
+    let blockedCommit = await importStore.commitBatch(
+      batchID: "imp_unloaded_99",
+      boundScope: validCtx.expectedScope,
+      boundSpaceID: validCtx.spaceID
+    )
+    XCTAssertNil(blockedCommit)
+
     // Explicit human-confirmed rollback on draft works
     let rolled = await importStore.rollbackBatch(
       batchID: "imp_demo_01",
@@ -316,7 +324,9 @@ final class PR3BStatementEngineTests: XCTestCase {
     )
     XCTAssertEqual(rolled?.status, .rolledBack)
 
-    // Explicit human-confirmed commit works
+    // Explicit human-confirmed commit works once batch detail is loaded
+    await importStore.loadBatchDetail(batchID: "imp_demo_01", disposition: nil)
+    XCTAssertTrue(importStore.isDetailLoaded(for: "imp_demo_01", scope: validCtx.expectedScope, spaceID: validCtx.spaceID))
     let committed = await importStore.commitBatch(
       batchID: "imp_demo_01",
       boundScope: validCtx.expectedScope,

@@ -400,6 +400,43 @@ public struct StatementHeldRowDTO: Codable, Equatable, Identifiable, Sendable {
   }
 }
 
+/// Passwordless intermediate parsed wallet records returned after offline decryption,
+/// allowing `buildWalletDraftPlan` to run without ever keeping plaintext passwords in memory (P1-1).
+public struct PreparedWalletStatementDTO: Codable, Equatable, Sendable {
+  public struct RecordLineDTO: Codable, Equatable, Sendable {
+    public let line: Int
+    public let fields: [String: String]
+
+    public init(line: Int, fields: [String: String]) {
+      self.line = line
+      self.fields = fields
+    }
+  }
+
+  public let platform: String
+  public let fileExtension: String
+  public let truncatedFooterLines: Int
+  public let records: [RecordLineDTO]
+
+  enum CodingKeys: String, CodingKey {
+    case platform, records
+    case fileExtension = "extension"
+    case truncatedFooterLines = "truncated_footer_lines"
+  }
+
+  public init(
+    platform: String,
+    fileExtension: String,
+    truncatedFooterLines: Int,
+    records: [RecordLineDTO]
+  ) {
+    self.platform = platform
+    self.fileExtension = fileExtension
+    self.truncatedFooterLines = truncatedFooterLines
+    self.records = records
+  }
+}
+
 public struct StatementInspectResult: Codable, Equatable, Sendable {
   public let kind: String
   public let platform: String
@@ -418,6 +455,7 @@ public struct StatementInspectResult: Codable, Equatable, Sendable {
   public let bankHeaders: [String]
   public let errors: [StatementLineErrorDTO]
   public let sampleRows: [StatementSampleRowDTO]
+  public let preparedWallet: PreparedWalletStatementDTO?
 
   enum CodingKeys: String, CodingKey {
     case kind, platform, errors
@@ -435,6 +473,7 @@ public struct StatementInspectResult: Codable, Equatable, Sendable {
     case heldRows = "held_rows"
     case bankHeaders = "bank_headers"
     case sampleRows = "sample_rows"
+    case preparedWallet = "prepared_wallet"
   }
 
   public var platformDisplayLabel: String {

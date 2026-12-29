@@ -290,45 +290,86 @@ public struct FixedAssetDetailView: View {
   @Bindable public var appModel: LedgerAppModel
   public let initialAsset: FixedAssetDTO
 
+  @Environment(\.dismiss) private var dismiss
+
   @State private var isEditSheetPresented = false
   @State private var isDisposeSheetPresented = false
+
+  private let boundScope: SessionScope?
+  private let boundSpaceID: String?
 
   public init(appModel: LedgerAppModel, initialAsset: FixedAssetDTO) {
     self.appModel = appModel
     self.initialAsset = initialAsset
+    self.boundScope = appModel.authStore.currentScope
+    self.boundSpaceID = appModel.authStore.activeSession?.activeSpaceID ?? initialAsset.spaceID
   }
 
   private var store: FixedAssetsStore { appModel.fixedAssetsStore }
   private var authStore: AuthSessionStore { appModel.authStore }
   private var baseCurrency: String { authStore.activeSession?.activeSpace?.baseCurrency ?? "CNY" }
-  private var asset: FixedAssetDTO {
-    store.assets.first(where: { $0.id == initialAsset.id }) ?? initialAsset
+
+  private var isBoundContextValid: Bool {
+    guard let boundScope, let boundSpaceID else { return false }
+    return authStore.isCurrentScope(boundScope)
+      && authStore.activeSession?.activeSpaceID == boundSpaceID
+      && initialAsset.spaceID == boundSpaceID
+  }
+
+  /// P0-4: Never fall back to `initialAsset` once scope or activeSpaceID has changed!
+  private var asset: FixedAssetDTO? {
+    guard isBoundContextValid else { return nil }
+    return store.assets.first(where: { $0.id == initialAsset.id && $0.spaceID == boundSpaceID }) ?? initialAsset
   }
 
   public var body: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
-        heroCard
-        factsCard
-        actionsCard
-        AttachmentSectionView(
-          authStore: authStore,
-          spaceID: asset.spaceID,
-          targetType: .fixedAsset,
-          targetID: asset.id,
-          sectionTitle: "发票、小票与保修卡"
-        )
+    Group {
+      if let asset {
+        ScrollView {
+          VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
+            heroCard(asset)
+            factsCard(asset)
+            actionsCard(asset)
+            AttachmentSectionView(
+              authStore: authStore,
+              spaceID: asset.spaceID,
+              targetType: .fixedAsset,
+              targetID: asset.id,
+              sectionTitle: "发票、小票与保修卡"
+            )
+          }
+          .padding(DesignTokens.Spacing.lg)
+          .frame(maxWidth: 860)
+          .frame(maxWidth: .infinity)
+        }
+      } else {
+        Color.clear
       }
-      .padding(DesignTokens.Spacing.lg)
-      .frame(maxWidth: 860)
-      .frame(maxWidth: .infinity)
     }
     .ledgerCanvasBackground()
     .navigationTitle("固定资产详情")
     .inlineNavigationTitleStyle()
+    .onAppear {
+      if !isBoundContextValid { dismiss() }
+    }
+    .onChange(of: authStore.activeSession?.activeSpaceID) { _, _ in
+      if !isBoundContextValid {
+        isEditSheetPresented = false
+        isDisposeSheetPresented = false
+        dismiss()
+      }
+    }
+    .onChange(of: authStore.sessionGen) { _, _ in
+      if !isBoundContextValid {
+        isEditSheetPresented = false
+        isDisposeSheetPresented = false
+        dismiss()
+      }
+    }
     .onChange(of: appModel.modalResetGeneration) { _, _ in
       isEditSheetPresented = false
       isDisposeSheetPresented = false
+      if !isBoundContextValid { dismiss() }
     }
     .onChange(of: authStore.shouldObscureContent) { _, obscured in
       if obscured {
@@ -337,16 +378,20 @@ public struct FixedAssetDetailView: View {
       }
     }
     .sheet(isPresented: $isEditSheetPresented) {
-      FixedAssetFormSheet(appModel: appModel, editingAsset: asset)
-        .ledgerPrivacyProtected(authStore: authStore)
+      if let asset {
+        FixedAssetFormSheet(appModel: appModel, editingAsset: asset)
+          .ledgerPrivacyProtected(authStore: authStore)
+      }
     }
     .sheet(isPresented: $isDisposeSheetPresented) {
-      AssetDisposeSheet(appModel: appModel, asset: asset)
-        .ledgerPrivacyProtected(authStore: authStore)
+      if let asset {
+        AssetDisposeSheet(appModel: appModel, asset: asset)
+          .ledgerPrivacyProtected(authStore: authStore)
+      }
     }
   }
 
-  private var heroCard: some View {
+  private func heroCard(_ asset: FixedAssetDTO) -> some View {
     LedgerCard(topAccent: asset.status.isDisposed ? DesignTokens.borderStrong : DesignTokens.Domain.asset) {
       VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
         HStack(alignment: .top) {
@@ -388,7 +433,7 @@ public struct FixedAssetDetailView: View {
     }
   }
 
-  private var factsCard: some View {
+  private func factsCard(_ asset: FixedAssetDTO) -> some View {
     LedgerCard {
       VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
         Text("资产台账明细")
@@ -439,7 +484,7 @@ public struct FixedAssetDetailView: View {
     }
   }
 
-  private var actionsCard: some View {
+  private func actionsCard(_ asset: FixedAssetDTO) -> some View {
     HStack(spacing: DesignTokens.Spacing.sm) {
       Button {
         isEditSheetPresented = true
@@ -608,7 +653,7 @@ public struct FixedAssetFormSheet: View {
         status: editingAsset.status.isDisposed ? nil : status
       )
       if await appModel.fixedAssetsStore.updateAsset(req, boundScope: boundScope, boundSpaceID: boundSpaceID) != nil {
-        appModel.showToast("固定资产已更新。")
+        appModel.showToast("固定资产已更新。", forScope: boundScope, spaceID: boundSpaceID)
         dismiss()
       } else {
         validationError = appModel.fixedAssetsStore.errorMessage
@@ -636,7 +681,7 @@ public struct FixedAssetFormSheet: View {
         purchasedOn: purchasedYMD
       )
       if await appModel.fixedAssetsStore.createAsset(req, boundScope: boundScope, boundSpaceID: boundSpaceID) != nil {
-        appModel.showToast("已补录固定资产「\(cleanName)」。")
+        appModel.showToast("已补录固定资产「\(cleanName)」。", forScope: boundScope, spaceID: boundSpaceID)
         dismiss()
       } else {
         validationError = appModel.fixedAssetsStore.errorMessage
@@ -844,7 +889,7 @@ public struct AssetDisposeSheet: View {
       return
     }
     if await appModel.fixedAssetsStore.disposeAsset(payload, boundScope: boundScope, boundSpaceID: boundSpaceID) != nil {
-      appModel.showToast("固定资产「\(asset.name)」已标记为\(payload.status.label)。")
+      appModel.showToast("固定资产「\(asset.name)」已标记为\(payload.status.label)。", forScope: boundScope, spaceID: boundSpaceID)
       pendingDisposePayload = nil
       dismiss()
     } else {

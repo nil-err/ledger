@@ -1,10 +1,25 @@
 import Foundation
 import Observation
 
+/// Partitioned key for pending weak-network consumable idempotency keys (P1-3).
+/// Preserved across space switches within the same `(SubjectPartition)` and cleared strictly on
+/// logout/subject destruction or exact value match (`storedKey == submittedKey`).
+public struct ConsumablePendingKeyScope: Hashable, Sendable {
+  public let partition: SubjectPartition
+  public let spaceID: String
+  public let consumableKey: String
+
+  public init(partition: SubjectPartition, spaceID: String, consumableKey: String) {
+    self.partition = partition
+    self.spaceID = spaceID
+    self.consumableKey = consumableKey
+  }
+}
+
 /// Manages Daily Consumables list, SWR snapshot cache (`consumables.json`), detail logs,
 /// unclaimed purchase claiming, and idempotent lifecycle mutations (`restock` / `open` / `finish` /
-/// `create` / `claim` / `calibrate` / `archive` / `restore`) with stable client `idempotency_key`
-/// preservation across retries until confirmed.
+/// `create` / `claim` / `calibrate` / `archive` / `restore`) with partitioned stable client
+/// `idempotency_key` preservation across retries & space switches until confirmed.
 @MainActor
 @Observable
 public final class ConsumablesStore {
@@ -29,9 +44,8 @@ public final class ConsumablesStore {
 
   public var onDataMutated: (() async -> Void)?
 
-  /// Stable `idempotency_key` table keyed by logical command fingerprint so weak-network retries
-  /// reuse the exact same key until the server confirms or inputs/space change.
-  private var pendingIdempotencyKeys: [String: String] = [:]
+  /// Stable `idempotency_key` table partitioned by `(SubjectPartition, spaceID, consumableKey)` (P1-3).
+  private var pendingIdempotencyKeys: [ConsumablePendingKeyScope: String] = [:]
   private var loadGeneration: UInt64 = 0
   private var activeLoadTask: Task<Void, Never>?
   private var cancellationHookID: UUID?
@@ -48,11 +62,12 @@ public final class ConsumablesStore {
     self.snapshotStore = snapshotStore ?? authStore.snapshotStore
     self.clock = clock ?? authStore.clock
 
+    // Logout / session cancellation clears pending keys for the departing subject; space switch preserves them (P1-3).
     self.cancellationHookID = authStore.registerSessionCancellationHook { [weak self] in
-      self?.resetInMemoryState()
+      self?.resetInMemoryState(clearPendingKeys: true)
     }
     self.spaceChangedHookID = authStore.registerActiveSpaceChangedHook { [weak self] _ in
-      self?.resetInMemoryState()
+      self?.resetInMemoryState(clearPendingKeys: false)
     }
   }
 
@@ -80,22 +95,56 @@ public final class ConsumablesStore {
     }
   }
 
-  /// Returns an existing pending `idempotency_key` for `fingerprint` or creates & caches a new one.
-  public func stableIdempotencyKey(for fingerprint: String) -> String {
-    if let existing = pendingIdempotencyKeys[fingerprint] {
+  /// Returns an existing pending `idempotency_key` for `(partition, spaceID, consumableKey)` or creates & caches a new one.
+  public func stableIdempotencyKey(
+    partition: SubjectPartition,
+    spaceID: String,
+    consumableKey: String
+  ) -> String {
+    let scopeKey = ConsumablePendingKeyScope(partition: partition, spaceID: spaceID, consumableKey: consumableKey)
+    if let existing = pendingIdempotencyKeys[scopeKey] {
       return existing
     }
     let fresh = "app_cons_\(UUID().uuidString.lowercased())"
-    pendingIdempotencyKeys[fingerprint] = fresh
+    pendingIdempotencyKeys[scopeKey] = fresh
     return fresh
   }
 
-  public func clearIdempotencyKey(for fingerprint: String) {
-    pendingIdempotencyKeys.removeValue(forKey: fingerprint)
+  /// Stores an explicit pending key for `(partition, spaceID, consumableKey)` (useful for retry continuity tests).
+  public func setPendingIdempotencyKey(
+    _ key: String,
+    partition: SubjectPartition,
+    spaceID: String,
+    consumableKey: String
+  ) {
+    let scopeKey = ConsumablePendingKeyScope(partition: partition, spaceID: spaceID, consumableKey: consumableKey)
+    pendingIdempotencyKeys[scopeKey] = key
   }
 
-  public func pendingKeyCount() -> Int {
-    pendingIdempotencyKeys.count
+  /// P1-3 Compare-and-delete: ONLY clears the pending key if `storedKey == submittedKey`, preventing
+  /// a late/stale response from deleting a newer subsequent operation's key!
+  public func clearIdempotencyKeyIfMatching(
+    partition: SubjectPartition,
+    spaceID: String,
+    consumableKey: String,
+    submittedKey: String
+  ) {
+    let scopeKey = ConsumablePendingKeyScope(partition: partition, spaceID: spaceID, consumableKey: consumableKey)
+    if pendingIdempotencyKeys[scopeKey] == submittedKey {
+      pendingIdempotencyKeys.removeValue(forKey: scopeKey)
+    }
+  }
+
+  public func clearPendingKeys(for partition: SubjectPartition) {
+    pendingIdempotencyKeys = pendingIdempotencyKeys.filter { $0.key.partition != partition }
+  }
+
+  public func pendingKeyCount(partition: SubjectPartition? = nil, spaceID: String? = nil) -> Int {
+    pendingIdempotencyKeys.keys.filter { key in
+      if let partition, key.partition != partition { return false }
+      if let spaceID, key.spaceID != spaceID { return false }
+      return true
+    }.count
   }
 
   public func cancelAllTasks() {
@@ -107,7 +156,7 @@ public final class ConsumablesStore {
     isSubmitting = false
   }
 
-  public func resetInMemoryState() {
+  public func resetInMemoryState(clearPendingKeys: Bool = true) {
     cancelAllTasks()
     consumables = []
     unclaimed = []
@@ -117,7 +166,9 @@ public final class ConsumablesStore {
     searchText = ""
     selectedDetail = nil
     errorMessage = nil
-    pendingIdempotencyKeys.removeAll()
+    if clearPendingKeys {
+      pendingIdempotencyKeys.removeAll()
+    }
   }
 
   public func loadForActiveSpace(forceRefresh: Bool = true) async {
@@ -299,8 +350,8 @@ public final class ConsumablesStore {
     boundScope: SessionScope,
     boundSpaceID: String
   ) async -> Bool {
-    let fingerprint = "create:\(boundSpaceID):\(name):\(unopenedStock):\(lowStockThreshold)"
-    let key = stableIdempotencyKey(for: fingerprint)
+    let consumableKey = "create:\(name):\(unopenedStock):\(lowStockThreshold)"
+    let key = stableIdempotencyKey(partition: boundScope.partition, spaceID: boundSpaceID, consumableKey: consumableKey)
     let payload = CreateConsumableRequest(
       idempotencyKey: key,
       name: name,
@@ -311,7 +362,8 @@ public final class ConsumablesStore {
       unopenedStock: unopenedStock
     )
     return await executeCommand(
-      fingerprint: fingerprint,
+      consumableKey: consumableKey,
+      submittedKey: key,
       payload: payload,
       detailIDToReload: nil,
       boundScope: boundScope,
@@ -327,15 +379,20 @@ public final class ConsumablesStore {
     boundSpaceID: String,
     explicitIdempotencyKey: String? = nil
   ) async -> Bool {
-    let fingerprint = "restock:\(boundSpaceID):\(consumableID):\(quantity)"
-    let key = explicitIdempotencyKey ?? stableIdempotencyKey(for: fingerprint)
+    let consumableKey = "restock:\(consumableID):\(quantity)"
+    let key = explicitIdempotencyKey ?? stableIdempotencyKey(
+      partition: boundScope.partition,
+      spaceID: boundSpaceID,
+      consumableKey: consumableKey
+    )
     let payload = RestockConsumableRequest(
       idempotencyKey: key,
       consumableID: consumableID,
       quantity: quantity
     )
     return await executeCommand(
-      fingerprint: fingerprint,
+      consumableKey: consumableKey,
+      submittedKey: key,
       payload: payload,
       detailIDToReload: consumableID,
       boundScope: boundScope,
@@ -353,8 +410,8 @@ public final class ConsumablesStore {
     guard let session = authStore.activeSession, let space = session.activeSpace else { return false }
     let scope = boundScope ?? session.scope
     let spaceID = boundSpaceID ?? space.id
-    let fingerprint = "open:\(spaceID):\(consumableID):\(occurredOn ?? serverToday)"
-    let key = stableIdempotencyKey(for: fingerprint)
+    let consumableKey = "open:\(consumableID):\(occurredOn ?? serverToday)"
+    let key = stableIdempotencyKey(partition: scope.partition, spaceID: spaceID, consumableKey: consumableKey)
     let payload = LifecycleConsumableRequest(
       action: "open",
       idempotencyKey: key,
@@ -362,7 +419,8 @@ public final class ConsumablesStore {
       occurredOn: occurredOn
     )
     return await executeCommand(
-      fingerprint: fingerprint,
+      consumableKey: consumableKey,
+      submittedKey: key,
       payload: payload,
       detailIDToReload: consumableID,
       boundScope: scope,
@@ -380,8 +438,8 @@ public final class ConsumablesStore {
     guard let session = authStore.activeSession, let space = session.activeSpace else { return false }
     let scope = boundScope ?? session.scope
     let spaceID = boundSpaceID ?? space.id
-    let fingerprint = "finish:\(spaceID):\(consumableID):\(occurredOn ?? serverToday)"
-    let key = stableIdempotencyKey(for: fingerprint)
+    let consumableKey = "finish:\(consumableID):\(occurredOn ?? serverToday)"
+    let key = stableIdempotencyKey(partition: scope.partition, spaceID: spaceID, consumableKey: consumableKey)
     let payload = LifecycleConsumableRequest(
       action: "finish",
       idempotencyKey: key,
@@ -389,7 +447,8 @@ public final class ConsumablesStore {
       occurredOn: occurredOn
     )
     return await executeCommand(
-      fingerprint: fingerprint,
+      consumableKey: consumableKey,
+      submittedKey: key,
       payload: payload,
       detailIDToReload: consumableID,
       boundScope: scope,
@@ -404,15 +463,16 @@ public final class ConsumablesStore {
     boundScope: SessionScope,
     boundSpaceID: String
   ) async -> Bool {
-    let fingerprint = "calibrate:\(boundSpaceID):\(consumableID):\(unopenedStock)"
-    let key = stableIdempotencyKey(for: fingerprint)
+    let consumableKey = "calibrate:\(consumableID):\(unopenedStock)"
+    let key = stableIdempotencyKey(partition: boundScope.partition, spaceID: boundSpaceID, consumableKey: consumableKey)
     let payload = CalibrateConsumableRequest(
       idempotencyKey: key,
       consumableID: consumableID,
       unopenedStock: unopenedStock
     )
     return await executeCommand(
-      fingerprint: fingerprint,
+      consumableKey: consumableKey,
+      submittedKey: key,
       payload: payload,
       detailIDToReload: consumableID,
       boundScope: boundScope,
@@ -429,11 +489,12 @@ public final class ConsumablesStore {
     guard let session = authStore.activeSession, let space = session.activeSpace else { return false }
     let scope = boundScope ?? session.scope
     let spaceID = boundSpaceID ?? space.id
-    let fingerprint = "archive:\(spaceID):\(consumableID)"
-    let key = stableIdempotencyKey(for: fingerprint)
+    let consumableKey = "archive:\(consumableID)"
+    let key = stableIdempotencyKey(partition: scope.partition, spaceID: spaceID, consumableKey: consumableKey)
     let payload = LifecycleConsumableRequest(action: "archive", idempotencyKey: key, consumableID: consumableID)
     return await executeCommand(
-      fingerprint: fingerprint,
+      consumableKey: consumableKey,
+      submittedKey: key,
       payload: payload,
       detailIDToReload: consumableID,
       boundScope: scope,
@@ -450,11 +511,12 @@ public final class ConsumablesStore {
     guard let session = authStore.activeSession, let space = session.activeSpace else { return false }
     let scope = boundScope ?? session.scope
     let spaceID = boundSpaceID ?? space.id
-    let fingerprint = "restore:\(spaceID):\(consumableID)"
-    let key = stableIdempotencyKey(for: fingerprint)
+    let consumableKey = "restore:\(consumableID)"
+    let key = stableIdempotencyKey(partition: scope.partition, spaceID: spaceID, consumableKey: consumableKey)
     let payload = LifecycleConsumableRequest(action: "restore", idempotencyKey: key, consumableID: consumableID)
     return await executeCommand(
-      fingerprint: fingerprint,
+      consumableKey: consumableKey,
+      submittedKey: key,
       payload: payload,
       detailIDToReload: consumableID,
       boundScope: scope,
@@ -471,8 +533,8 @@ public final class ConsumablesStore {
     boundSpaceID: String
   ) async -> Bool {
     let targetTag = consumableID ?? ("new:" + (newConsumableName ?? ""))
-    let fingerprint = "claim:\(boundSpaceID):\(orderItemIDs.sorted().joined(separator: ",")):\(targetTag)"
-    let key = stableIdempotencyKey(for: fingerprint)
+    let consumableKey = "claim:\(orderItemIDs.sorted().joined(separator: ",")):\(targetTag)"
+    let key = stableIdempotencyKey(partition: boundScope.partition, spaceID: boundSpaceID, consumableKey: consumableKey)
     let payload = ClaimConsumableRequest(
       idempotencyKey: key,
       orderItemIDs: orderItemIDs,
@@ -480,7 +542,8 @@ public final class ConsumablesStore {
       newConsumableName: newConsumableName
     )
     return await executeCommand(
-      fingerprint: fingerprint,
+      consumableKey: consumableKey,
+      submittedKey: key,
       payload: payload,
       detailIDToReload: consumableID,
       boundScope: boundScope,
@@ -489,7 +552,8 @@ public final class ConsumablesStore {
   }
 
   private func executeCommand<Body: Encodable & Sendable>(
-    fingerprint: String,
+    consumableKey: String,
+    submittedKey: String,
     payload: Body,
     detailIDToReload: String?,
     boundScope: SessionScope,
@@ -523,8 +587,13 @@ public final class ConsumablesStore {
         payload: payload,
         credentials: creds
       )
-      // Command succeeded on server: clear stable key so a subsequent distinct action generates a fresh key.
-      clearIdempotencyKey(for: fingerprint)
+      // P1-3: Compare-and-delete — only clear the pending key if it STILL matches `submittedKey`!
+      clearIdempotencyKeyIfMatching(
+        partition: boundScope.partition,
+        spaceID: boundSpaceID,
+        consumableKey: consumableKey,
+        submittedKey: submittedKey
+      )
       guard !Task.isCancelled,
             authStore.isCurrentScope(boundScope),
             authStore.activeSession?.activeSpaceID == boundSpaceID
@@ -536,17 +605,24 @@ public final class ConsumablesStore {
         await loadDetail(consumableID: detailIDToReload)
       }
       await onDataMutated?()
-      return true
+      // P0-4: Re-verify after post-mutation refresh awaits so caller never displays a cross-space toast!
+      return !Task.isCancelled
+        && authStore.isCurrentScope(boundScope)
+        && authStore.activeSession?.activeSpaceID == boundSpaceID
     } catch let error as LedgerAPIError {
       guard !Task.isCancelled else { return false }
       if error.isSessionInvalidated {
         await authStore.handlePassiveSessionInvalidation(for: creds, error: error)
         return false
       }
-      // On non-retryable 4xx validation/conflict errors (not transient network/5xx), clear stale key
-      // so changing inputs or retrying after conflict doesn't collide with `idempotency_conflict`.
+      // On non-retryable 4xx validation/conflict errors (not transient network/5xx), clear ONLY if exact key matches.
       if !error.isTransientNetworkOrServerFailure {
-        clearIdempotencyKey(for: fingerprint)
+        clearIdempotencyKeyIfMatching(
+          partition: boundScope.partition,
+          spaceID: boundSpaceID,
+          consumableKey: consumableKey,
+          submittedKey: submittedKey
+        )
       }
       if authStore.isCurrentScope(boundScope),
          authStore.activeSession?.activeSpaceID == boundSpaceID {

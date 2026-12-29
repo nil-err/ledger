@@ -48,6 +48,9 @@ public final class ImportStore {
   public private(set) var selectedBatch: ImportBatchDTO?
   public private(set) var selectedBatchRecords: [ImportSourceRecordDTO] = []
   public private(set) var recordsTotalCount: Int = 0
+  public private(set) var loadedDetailBatchID: String?
+  public private(set) var detailLoadFailed: Bool = false
+  public private(set) var detailErrorMessage: String?
   public var dispositionFilter: ImportRecordDisposition? = nil
 
   public private(set) var isLoadingList: Bool = false
@@ -66,8 +69,10 @@ public final class ImportStore {
   public var onDataMutated: (() async -> Void)?
 
   private var loadGeneration: UInt64 = 0
+  private var detailLoadGeneration: UInt64 = 0
   private var activeListTask: Task<Void, Never>?
   private var activeDetailTask: Task<Void, Never>?
+  private var activeOriginalDownloadTask: Task<URL?, Never>?
   private var cancellationHookID: UUID?
   private var spaceChangedHookID: UUID?
 
@@ -88,12 +93,32 @@ public final class ImportStore {
     }
   }
 
+  /// Returns `true` ONLY when `batchID` detail & rows have freshly succeeded for `(scope, spaceID)` (P0-1).
+  public func isDetailLoaded(for batchID: String, scope: SessionScope, spaceID: String) -> Bool {
+    !isLoadingBatchDetail
+      && !detailLoadFailed
+      && loadedDetailBatchID == batchID
+      && selectedBatch?.id == batchID
+      && selectedBatch?.spaceID == spaceID
+      && authStore.isCurrentScope(scope)
+      && authStore.activeSession?.activeSpaceID == spaceID
+  }
+
+  /// Immediately cancels any in-flight original download and synchronously invalidates/wipes QuickLook temp files (P1-2).
+  public func cancelOriginalDownloadAndInvalidateQuickLook() {
+    activeOriginalDownloadTask?.cancel()
+    activeOriginalDownloadTask = nil
+    authStore.quickLookStore.invalidateAndClearSynchronously()
+  }
+
   public func cancelAllTasks() {
     loadGeneration &+= 1
+    detailLoadGeneration &+= 1
     activeListTask?.cancel()
     activeListTask = nil
     activeDetailTask?.cancel()
     activeDetailTask = nil
+    cancelOriginalDownloadAndInvalidateQuickLook()
     isLoadingList = false
     isLoadingBatchDetail = false
     isUploadingDraft = false
@@ -109,6 +134,9 @@ public final class ImportStore {
     selectedBatch = nil
     selectedBatchRecords = []
     recordsTotalCount = 0
+    loadedDetailBatchID = nil
+    detailLoadFailed = false
+    detailErrorMessage = nil
     dispositionFilter = nil
     errorMessage = nil
     clearPendingIncomingFile()
@@ -233,20 +261,37 @@ public final class ImportStore {
 
   public func loadBatchDetail(batchID: String, disposition: ImportRecordDisposition? = nil) async {
     guard let session = authStore.activeSession, let space = session.activeSpace else {
+      selectedBatch = nil
+      selectedBatchRecords = []
+      recordsTotalCount = 0
+      loadedDetailBatchID = nil
+      detailLoadFailed = false
+      detailErrorMessage = nil
       return
     }
     let frozenScope = session.scope
     let targetSpaceID = space.id
-    let gen = loadGeneration
-    dispositionFilter = disposition
+    let listGen = loadGeneration
+
+    // P0-1: Synchronously wipe previous batch detail & rows BEFORE the first `await` so a failed/timed-out
+    // switch to batch B can NEVER leave batch A's records visible or allow committing batch B.
+    detailLoadGeneration &+= 1
+    let detailGen = detailLoadGeneration
     activeDetailTask?.cancel()
+    selectedBatch = nil
+    selectedBatchRecords = []
+    recordsTotalCount = 0
+    loadedDetailBatchID = nil
+    detailLoadFailed = false
+    detailErrorMessage = nil
+    dispositionFilter = disposition
     isLoadingBatchDetail = true
     errorMessage = nil
 
     let task = Task { @MainActor [weak self] in
       guard let self else { return }
       defer {
-        if gen == self.loadGeneration {
+        if detailGen == self.detailLoadGeneration {
           self.isLoadingBatchDetail = false
         }
       }
@@ -255,10 +300,18 @@ public final class ImportStore {
       do {
         creds = try await self.authStore.resolveActiveCredentials(forFrozenScope: frozenScope)
       } catch {
+        if !Task.isCancelled,
+           detailGen == self.detailLoadGeneration,
+           self.authStore.isCurrentScope(frozenScope),
+           self.authStore.activeSession?.activeSpaceID == targetSpaceID {
+          self.detailLoadFailed = true
+          self.detailErrorMessage = error.localizedDescription
+        }
         return
       }
       guard !Task.isCancelled,
-            gen == self.loadGeneration,
+            detailGen == self.detailLoadGeneration,
+            listGen == self.loadGeneration,
             self.authStore.isCurrentScope(frozenScope),
             self.authStore.activeSession?.activeSpaceID == targetSpaceID
       else {
@@ -278,30 +331,47 @@ public final class ImportStore {
         let batch = try await batchReq
         let records = try await recordsReq
         guard !Task.isCancelled,
-              gen == self.loadGeneration,
+              detailGen == self.detailLoadGeneration,
+              listGen == self.loadGeneration,
               self.authStore.isCurrentScope(frozenScope),
               self.authStore.activeSession?.activeSpaceID == targetSpaceID,
-              batch.spaceID == targetSpaceID
+              batch.spaceID == targetSpaceID,
+              batch.id == batchID
         else {
           return
         }
         self.selectedBatch = batch
         self.selectedBatchRecords = records.sourceRecords
         self.recordsTotalCount = records.totalCount
+        self.loadedDetailBatchID = batchID
+        self.detailLoadFailed = false
+        self.detailErrorMessage = nil
       } catch let error as LedgerAPIError {
-        guard !Task.isCancelled, gen == self.loadGeneration else { return }
+        guard !Task.isCancelled, detailGen == self.detailLoadGeneration else { return }
         if error.isSessionInvalidated {
           await self.authStore.handlePassiveSessionInvalidation(for: creds, error: error)
         } else if self.authStore.isCurrentScope(frozenScope),
                   self.authStore.activeSession?.activeSpaceID == targetSpaceID {
+          self.selectedBatch = nil
+          self.selectedBatchRecords = []
+          self.recordsTotalCount = 0
+          self.loadedDetailBatchID = nil
+          self.detailLoadFailed = true
+          self.detailErrorMessage = error.localizedDescription
           self.errorMessage = error.localizedDescription
         }
       } catch is CancellationError {
         return
       } catch {
-        guard !Task.isCancelled, gen == self.loadGeneration else { return }
+        guard !Task.isCancelled, detailGen == self.detailLoadGeneration else { return }
         if self.authStore.isCurrentScope(frozenScope),
            self.authStore.activeSession?.activeSpaceID == targetSpaceID {
+          self.selectedBatch = nil
+          self.selectedBatchRecords = []
+          self.recordsTotalCount = 0
+          self.loadedDetailBatchID = nil
+          self.detailLoadFailed = true
+          self.detailErrorMessage = error.localizedDescription
           self.errorMessage = error.localizedDescription
         }
       }
@@ -445,16 +515,18 @@ public final class ImportStore {
   }
 
   /// Human-confirmed formal commit (`POST /import-batches/:id/commit` in batches of 250 until `.committed`).
-  /// Must ONLY be called after the user explicitly confirms in UI dialog.
+  /// Must ONLY be called after the user explicitly confirms in UI dialog AND batch detail is freshly loaded (P0-1).
   @discardableResult
   public func commitBatch(
     batchID: String,
     boundScope: SessionScope,
     boundSpaceID: String
   ) async -> ImportBatchDTO? {
-    guard authStore.isCurrentScope(boundScope),
-          authStore.activeSession?.activeSpaceID == boundSpaceID
-    else {
+    guard isDetailLoaded(for: batchID, scope: boundScope, spaceID: boundSpaceID) else {
+      if authStore.isCurrentScope(boundScope),
+         authStore.activeSession?.activeSpaceID == boundSpaceID {
+        errorMessage = "当前批次详情尚未成功加载，请重试加载核对后再确认正式入账。"
+      }
       return nil
     }
 
@@ -617,71 +689,108 @@ public final class ImportStore {
     }
   }
 
-  /// Downloads batch original bytes into `QuickLookTempStore` with preview-generation hygiene.
+  /// Downloads batch original bytes into `QuickLookTempStore` with synchronous cancellation,
+  /// generation-gated writes, and post-write visibility/lock/scope verification (P1-2).
   public func prepareOriginalQuickLookURL(
     for batch: ImportBatchDTO,
     boundScope: SessionScope,
-    boundSpaceID: String
+    boundSpaceID: String,
+    isCallerActive: @escaping @MainActor () -> Bool = { true }
   ) async -> URL? {
-    guard authStore.isCurrentScope(boundScope),
+    guard isCallerActive(),
+          authStore.isCurrentScope(boundScope),
           authStore.activeSession?.activeSpaceID == boundSpaceID,
           !authStore.shouldObscureContent
     else {
       return nil
     }
 
-    let previewGen = await authStore.quickLookStore.beginPreviewGeneration()
-    let creds: LedgerAPIClient.RequestCredentials
-    do {
-      creds = try await authStore.resolveActiveCredentials(forFrozenScope: boundScope)
-    } catch {
-      return nil
-    }
-    guard !Task.isCancelled,
-          authStore.isCurrentScope(boundScope),
-          authStore.activeSession?.activeSpaceID == boundSpaceID
-    else {
-      return nil
-    }
+    activeOriginalDownloadTask?.cancel()
+    let previewGen = authStore.quickLookStore.beginPreviewGenerationSynchronously()
 
-    do {
-      let bytes = try await api.downloadImportOriginal(
-        spaceID: boundSpaceID,
-        batchID: batch.id,
-        credentials: creds
-      )
+    let task = Task<URL?, Never> { @MainActor [weak self] in
+      guard let self else { return nil }
+      let creds: LedgerAPIClient.RequestCredentials
+      do {
+        creds = try await self.authStore.resolveActiveCredentials(forFrozenScope: boundScope)
+      } catch {
+        return nil
+      }
       guard !Task.isCancelled,
-            authStore.isCurrentScope(boundScope),
-            authStore.activeSession?.activeSpaceID == boundSpaceID,
-            !authStore.shouldObscureContent
+            isCallerActive(),
+            !self.authStore.shouldObscureContent,
+            self.authStore.isCurrentScope(boundScope),
+            self.authStore.activeSession?.activeSpaceID == boundSpaceID,
+            self.authStore.quickLookStore.activePreviewGenerationSynchronously() == previewGen
       else {
         return nil
       }
-      return try await authStore.quickLookStore.writePreviewFile(
-        data: bytes,
-        attachmentID: "batch-\(batch.id)",
-        filename: batch.filename,
-        sessionGen: boundScope.sessionGen,
-        previewGeneration: previewGen
-      )
-    } catch QuickLookTempStoreError.stalePreviewGeneration {
-      return nil
-    } catch let error as LedgerAPIError {
-      guard !Task.isCancelled else { return nil }
-      if error.isSessionInvalidated {
-        await authStore.handlePassiveSessionInvalidation(for: creds, error: error)
-      } else if authStore.isCurrentScope(boundScope),
-                authStore.activeSession?.activeSpaceID == boundSpaceID {
-        errorMessage = error.localizedDescription
+
+      do {
+        let bytes = try await self.api.downloadImportOriginal(
+          spaceID: boundSpaceID,
+          batchID: batch.id,
+          credentials: creds
+        )
+        guard !Task.isCancelled,
+              isCallerActive(),
+              !self.authStore.shouldObscureContent,
+              self.authStore.isCurrentScope(boundScope),
+              self.authStore.activeSession?.activeSpaceID == boundSpaceID,
+              self.authStore.quickLookStore.activePreviewGenerationSynchronously() == previewGen
+        else {
+          return nil
+        }
+        let writtenURL = try await self.authStore.quickLookStore.writePreviewFile(
+          data: bytes,
+          attachmentID: "batch-\(batch.id)",
+          filename: batch.filename,
+          sessionGen: boundScope.sessionGen,
+          previewGeneration: previewGen
+        )
+        // P1-2 post-write barrier: if view disappeared, locked, or switched while writing, delete immediately!
+        guard !Task.isCancelled,
+              isCallerActive(),
+              !self.authStore.shouldObscureContent,
+              self.authStore.isCurrentScope(boundScope),
+              self.authStore.activeSession?.activeSpaceID == boundSpaceID,
+              self.authStore.quickLookStore.activePreviewGenerationSynchronously() == previewGen
+        else {
+          try? FileManager.default.removeItem(at: writtenURL)
+          self.authStore.quickLookStore.invalidateAndClearSynchronously()
+          return nil
+        }
+        return writtenURL
+      } catch QuickLookTempStoreError.stalePreviewGeneration {
+        return nil
+      } catch let error as LedgerAPIError {
+        guard !Task.isCancelled else { return nil }
+        if error.isSessionInvalidated {
+          await self.authStore.handlePassiveSessionInvalidation(for: creds, error: error)
+        } else if isCallerActive(),
+                  self.authStore.isCurrentScope(boundScope),
+                  self.authStore.activeSession?.activeSpaceID == boundSpaceID {
+          self.errorMessage = error.localizedDescription
+        }
+        return nil
+      } catch is CancellationError {
+        return nil
+      } catch {
+        if isCallerActive(),
+           self.authStore.isCurrentScope(boundScope),
+           self.authStore.activeSession?.activeSpaceID == boundSpaceID {
+          self.errorMessage = error.localizedDescription
+        }
+        return nil
       }
-      return nil
-    } catch {
-      if authStore.isCurrentScope(boundScope),
-         authStore.activeSession?.activeSpaceID == boundSpaceID {
-        errorMessage = error.localizedDescription
-      }
-      return nil
     }
+
+    activeOriginalDownloadTask = task
+    let result = await task.value
+    if activeOriginalDownloadTask == task {
+      activeOriginalDownloadTask = nil
+    }
+    return result
   }
 
   private func executeAuxiliary<T: Sendable>(

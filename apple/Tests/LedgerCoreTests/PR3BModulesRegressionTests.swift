@@ -353,10 +353,12 @@ final class PR3BModulesRegressionTests: XCTestCase {
     XCTAssertEqual(postKeys[0], postKeys[1], "Retry after 503 MUST reuse exact same idempotency_key")
     XCTAssertNotEqual(postKeys[1], postKeys[2], "Fresh operation after 200 MUST allocate a new idempotency_key")
 
-    // Space switch clears pending keys
-    _ = store.stableIdempotencyKey(for: "restock:spc_household_01:con_99:1")
-    XCTAssertEqual(store.pendingKeyCount(), 1)
+    // Space switch preserves pending key partitioned by `(SubjectPartition, spaceID)` (P1-3), logout clears it
+    _ = store.stableIdempotencyKey(partition: scope.partition, spaceID: Self.spaceA.id, consumableKey: "restock:con_99:1")
+    XCTAssertEqual(store.pendingKeyCount(partition: scope.partition, spaceID: Self.spaceA.id), 1)
     await env.auth.selectSpace(Self.spaceB.id)
+    XCTAssertEqual(store.pendingKeyCount(partition: scope.partition, spaceID: Self.spaceA.id), 1)
+    store.resetInMemoryState(clearPendingKeys: true)
     XCTAssertEqual(store.pendingKeyCount(), 0)
   }
 

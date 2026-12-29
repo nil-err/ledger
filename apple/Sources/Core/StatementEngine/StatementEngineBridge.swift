@@ -154,12 +154,14 @@ public actor StatementEngineBridge {
   }
 
   /// Builds a server-compatible wallet import draft plan (metadata + SHA-256 + chunk bodies + idempotency key) offline.
+  /// When `preparedWallet` from `inspectFile` is supplied, reuses the passwordless parsed records without needing passwords again (P1-1).
   public func buildWalletDraftPlan(
     filename: String,
     data: Data,
     origin: String,
     spaceID: String,
     mapping: WalletMappingInput,
+    preparedWallet: PreparedWalletStatementDTO? = nil,
     zipPassword: String? = nil,
     xlsxPassword: String? = nil
   ) throws -> StatementDraftBuildResult {
@@ -177,11 +179,18 @@ public actor StatementEngineBridge {
       "space_id": spaceID,
       "mapping": mappingObj,
     ]
-    if let zipPassword, !zipPassword.isEmpty {
-      payload["zip_password"] = zipPassword
-    }
-    if let xlsxPassword, !xlsxPassword.isEmpty {
-      payload["xlsx_password"] = xlsxPassword
+    if let preparedWallet {
+      let preparedData = try JSONEncoder().encode(preparedWallet)
+      if let preparedObj = try JSONSerialization.jsonObject(with: preparedData) as? [String: Any] {
+        payload["prepared_wallet"] = preparedObj
+      }
+    } else {
+      if let zipPassword, !zipPassword.isEmpty {
+        payload["zip_password"] = zipPassword
+      }
+      if let xlsxPassword, !xlsxPassword.isEmpty {
+        payload["xlsx_password"] = xlsxPassword
+      }
     }
 
     let rawResult = try invokeEngine(functionName: "buildWalletDraftPlan", payloadObject: payload)

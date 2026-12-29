@@ -323,18 +323,30 @@ public struct ReimbursementDetailView: View {
     }
   }
 
+  private let boundScope: SessionScope?
+  private let boundSpaceID: String?
+
   public init(appModel: LedgerAppModel, reimbursementID: String) {
     self.appModel = appModel
     self.reimbursementID = reimbursementID
+    self.boundScope = appModel.authStore.currentScope
+    self.boundSpaceID = appModel.authStore.activeSession?.activeSpaceID
   }
 
   private var store: ReimbursementsStore { appModel.reimbursementsStore }
 
+  private var isBoundContextValid: Bool {
+    guard let boundScope, let boundSpaceID else { return false }
+    return appModel.authStore.isCurrentScope(boundScope)
+      && appModel.authStore.activeSession?.activeSpaceID == boundSpaceID
+  }
+
   private var reimbursement: ReimbursementDTO? {
-    if let detail = store.selectedDetail, detail.id == reimbursementID {
+    guard isBoundContextValid else { return nil }
+    if let detail = store.selectedDetail, detail.id == reimbursementID, detail.spaceID == boundSpaceID {
       return detail
     }
-    return store.reimbursements.first(where: { $0.id == reimbursementID })
+    return store.reimbursements.first(where: { $0.id == reimbursementID && $0.spaceID == boundSpaceID })
   }
 
   private var baseCurrency: String {
@@ -362,7 +374,9 @@ public struct ReimbursementDetailView: View {
           )
         }
 
-        if let item = reimbursement {
+        if !isBoundContextValid {
+          Color.clear
+        } else if let item = reimbursement {
           headerCard(item)
           actionCard(item)
           itemsCard(item)
@@ -386,14 +400,40 @@ public struct ReimbursementDetailView: View {
     .ledgerCanvasBackground()
     .navigationTitle(reimbursement?.title ?? "报销详情")
     .inlineNavigationTitleStyle()
+    .onAppear {
+      if !isBoundContextValid { dismiss() }
+    }
     .task(id: reimbursementID) {
+      guard isBoundContextValid else {
+        dismiss()
+        return
+      }
       await store.loadDetail(reimbursementID: reimbursementID)
+    }
+    .onChange(of: appModel.authStore.activeSession?.activeSpaceID) { _, _ in
+      if !isBoundContextValid {
+        isEditSheetPresented = false
+        isPayoutSheetPresented = false
+        isCashReturnSheetPresented = false
+        pendingAction = nil
+        dismiss()
+      }
+    }
+    .onChange(of: appModel.authStore.sessionGen) { _, _ in
+      if !isBoundContextValid {
+        isEditSheetPresented = false
+        isPayoutSheetPresented = false
+        isCashReturnSheetPresented = false
+        pendingAction = nil
+        dismiss()
+      }
     }
     .onChange(of: appModel.modalResetGeneration) { _, _ in
       isEditSheetPresented = false
       isPayoutSheetPresented = false
       isCashReturnSheetPresented = false
       pendingAction = nil
+      if !isBoundContextValid { dismiss() }
     }
     .onChange(of: appModel.authStore.shouldObscureContent) { _, obscured in
       if obscured {
@@ -488,20 +528,20 @@ public struct ReimbursementDetailView: View {
       switch action {
       case .submit:
         if await store.submit(reimbursementID: item.id, expectedVersion: item.version, boundScope: scope, boundSpaceID: spaceID) != nil {
-          appModel.showToast("报销单已提交")
+          appModel.showToast("报销单已提交", forScope: scope, spaceID: spaceID)
         }
       case .returnToDraft:
         if await store.returnToDraft(reimbursementID: item.id, expectedVersion: item.version, boundScope: scope, boundSpaceID: spaceID) != nil {
-          appModel.showToast("已退回草稿")
+          appModel.showToast("已退回草稿", forScope: scope, spaceID: spaceID)
         }
       case .cancel:
         if await store.cancel(reimbursementID: item.id, expectedVersion: item.version, boundScope: scope, boundSpaceID: spaceID) != nil {
-          appModel.showToast("报销单已取消")
+          appModel.showToast("报销单已取消", forScope: scope, spaceID: spaceID)
         }
       case .deleteDraft:
         let deleted = await store.deleteDraft(reimbursementID: item.id, expectedVersion: item.version, boundScope: scope, boundSpaceID: spaceID)
         if deleted {
-          appModel.showToast("草稿已删除")
+          appModel.showToast("草稿已删除", forScope: scope, spaceID: spaceID)
           dismiss()
         }
       }
@@ -915,7 +955,7 @@ public struct ReimbursementFormSheet: View {
         boundScope: boundScope,
         boundSpaceID: boundSpaceID
       ) != nil {
-        appModel.showToast("报销草稿已更新")
+        appModel.showToast("报销草稿已更新", forScope: boundScope, spaceID: boundSpaceID)
         dismiss()
       }
     } else {
@@ -929,7 +969,7 @@ public struct ReimbursementFormSheet: View {
         boundScope: boundScope,
         boundSpaceID: boundSpaceID
       ) != nil {
-        appModel.showToast("报销单已创建")
+        appModel.showToast("报销单已创建", forScope: boundScope, spaceID: boundSpaceID)
         dismiss()
       }
     }
@@ -1081,7 +1121,7 @@ public struct ReimbursementPayoutSheet: View {
       boundSpaceID: boundSpaceID
     )
     if ok {
-      appModel.showToast("报销回款已登记")
+      appModel.showToast("报销回款已登记", forScope: boundScope, spaceID: boundSpaceID)
       dismiss()
     }
   }
@@ -1218,7 +1258,7 @@ public struct ReimbursementCashReturnSheet: View {
       boundSpaceID: boundSpaceID
     )
     if ok {
-      appModel.showToast("已登记现金退回")
+      appModel.showToast("已登记现金退回", forScope: boundScope, spaceID: boundSpaceID)
       dismiss()
     }
   }

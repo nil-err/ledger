@@ -300,9 +300,12 @@ public struct ConsumablesListView: View {
           if item.isActive {
             if item.isInUse {
               Button("已用完") {
+                guard let scope = authStore.currentScope,
+                      let spaceID = authStore.activeSession?.activeSpaceID
+                else { return }
                 Task {
-                  if await store.finishUnit(consumableID: item.id) {
-                    appModel.showToast("已记录「\(item.name)」用完，周期已更新。")
+                  if await store.finishUnit(consumableID: item.id, boundScope: scope, boundSpaceID: spaceID) {
+                    appModel.showToast("已记录「\(item.name)」用完，周期已更新。", forScope: scope, spaceID: spaceID)
                   }
                 }
               }
@@ -310,9 +313,12 @@ public struct ConsumablesListView: View {
               .disabled(store.isSubmitting)
             } else if item.unopenedStock > 0 {
               Button("开封一件") {
+                guard let scope = authStore.currentScope,
+                      let spaceID = authStore.activeSession?.activeSpaceID
+                else { return }
                 Task {
-                  if await store.openUnit(consumableID: item.id) {
-                    appModel.showToast("已开封「\(item.name)」1 件。")
+                  if await store.openUnit(consumableID: item.id, boundScope: scope, boundSpaceID: spaceID) {
+                    appModel.showToast("已开封「\(item.name)」1 件。", forScope: scope, spaceID: spaceID)
                   }
                 }
               }
@@ -331,9 +337,12 @@ public struct ConsumablesListView: View {
             .buttonStyle(LedgerSecondaryButtonStyle())
           } else {
             Button("恢复启用") {
+              guard let scope = authStore.currentScope,
+                    let spaceID = authStore.activeSession?.activeSpaceID
+              else { return }
               Task {
-                if await store.restore(consumableID: item.id) {
-                  appModel.showToast("已恢复启用「\(item.name)」。")
+                if await store.restore(consumableID: item.id, boundScope: scope, boundSpaceID: spaceID) {
+                  appModel.showToast("已恢复启用「\(item.name)」。", forScope: scope, spaceID: spaceID)
                 }
               }
             }
@@ -377,51 +386,105 @@ public struct ConsumableDetailView: View {
   @Bindable public var appModel: LedgerAppModel
   public let initialConsumable: ConsumableDTO
 
+  @Environment(\.dismiss) private var dismiss
+
   @State private var isRestockPresented = false
   @State private var isCalibratePresented = false
   @State private var showArchiveConfirm = false
 
+  private let boundScope: SessionScope?
+  private let boundSpaceID: String?
+
   public init(appModel: LedgerAppModel, initialConsumable: ConsumableDTO) {
     self.appModel = appModel
     self.initialConsumable = initialConsumable
+    self.boundScope = appModel.authStore.currentScope
+    self.boundSpaceID = appModel.authStore.activeSession?.activeSpaceID ?? initialConsumable.spaceID
   }
 
   private var store: ConsumablesStore { appModel.consumablesStore }
   private var authStore: AuthSessionStore { appModel.authStore }
-  private var item: ConsumableDTO {
-    if let detail = store.selectedDetail, detail.consumable.id == initialConsumable.id {
+
+  private var isBoundContextValid: Bool {
+    guard let boundScope, let boundSpaceID else { return false }
+    return authStore.isCurrentScope(boundScope)
+      && authStore.activeSession?.activeSpaceID == boundSpaceID
+      && initialConsumable.spaceID == boundSpaceID
+  }
+
+  /// P0-4: Never fall back to `initialConsumable` when scope or activeSpaceID has changed!
+  private var item: ConsumableDTO? {
+    guard isBoundContextValid else { return nil }
+    if let detail = store.selectedDetail,
+       detail.consumable.id == initialConsumable.id,
+       detail.consumable.spaceID == boundSpaceID {
       return detail.consumable
     }
-    return store.consumables.first(where: { $0.id == initialConsumable.id }) ?? initialConsumable
+    return store.consumables.first(where: { $0.id == initialConsumable.id && $0.spaceID == boundSpaceID })
+      ?? initialConsumable
   }
+
   private var logs: [ConsumableLogDTO] {
-    if let detail = store.selectedDetail, detail.consumable.id == initialConsumable.id {
+    guard isBoundContextValid else { return [] }
+    if let detail = store.selectedDetail,
+       detail.consumable.id == initialConsumable.id,
+       detail.consumable.spaceID == boundSpaceID {
       return detail.logs
     }
     return []
   }
 
   public var body: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
-        headerCard
-        actionBar
-        logsCard
+    Group {
+      if let item {
+        ScrollView {
+          VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
+            headerCard(item)
+            actionBar(item)
+            logsCard
+          }
+          .padding(DesignTokens.Spacing.lg)
+          .frame(maxWidth: 840)
+          .frame(maxWidth: .infinity)
+        }
+      } else {
+        Color.clear
       }
-      .padding(DesignTokens.Spacing.lg)
-      .frame(maxWidth: 840)
-      .frame(maxWidth: .infinity)
     }
     .ledgerCanvasBackground()
-    .navigationTitle(item.name)
+    .navigationTitle(item?.name ?? "消耗品详情")
     .inlineNavigationTitleStyle()
+    .onAppear {
+      if !isBoundContextValid { dismiss() }
+    }
     .task(id: initialConsumable.id) {
+      guard isBoundContextValid else {
+        dismiss()
+        return
+      }
       await store.loadDetail(consumableID: initialConsumable.id)
+    }
+    .onChange(of: authStore.activeSession?.activeSpaceID) { _, _ in
+      if !isBoundContextValid {
+        isRestockPresented = false
+        isCalibratePresented = false
+        showArchiveConfirm = false
+        dismiss()
+      }
+    }
+    .onChange(of: authStore.sessionGen) { _, _ in
+      if !isBoundContextValid {
+        isRestockPresented = false
+        isCalibratePresented = false
+        showArchiveConfirm = false
+        dismiss()
+      }
     }
     .onChange(of: appModel.modalResetGeneration) { _, _ in
       isRestockPresented = false
       isCalibratePresented = false
       showArchiveConfirm = false
+      if !isBoundContextValid { dismiss() }
     }
     .onChange(of: authStore.shouldObscureContent) { _, obscured in
       if obscured {
@@ -431,28 +494,36 @@ public struct ConsumableDetailView: View {
       }
     }
     .sheet(isPresented: $isRestockPresented) {
-      ConsumableRestockSheet(appModel: appModel, consumable: item)
-        .ledgerPrivacyProtected(authStore: authStore)
+      if let item {
+        ConsumableRestockSheet(appModel: appModel, consumable: item)
+          .ledgerPrivacyProtected(authStore: authStore)
+      }
     }
     .sheet(isPresented: $isCalibratePresented) {
-      ConsumableCalibrateSheet(appModel: appModel, consumable: item)
-        .ledgerPrivacyProtected(authStore: authStore)
+      if let item {
+        ConsumableCalibrateSheet(appModel: appModel, consumable: item)
+          .ledgerPrivacyProtected(authStore: authStore)
+      }
     }
-    .confirmationDialog("停用归档「\(item.name)」？", isPresented: $showArchiveConfirm, titleVisibility: .visible) {
-      Button("确认归档", role: .destructive) {
-        Task {
-          if await store.archive(consumableID: item.id) {
-            appModel.showToast("已归档消耗品「\(item.name)」。")
+    .confirmationDialog("停用归档「\(item?.name ?? "")」？", isPresented: $showArchiveConfirm, titleVisibility: .visible) {
+      if let item, let boundScope, let boundSpaceID {
+        Button("确认归档", role: .destructive) {
+          Task {
+            if await store.archive(consumableID: item.id, boundScope: boundScope, boundSpaceID: boundSpaceID) {
+              appModel.showToast("已归档消耗品「\(item.name)」。", forScope: boundScope, spaceID: boundSpaceID)
+            }
           }
         }
       }
       Button("取消", role: .cancel) {}
     } message: {
-      Text("归档后「\(item.name)」不再计入低库存提醒，但全部历史日志保留完好且随时可恢复启用。")
+      if let item {
+        Text("归档后「\(item.name)」不再计入低库存提醒，但全部历史日志保留完好且随时可恢复启用。")
+      }
     }
   }
 
-  private var headerCard: some View {
+  private func headerCard(_ item: ConsumableDTO) -> some View {
     LedgerCard(topAccent: item.urgency == .overdue ? DesignTokens.danger : DesignTokens.brand) {
       VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
         HStack {
@@ -479,7 +550,7 @@ public struct ConsumableDetailView: View {
     }
   }
 
-  private var actionBar: some View {
+  private func actionBar(_ item: ConsumableDTO) -> some View {
     HStack(spacing: DesignTokens.Spacing.sm) {
       if item.isActive {
         Button("+ 补货") { isRestockPresented = true }
@@ -490,9 +561,10 @@ public struct ConsumableDetailView: View {
           .buttonStyle(LedgerSecondaryButtonStyle())
       } else {
         Button("恢复启用") {
+          guard let boundScope, let boundSpaceID else { return }
           Task {
-            if await store.restore(consumableID: item.id) {
-              appModel.showToast("已恢复启用「\(item.name)」。")
+            if await store.restore(consumableID: item.id, boundScope: boundScope, boundSpaceID: boundSpaceID) {
+              appModel.showToast("已恢复启用「\(item.name)」。", forScope: boundScope, spaceID: boundSpaceID)
             }
           }
         }
@@ -626,7 +698,7 @@ public struct ConsumableCreateSheet: View {
                 boundScope: boundScope,
                 boundSpaceID: boundSpaceID
               ) {
-                appModel.showToast("已创建消耗品「\(name)」。")
+                appModel.showToast("已创建消耗品「\(name)」。", forScope: boundScope, spaceID: boundSpaceID)
                 dismiss()
               } else {
                 validationError = appModel.consumablesStore.errorMessage
@@ -701,7 +773,7 @@ public struct ConsumableRestockSheet: View {
                 boundScope: boundScope,
                 boundSpaceID: boundSpaceID
               ) {
-                appModel.showToast("已为「\(consumable.name)」补货 +\(quantity)。")
+                appModel.showToast("已为「\(consumable.name)」补货 +\(quantity)。", forScope: boundScope, spaceID: boundSpaceID)
                 dismiss()
               } else {
                 errorMessage = appModel.consumablesStore.errorMessage
@@ -776,7 +848,7 @@ public struct ConsumableCalibrateSheet: View {
                 boundScope: boundScope,
                 boundSpaceID: boundSpaceID
               ) {
-                appModel.showToast("已将「\(consumable.name)」库存校准为 \(targetStock)。")
+                appModel.showToast("已将「\(consumable.name)」库存校准为 \(targetStock)。", forScope: boundScope, spaceID: boundSpaceID)
                 dismiss()
               } else {
                 errorMessage = appModel.consumablesStore.errorMessage
@@ -883,7 +955,7 @@ public struct ConsumableClaimSheet: View {
                 boundScope: boundScope,
                 boundSpaceID: boundSpaceID
               ) {
-                appModel.showToast("采购已认领并计入消耗品库存。")
+                appModel.showToast("采购已认领并计入消耗品库存。", forScope: boundScope, spaceID: boundSpaceID)
                 dismiss()
               } else {
                 errorMessage = appModel.consumablesStore.errorMessage

@@ -5,7 +5,7 @@ public struct MonthlyReconciliationView: View {
 
   @State private var isEvidenceSheetPresented = false
   @State private var isSnapshotSheetPresented = false
-  @State private var isConfirmDialogPresented = false
+  @State private var confirmTargetMonth: String?
   @State private var showUnassigned = false
   @State private var showRefunds = false
   @State private var showSourceChanges = false
@@ -44,7 +44,17 @@ public struct MonthlyReconciliationView: View {
             )
           }
 
-          if let error = store.errorMessage, !error.isEmpty {
+          if let draftFailure = store.evidenceDraftLoadState.failureReason {
+            LedgerBanner(
+              tone: .danger,
+              icon: "exclamationmark.octagon.fill",
+              title: "月度凭证草稿加载失败（已禁止保存以防覆盖服务端已有草稿）",
+              detail: draftFailure,
+              actionTitle: "重试加载"
+            ) {
+              Task { await store.loadCurrentMonth() }
+            }
+          } else if let error = store.errorMessage, !error.isEmpty {
             LedgerBanner(
               tone: .danger,
               icon: "exclamationmark.triangle.fill",
@@ -130,22 +140,24 @@ public struct MonthlyReconciliationView: View {
     .onChange(of: appModel.modalResetGeneration) { _, _ in
       isEvidenceSheetPresented = false
       isSnapshotSheetPresented = false
-      isConfirmDialogPresented = false
+      confirmTargetMonth = nil
     }
     .onChange(of: appModel.authStore.shouldObscureContent) { _, obscured in
       if obscured {
         isEvidenceSheetPresented = false
         isSnapshotSheetPresented = false
-        isConfirmDialogPresented = false
+        confirmTargetMonth = nil
       }
     }
     .sheet(isPresented: $isEvidenceSheetPresented) {
-      if let scope = appModel.authStore.currentScope,
+      if store.evidenceDraftLoadState.isLoaded,
+         let scope = appModel.authStore.currentScope,
          let spaceID = appModel.authStore.activeSession?.activeSpaceID {
         MonthlyEvidenceSheet(
           appModel: appModel,
           boundScope: scope,
-          boundSpaceID: spaceID
+          boundSpaceID: spaceID,
+          boundMonth: store.selectedMonth
         )
         .ledgerPrivacyProtected(authStore: appModel.authStore)
       }
@@ -157,23 +169,40 @@ public struct MonthlyReconciliationView: View {
       }
     }
     .confirmationDialog(
-      "确认保存 \(store.selectedMonth) 月度对账快照？",
-      isPresented: $isConfirmDialogPresented,
+      "确认保存 \(confirmTargetMonth ?? store.selectedMonth) 月度对账快照？",
+      isPresented: Binding(
+        get: { confirmTargetMonth != nil },
+        set: { if !$0 { confirmTargetMonth = nil } }
+      ),
       titleVisibility: .visible
     ) {
-      Button("确认并保存版本 v\(nextVersionNumber)") {
-        guard let scope = appModel.authStore.currentScope,
-              let spaceID = appModel.authStore.activeSession?.activeSpaceID
-        else { return }
-        Task {
-          if let confirmed = await store.confirmCurrentPreview(boundScope: scope, boundSpaceID: spaceID) {
-            appModel.showToast("已确认月度对账 v\(confirmed.version)")
+      if let targetMonth = confirmTargetMonth,
+         store.isConfirmableForCurrentMonth,
+         store.boundPreview?.month == targetMonth {
+        Button("确认并保存版本 v\(nextVersionNumber)") {
+          guard let scope = appModel.authStore.currentScope,
+                let spaceID = appModel.authStore.activeSession?.activeSpaceID
+          else { return }
+          Task {
+            if let confirmed = await store.confirmCurrentPreview(
+              boundScope: scope,
+              boundSpaceID: spaceID,
+              expectedMonth: targetMonth
+            ) {
+              appModel.showToast(
+                "已确认月度对账 v\(confirmed.version)",
+                forScope: scope,
+                spaceID: spaceID
+              )
+            }
           }
         }
       }
-      Button("取消", role: .cancel) {}
+      Button("取消", role: .cancel) {
+        confirmTargetMonth = nil
+      }
     } message: {
-      if let preview = store.preview {
+      if let preview = store.preview, preview.after.month == (confirmTargetMonth ?? store.selectedMonth) {
         Text("净支出 \(MoneyFormatter.format(preview.after.totalNetExpenseBaseCents, currency: preview.after.baseCurrency))，净收入 \(MoneyFormatter.format(preview.after.totalIncomeBaseCents, currency: preview.after.baseCurrency))。若确认期间账本有变动，系统将拒绝旧快照并自动刷新供你重新核对。")
       }
     }
@@ -220,12 +249,13 @@ public struct MonthlyReconciliationView: View {
         Spacer()
 
         Button {
+          guard store.evidenceDraftLoadState.isLoaded else { return }
           isEvidenceSheetPresented = true
         } label: {
           Label("对账凭证", systemImage: "doc.badge.plus")
         }
         .buttonStyle(LedgerSecondaryButtonStyle())
-        .disabled(store.isSubmitting)
+        .disabled(store.isSubmitting || !store.evidenceDraftLoadState.isLoaded)
       }
     }
   }
@@ -343,11 +373,13 @@ public struct MonthlyReconciliationView: View {
             .foregroundStyle(DesignTokens.textPrimary)
           Spacer()
           Button("录入来源凭证") {
+            guard store.evidenceDraftLoadState.isLoaded else { return }
             isEvidenceSheetPresented = true
           }
           .font(LedgerFont.secondary.weight(.semibold))
           .foregroundStyle(DesignTokens.brand)
           .buttonStyle(.plain)
+          .disabled(!store.evidenceDraftLoadState.isLoaded || store.isSubmitting)
         }
 
         if sources.isEmpty {
@@ -431,11 +463,13 @@ public struct MonthlyReconciliationView: View {
             .foregroundStyle(DesignTokens.textPrimary)
           Spacer()
           Button("录入银行账单凭证") {
+            guard store.evidenceDraftLoadState.isLoaded else { return }
             isEvidenceSheetPresented = true
           }
           .font(LedgerFont.secondary.weight(.semibold))
           .foregroundStyle(DesignTokens.brand)
           .buttonStyle(.plain)
+          .disabled(!store.evidenceDraftLoadState.isLoaded || store.isSubmitting)
         }
 
         if balances.isEmpty {
@@ -625,14 +659,20 @@ public struct MonthlyReconciliationView: View {
 
         HStack {
           Button("编辑/预览凭证") {
+            guard store.evidenceDraftLoadState.isLoaded else { return }
             isEvidenceSheetPresented = true
           }
           .buttonStyle(LedgerSecondaryButtonStyle())
+          .disabled(!store.evidenceDraftLoadState.isLoaded || store.isSubmitting)
 
           Spacer()
 
           Button {
-            isConfirmDialogPresented = true
+            guard store.isConfirmableForCurrentMonth,
+                  let bp = store.boundPreview,
+                  bp.month == store.selectedMonth
+            else { return }
+            confirmTargetMonth = bp.month
           } label: {
             if store.isSubmitting {
               ProgressView().controlSize(.small)
@@ -641,7 +681,7 @@ public struct MonthlyReconciliationView: View {
             }
           }
           .buttonStyle(LedgerPrimaryButtonStyle())
-          .disabled(!store.userConfirmedReview || store.hasUnpreviewedEdits || store.isSubmitting)
+          .disabled(!store.userConfirmedReview || !store.isConfirmableForCurrentMonth || store.isSubmitting)
         }
       }
     }

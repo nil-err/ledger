@@ -1,9 +1,45 @@
 import Foundation
 import Observation
 
+/// Explicit tri-state for Monthly Evidence Draft GET so network/server errors are NEVER treated
+/// as an empty draft that could overwrite an existing server draft on save (P0-3).
+public enum MonthlyEvidenceDraftLoadState: Equatable, Sendable {
+  case idle
+  case loading
+  case loaded
+  case failed(String)
+
+  public var isLoaded: Bool {
+    if case .loaded = self { return true }
+    return false
+  }
+
+  public var failureReason: String? {
+    if case .failed(let reason) = self { return reason }
+    return nil
+  }
+}
+
+/// Preview state explicitly bound to `(spaceID, month, previewHash)` so switching months can NEVER
+/// carry a stale month's preview hash into a cross-month confirm request (P0-2).
+public struct BoundMonthlyPreview: Equatable, Sendable {
+  public let spaceID: String
+  public let month: String
+  public let previewHash: String
+  public let response: MonthlyPreviewResponse
+
+  public init(spaceID: String, month: String, previewHash: String, response: MonthlyPreviewResponse) {
+    self.spaceID = spaceID
+    self.month = month
+    self.previewHash = previewHash
+    self.response = response
+  }
+}
+
 /// Manages Monthly Reconciliation per Space timezone (`GET /monthly/:month`,
 /// `GET/POST /evidence-draft`, `POST /preview`, `POST /confirm`) with exact
-/// `409 monthly_preview_changed` refresh-and-reconfirm protection (never blindly retries confirm!).
+/// `409 monthly_preview_changed` refresh-and-reconfirm protection (never blindly retries confirm!),
+/// synchronous month-switch preview clearing (P0-2), and strict evidence-draft load gating (P0-3).
 @MainActor
 @Observable
 public final class MonthlyStore {
@@ -12,8 +48,9 @@ public final class MonthlyStore {
   public let clock: @Sendable () -> Date
 
   public var selectedMonth: String = ""
-  public private(set) var preview: MonthlyPreviewResponse?
+  public private(set) var boundPreview: BoundMonthlyPreview?
   public private(set) var evidenceDraft: MonthlyEvidenceDraftDTO?
+  public private(set) var evidenceDraftLoadState: MonthlyEvidenceDraftLoadState = .idle
   public private(set) var versions: [MonthlyVersionSummaryDTO] = []
   public private(set) var selectedHistorySnapshot: MonthlySnapshotDTO?
 
@@ -50,6 +87,28 @@ public final class MonthlyStore {
     }
   }
 
+  /// Compatibility accessor that ONLY exposes a preview matching the currently selected month & space (P0-2).
+  public var preview: MonthlyPreviewResponse? {
+    guard let bp = boundPreview,
+          bp.month == selectedMonth,
+          !bp.previewHash.isEmpty,
+          bp.response.after.month == selectedMonth,
+          bp.spaceID == authStore.activeSession?.activeSpaceID,
+          bp.response.after.spaceID == bp.spaceID
+    else {
+      return nil
+    }
+    return bp.response
+  }
+
+  /// True ONLY when evidence draft has loaded, a non-empty preview hash exists for `(activeSpaceID, selectedMonth)`,
+  /// and there are no unpreviewed local edits (P0-2 + P0-3).
+  public var isConfirmableForCurrentMonth: Bool {
+    evidenceDraftLoadState.isLoaded
+      && !hasUnpreviewedEdits
+      && preview != nil
+  }
+
   public func ensureDefaultMonth() {
     let tz = authStore.activeSession?.activeSpace?.timezone ?? "Asia/Shanghai"
     if selectedMonth.isEmpty {
@@ -59,12 +118,31 @@ public final class MonthlyStore {
 
   public func shiftMonth(delta: Int) async {
     ensureDefaultMonth()
-    selectedMonth = SpaceDateHelper.shiftMonthString(selectedMonth, delta: delta)
+    let nextMonth = SpaceDateHelper.shiftMonthString(selectedMonth, delta: delta)
+    // P0-2: Synchronously clear previous month's preview, hash, draft, and versions BEFORE any `await`!
+    clearCurrentMonthStateSynchronously()
+    selectedMonth = nextMonth
+    await loadCurrentMonth()
+  }
+
+  public func clearCurrentMonthStateSynchronously() {
+    loadGeneration &+= 1
+    activeLoadTask?.cancel()
+    activeLoadTask = nil
+    boundPreview = nil
+    evidenceDraft = nil
+    evidenceDraftLoadState = .idle
+    versions = []
     selectedHistorySnapshot = nil
+    editableSources = []
+    editableStatements = []
+    hasUnpreviewedEdits = false
+    userConfirmedReview = false
+    errorMessage = nil
     previewChangedNotice = nil
     lastConfirmedBanner = nil
-    userConfirmedReview = false
-    await loadCurrentMonth()
+    isLoading = false
+    isSubmitting = false
   }
 
   public func cancelAllTasks() {
@@ -76,19 +154,8 @@ public final class MonthlyStore {
   }
 
   public func resetInMemoryState() {
-    cancelAllTasks()
+    clearCurrentMonthStateSynchronously()
     selectedMonth = ""
-    preview = nil
-    evidenceDraft = nil
-    versions = []
-    selectedHistorySnapshot = nil
-    editableSources = []
-    editableStatements = []
-    hasUnpreviewedEdits = false
-    userConfirmedReview = false
-    errorMessage = nil
-    previewChangedNotice = nil
-    lastConfirmedBanner = nil
   }
 
   public func markEvidenceEdited() {
@@ -96,7 +163,7 @@ public final class MonthlyStore {
     userConfirmedReview = false
   }
 
-  /// Loads evidence draft, real-time preview, and confirmed version history for `selectedMonth`.
+  /// Loads evidence draft (strict, fail-closed per P0-3), real-time preview, and confirmed version history for `selectedMonth`.
   public func loadCurrentMonth() async {
     guard let session = authStore.activeSession, let space = session.activeSpace else {
       resetInMemoryState()
@@ -104,14 +171,27 @@ public final class MonthlyStore {
     }
     ensureDefaultMonth()
     let month = selectedMonth
+    let frozenScope = session.scope
+    let targetSpaceID = space.id
+
+    // P0-2: If switching months or spaces, synchronously clear stale preview & draft state BEFORE any `await`.
+    if boundPreview?.month != month || boundPreview?.spaceID != targetSpaceID {
+      boundPreview = nil
+      evidenceDraft = nil
+      editableSources = []
+      editableStatements = []
+      versions = []
+      selectedHistorySnapshot = nil
+      hasUnpreviewedEdits = false
+      userConfirmedReview = false
+    }
 
     loadGeneration &+= 1
     let gen = loadGeneration
     activeLoadTask?.cancel()
 
-    let frozenScope = session.scope
-    let targetSpaceID = space.id
     isLoading = true
+    evidenceDraftLoadState = .loading
     errorMessage = nil
 
     let task = Task { @MainActor [weak self] in
@@ -126,35 +206,84 @@ public final class MonthlyStore {
       do {
         creds = try await self.authStore.resolveActiveCredentials(forFrozenScope: frozenScope)
       } catch {
+        if !Task.isCancelled,
+           gen == self.loadGeneration,
+           self.authStore.isCurrentScope(frozenScope),
+           self.authStore.activeSession?.activeSpaceID == targetSpaceID {
+          self.evidenceDraftLoadState = .failed(error.localizedDescription)
+          self.errorMessage = error.localizedDescription
+        }
         return
       }
       guard !Task.isCancelled,
             gen == self.loadGeneration,
             self.authStore.isCurrentScope(frozenScope),
-            self.authStore.activeSession?.activeSpaceID == targetSpaceID
+            self.authStore.activeSession?.activeSpaceID == targetSpaceID,
+            self.selectedMonth == month
       else {
         return
       }
 
+      // P0-3: Fetch evidence draft strictly — NEVER swallow GET errors as an empty draft!
+      let draftRes: MonthlyEvidenceDraftResponse
       do {
-        let draftRes: MonthlyEvidenceDraftResponse? = await self.executeAuxiliary(credentials: creds) {
-          try await self.api.fetchMonthlyEvidenceDraft(
-            spaceID: targetSpaceID,
-            month: month,
-            credentials: creds
-          )
+        draftRes = try await self.api.fetchMonthlyEvidenceDraft(
+          spaceID: targetSpaceID,
+          month: month,
+          credentials: creds
+        )
+      } catch let error as LedgerAPIError {
+        guard !Task.isCancelled, gen == self.loadGeneration else { return }
+        if error.isSessionInvalidated {
+          await self.authStore.handlePassiveSessionInvalidation(for: creds, error: error)
+        } else if self.authStore.isCurrentScope(frozenScope),
+                  self.authStore.activeSession?.activeSpaceID == targetSpaceID,
+                  self.selectedMonth == month {
+          self.boundPreview = nil
+          self.evidenceDraft = nil
+          self.editableSources = []
+          self.editableStatements = []
+          self.evidenceDraftLoadState = .failed(error.localizedDescription)
+          self.errorMessage = "读取月度凭证草稿失败（已禁止编辑保存以防覆盖服务端已有草稿）：\(error.localizedDescription)"
         }
-        guard !Task.isCancelled,
-              gen == self.loadGeneration,
-              self.authStore.isCurrentScope(frozenScope),
-              self.authStore.activeSession?.activeSpaceID == targetSpaceID
-        else {
-          return
+        return
+      } catch is CancellationError {
+        return
+      } catch {
+        guard !Task.isCancelled, gen == self.loadGeneration else { return }
+        if self.authStore.isCurrentScope(frozenScope),
+           self.authStore.activeSession?.activeSpaceID == targetSpaceID,
+           self.selectedMonth == month {
+          self.boundPreview = nil
+          self.evidenceDraft = nil
+          self.editableSources = []
+          self.editableStatements = []
+          self.evidenceDraftLoadState = .failed(error.localizedDescription)
+          self.errorMessage = "读取月度凭证草稿失败（已禁止编辑保存以防覆盖服务端已有草稿）：\(error.localizedDescription)"
         }
-        let draft = draftRes?.draft
-        let sourcesToPreview = draft?.sources ?? []
-        let statementsToPreview = draft?.statements ?? []
+        return
+      }
 
+      guard !Task.isCancelled,
+            gen == self.loadGeneration,
+            self.authStore.isCurrentScope(frozenScope),
+            self.authStore.activeSession?.activeSpaceID == targetSpaceID,
+            self.selectedMonth == month,
+            draftRes.spaceID == targetSpaceID,
+            draftRes.month == month
+      else {
+        return
+      }
+
+      let draft = draftRes.draft
+      let sourcesToPreview = draft?.sources ?? []
+      let statementsToPreview = draft?.statements ?? []
+      self.evidenceDraft = draft
+      self.editableSources = sourcesToPreview
+      self.editableStatements = statementsToPreview
+      self.evidenceDraftLoadState = .loaded
+
+      do {
         async let previewReq = self.api.previewMonthlyReport(
           spaceID: targetSpaceID,
           month: month,
@@ -177,14 +306,19 @@ public final class MonthlyStore {
               gen == self.loadGeneration,
               self.authStore.isCurrentScope(frozenScope),
               self.authStore.activeSession?.activeSpaceID == targetSpaceID,
-              freshPreview.after.spaceID == targetSpaceID
+              self.selectedMonth == month,
+              freshPreview.after.spaceID == targetSpaceID,
+              freshPreview.after.month == month,
+              !freshPreview.previewHash.isEmpty
         else {
           return
         }
-        self.evidenceDraft = draft
-        self.editableSources = sourcesToPreview
-        self.editableStatements = statementsToPreview
-        self.preview = freshPreview
+        self.boundPreview = BoundMonthlyPreview(
+          spaceID: targetSpaceID,
+          month: month,
+          previewHash: freshPreview.previewHash,
+          response: freshPreview
+        )
         self.versions = freshVersions
         self.hasUnpreviewedEdits = false
         self.userConfirmedReview = false
@@ -194,7 +328,9 @@ public final class MonthlyStore {
         if error.isSessionInvalidated {
           await self.authStore.handlePassiveSessionInvalidation(for: creds, error: error)
         } else if self.authStore.isCurrentScope(frozenScope),
-                  self.authStore.activeSession?.activeSpaceID == targetSpaceID {
+                  self.authStore.activeSession?.activeSpaceID == targetSpaceID,
+                  self.selectedMonth == month {
+          self.boundPreview = nil
           self.errorMessage = error.localizedDescription
         }
       } catch is CancellationError {
@@ -202,7 +338,9 @@ public final class MonthlyStore {
       } catch {
         guard !Task.isCancelled, gen == self.loadGeneration else { return }
         if self.authStore.isCurrentScope(frozenScope),
-           self.authStore.activeSession?.activeSpaceID == targetSpaceID {
+           self.authStore.activeSession?.activeSpaceID == targetSpaceID,
+           self.selectedMonth == month {
+          self.boundPreview = nil
           self.errorMessage = error.localizedDescription
         }
       }
@@ -222,7 +360,8 @@ public final class MonthlyStore {
     let frozenScope = boundScope ?? session.scope
     let targetSpaceID = boundSpaceID ?? space.id
     guard authStore.isCurrentScope(frozenScope),
-          authStore.activeSession?.activeSpaceID == targetSpaceID
+          authStore.activeSession?.activeSpaceID == targetSpaceID,
+          evidenceDraftLoadState.isLoaded
     else {
       return false
     }
@@ -239,7 +378,8 @@ public final class MonthlyStore {
     }
     guard !Task.isCancelled,
           authStore.isCurrentScope(frozenScope),
-          authStore.activeSession?.activeSpaceID == targetSpaceID
+          authStore.activeSession?.activeSpaceID == targetSpaceID,
+          selectedMonth == month
     else {
       return false
     }
@@ -268,11 +408,19 @@ public final class MonthlyStore {
       guard !Task.isCancelled,
             authStore.isCurrentScope(frozenScope),
             authStore.activeSession?.activeSpaceID == targetSpaceID,
-            fresh.after.spaceID == targetSpaceID
+            selectedMonth == month,
+            fresh.after.spaceID == targetSpaceID,
+            fresh.after.month == month,
+            !fresh.previewHash.isEmpty
       else {
         return false
       }
-      preview = fresh
+      boundPreview = BoundMonthlyPreview(
+        spaceID: targetSpaceID,
+        month: month,
+        previewHash: fresh.previewHash,
+        response: fresh
+      )
       versions = freshVersions
       hasUnpreviewedEdits = false
       userConfirmedReview = false
@@ -296,20 +444,30 @@ public final class MonthlyStore {
   }
 
   /// Saves evidence draft (`POST /monthly/:month/evidence-draft`) and updates real-time preview.
+  /// P0-3: Strictly refuses to save unless GET evidence draft succeeded (including explicit `draft == nil`).
   @discardableResult
   public func saveEvidenceDraft(
     sources: [SourceControlInputDTO],
     statements: [StatementEvidenceInputDTO],
     boundScope: SessionScope,
-    boundSpaceID: String
+    boundSpaceID: String,
+    expectedMonth: String? = nil
   ) async -> Bool {
     guard authStore.isCurrentScope(boundScope),
           authStore.activeSession?.activeSpaceID == boundSpaceID
     else {
       return false
     }
+    guard evidenceDraftLoadState.isLoaded else {
+      errorMessage = "月度凭证草稿尚未成功加载，已阻止保存以防覆盖服务端已有草稿，请先重试加载。"
+      return false
+    }
     ensureDefaultMonth()
     let month = selectedMonth
+    if let expectedMonth, expectedMonth != month {
+      return false
+    }
+
     let creds: LedgerAPIClient.RequestCredentials
     do {
       creds = try await authStore.resolveActiveCredentials(forFrozenScope: boundScope)
@@ -318,7 +476,8 @@ public final class MonthlyStore {
     }
     guard !Task.isCancelled,
           authStore.isCurrentScope(boundScope),
-          authStore.activeSession?.activeSpaceID == boundSpaceID
+          authStore.activeSession?.activeSpaceID == boundSpaceID,
+          selectedMonth == month
     else {
       return false
     }
@@ -337,11 +496,13 @@ public final class MonthlyStore {
       )
       guard !Task.isCancelled,
             authStore.isCurrentScope(boundScope),
-            authStore.activeSession?.activeSpaceID == boundSpaceID
+            authStore.activeSession?.activeSpaceID == boundSpaceID,
+            selectedMonth == month
       else {
         return false
       }
       evidenceDraft = saved.draft
+      evidenceDraftLoadState = .loaded
       editableSources = sources
       editableStatements = statements
       previewChangedNotice = nil
@@ -366,25 +527,35 @@ public final class MonthlyStore {
   }
 
   /// Confirms and saves the monthly report snapshot.
-  /// CRITICAL: On `409 monthly_preview_changed`, resets `userConfirmedReview = false`, displays an explicit
-  /// diff-changed notice, and automatically refreshes the latest preview — NEVER blindly resubmits `confirm`!
+  /// CRITICAL:
+  /// - P0-2: Enforces `boundPreview.month == selectedMonth == expectedMonth == report.month` and non-empty hash.
+  /// - On `409 monthly_preview_changed`, resets `userConfirmedReview = false`, displays an explicit
+  ///   diff-changed notice, and automatically refreshes the latest preview — NEVER blindly resubmits `confirm`!
   @discardableResult
   public func confirmCurrentPreview(
     boundScope: SessionScope,
-    boundSpaceID: String
+    boundSpaceID: String,
+    expectedMonth: String? = nil
   ) async -> MonthlyConfirmResponse? {
     guard authStore.isCurrentScope(boundScope),
           authStore.activeSession?.activeSpaceID == boundSpaceID,
-          let currentPreview = preview,
-          !hasUnpreviewedEdits
+          evidenceDraftLoadState.isLoaded,
+          !hasUnpreviewedEdits,
+          let bp = boundPreview,
+          !bp.previewHash.isEmpty,
+          bp.spaceID == boundSpaceID,
+          bp.response.after.spaceID == boundSpaceID,
+          bp.month == selectedMonth,
+          bp.response.after.month == selectedMonth,
+          (expectedMonth == nil || expectedMonth == bp.month)
     else {
       return nil
     }
 
-    let month = currentPreview.after.month
+    let month = bp.month
     let sources = editableSources
     let statements = editableStatements
-    let previewHash = currentPreview.previewHash
+    let previewHash = bp.previewHash
 
     let creds: LedgerAPIClient.RequestCredentials
     do {
@@ -394,7 +565,10 @@ public final class MonthlyStore {
     }
     guard !Task.isCancelled,
           authStore.isCurrentScope(boundScope),
-          authStore.activeSession?.activeSpaceID == boundSpaceID
+          authStore.activeSession?.activeSpaceID == boundSpaceID,
+          selectedMonth == month,
+          boundPreview?.month == month,
+          boundPreview?.previewHash == previewHash
     else {
       return nil
     }
@@ -416,7 +590,8 @@ public final class MonthlyStore {
       )
       guard !Task.isCancelled,
             authStore.isCurrentScope(boundScope),
-            authStore.activeSession?.activeSpaceID == boundSpaceID
+            authStore.activeSession?.activeSpaceID == boundSpaceID,
+            selectedMonth == month
       else {
         return nil
       }
@@ -431,7 +606,8 @@ public final class MonthlyStore {
         return nil
       }
       guard authStore.isCurrentScope(boundScope),
-            authStore.activeSession?.activeSpaceID == boundSpaceID
+            authStore.activeSession?.activeSpaceID == boundSpaceID,
+            selectedMonth == month
       else {
         return nil
       }
@@ -467,7 +643,8 @@ public final class MonthlyStore {
     }
     guard !Task.isCancelled,
           authStore.isCurrentScope(frozenScope),
-          authStore.activeSession?.activeSpaceID == targetSpaceID
+          authStore.activeSession?.activeSpaceID == targetSpaceID,
+          selectedMonth == month
     else {
       return
     }
@@ -481,7 +658,8 @@ public final class MonthlyStore {
       )
       guard !Task.isCancelled,
             authStore.isCurrentScope(frozenScope),
-            authStore.activeSession?.activeSpaceID == targetSpaceID
+            authStore.activeSession?.activeSpaceID == targetSpaceID,
+            selectedMonth == month
       else {
         return
       }

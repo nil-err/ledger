@@ -263,7 +263,7 @@ public struct ReviewQueueView: View {
               boundSpaceID: spaceID
             )
             if ok {
-              appModel.showToast("已批量补齐 \(refs.count) 笔付款的资金账户。")
+              appModel.showToast("已批量补齐 \(refs.count) 笔付款的资金账户。", forScope: scope, spaceID: spaceID)
               batchAccountID = ""
               rememberChannelRule = false
             }
@@ -549,7 +549,7 @@ public struct ReviewQueueView: View {
                   boundScope: scope,
                   boundSpaceID: spaceID
                 ) {
-                  appModel.showToast("退款已匹配至原消费。")
+                  appModel.showToast("退款已匹配至原消费。", forScope: scope, spaceID: spaceID)
                 }
               }
             }
@@ -569,7 +569,7 @@ public struct ReviewQueueView: View {
                   boundScope: scope,
                   boundSpaceID: spaceID
                 ) {
-                  appModel.showToast("已驳回候选匹配。")
+                  appModel.showToast("已驳回候选匹配。", forScope: scope, spaceID: spaceID)
                 }
               }
             }
@@ -591,7 +591,7 @@ public struct ReviewQueueView: View {
                   boundScope: scope,
                   boundSpaceID: spaceID
                 ) {
-                  appModel.showToast("已确认为无原单退款。")
+                  appModel.showToast("已确认为无原单退款。", forScope: scope, spaceID: spaceID)
                 }
               }
             }
@@ -691,7 +691,7 @@ public struct ReviewQueueView: View {
                 boundScope: scope,
                 boundSpaceID: spaceID
               ) {
-                appModel.showToast("已保留现有记录并清除冲突。")
+                appModel.showToast("已保留现有记录并清除冲突。", forScope: scope, spaceID: spaceID)
               }
             }
           }
@@ -834,7 +834,7 @@ private struct ResolveOrderItemSheet: View {
                 boundScope: boundScope,
                 boundSpaceID: boundSpaceID
               ) {
-                appModel.showToast("明细已确认核对。")
+                appModel.showToast("明细已确认核对。", forScope: boundScope, spaceID: boundSpaceID)
                 dismiss()
               }
             }
@@ -922,7 +922,7 @@ private struct AdjustFrozenAllocationSheet: View {
                   boundScope: boundScope,
                   boundSpaceID: boundSpaceID
                 ) {
-                  appModel.showToast("已记录冻结分摊调整。")
+                  appModel.showToast("已记录冻结分摊调整。", forScope: boundScope, spaceID: boundSpaceID)
                   dismiss()
                 }
               }
@@ -1007,7 +1007,7 @@ private struct SinglePaymentFundingSheet: View {
                 boundScope: boundScope,
                 boundSpaceID: boundSpaceID
               ) {
-                appModel.showToast("付款资金账户已补齐。")
+                appModel.showToast("付款资金账户已补齐。", forScope: boundScope, spaceID: boundSpaceID)
                 dismiss()
               }
             }
@@ -1079,7 +1079,7 @@ private struct ConfirmPaymentReconciledSheet: View {
                 boundScope: boundScope,
                 boundSpaceID: boundSpaceID
               ) {
-                appModel.showToast("付款已标记为核平。")
+                appModel.showToast("付款已标记为核平。", forScope: boundScope, spaceID: boundSpaceID)
                 dismiss()
               }
             }
@@ -1189,7 +1189,7 @@ private struct LinkRefundOrderItemSheet: View {
                 boundScope: boundScope,
                 boundSpaceID: boundSpaceID
               ) {
-                appModel.showToast("退款已匹配至选定消费。")
+                appModel.showToast("退款已匹配至选定消费。", forScope: boundScope, spaceID: boundSpaceID)
                 dismiss()
               }
             }
@@ -1268,7 +1268,7 @@ private struct CompleteIncomeAccountSheet: View {
                 boundScope: boundScope,
                 boundSpaceID: boundSpaceID
               ) {
-                appModel.showToast("收入入账账户已补齐。")
+                appModel.showToast("收入入账账户已补齐。", forScope: boundScope, spaceID: boundSpaceID)
                 dismiss()
               }
             }
@@ -1340,7 +1340,7 @@ private struct ResolveSourceConflictSheet: View {
                 boundScope: boundScope,
                 boundSpaceID: boundSpaceID
               ) {
-                appModel.showToast("已采用新账单并更新记录。")
+                appModel.showToast("已采用新账单并更新记录。", forScope: boundScope, spaceID: boundSpaceID)
                 dismiss()
               }
             }
