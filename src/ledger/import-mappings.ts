@@ -1,4 +1,4 @@
-import { hasCredentialKey } from "../mapping-keys";
+import { hasCredentialKey, normalizeWalletAccounts } from "../mapping-keys";
 import { AuthError } from "../auth/identity";
 import { assertSpaceWrite } from "../auth/spaces";
 import { assertKeys, optionalText, readText } from "./bill-model";
@@ -80,7 +80,8 @@ export function upsertImportMappingProfile(
     throw new AuthError(400, "invalid_mapping_profile");
   }
   if (hasCredentialKey(mapping)) throw new AuthError(400, "invalid_mapping_profile");
-  const serialized = JSON.stringify(mapping);
+  const serialized = JSON.stringify(sourcePlatform === "alipay" || sourcePlatform === "wechat"
+    ? normalizeWalletAccounts(mapping as Record<string, unknown>) : mapping);
   if (Buffer.byteLength(serialized, "utf8") > MAX_MAPPING_JSON_BYTES) {
     throw new AuthError(400, "invalid_mapping_profile");
   }

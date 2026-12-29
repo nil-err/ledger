@@ -6,6 +6,12 @@ import { xlsx, csv, wx, ali } from "./fixtures.ts";
 
 const config = mapping({ accounts: { 零钱: "cash", 卡甲: "card" }, beneficiaries: { 示例: "person" } });
 
+it("normalizes legacy wallet accounts before validating the mapping", () => {
+  expect(mapping({ account_map: { demo: "old" } })).toEqual({ accounts: { demo: "old" } });
+  expect(mapping({ accounts: { demo: "new" }, account_map: { demo: "old" } })).toEqual({ accounts: { demo: "new" } });
+  expect(() => mapping({ account_map: { demo: 123 } })).toThrow("映射");
+});
+
 it("decrypts locally, keeps refunded expenses and matches WeChat refunds by merchant number", async () => {
   const credit = [...wx];
   credit[1] = "亲属卡退款";

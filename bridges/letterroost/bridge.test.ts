@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, symlinkSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -56,7 +56,7 @@ async function start(config: Partial<Config> = {}) {
     calls.push(req.url!);
     res.writeHead(500).end();
   }));
-  const site = await listen(bridgeServer({ ...rules(), port: 0, secret, pat, token: "", ledger: endpoint,
+  const site = await listen(bridgeServer({ ...rules(), port: 0, timeoutMs: 25_000, secret, pat, token: "", ledger: endpoint,
     letterroost: endpoint, ...config }));
   return { calls, site };
 }
@@ -93,7 +93,13 @@ it("requires a private rules file, an explicit account list and a single target 
   const env = { BRIDGE_RULES_PATH: path, LETTERROOST_WEBHOOK_SECRET: secret, LETTERROOST_PAT: pat,
     LEDGER_INGEST_TOKEN: "ldg_pat_" + randomBytes(32).toString("base64url"),
     LEDGER_BASE_URL: "https://ledger.example.com", LETTERROOST_BASE_URL: "https://mail.example.com" };
-  expect(loadConfig(env).port).toBe(18424);
+  expect(loadConfig(env)).toMatchObject({ port: 18424, timeoutMs: 25_000 });
+  chmodSync(path, 0o640);
+  symlinkSync(path, path + ".link");
+  expect(loadConfig({ ...env, BRIDGE_RULES_PATH: path + ".link", LETTERROOST_PAT: "demo", LEDGER_INGEST_TOKEN: "other",
+    BRIDGE_TIMEOUT_MS: "5000" }).timeoutMs).toBe(5000);
+  expect(() => loadConfig({ ...env, LETTERROOST_PAT: "two parts" })).toThrow();
+  expect(() => loadConfig({ ...env, BRIDGE_TIMEOUT_MS: "0" })).toThrow();
   chmodSync(path, 0o644);
   expect(() => loadConfig(env)).toThrow();
   expect(() => validateRules({ ...config, allowed_account_ids: [] })).toThrow();
@@ -103,20 +109,56 @@ it("requires a private rules file, an explicit account list and a single target 
 
 it("drops work, ambiguous and non-allowlisted accounts without either service seeing a request", async () => {
   const { site, calls } = await start();
-  for (const changes of [
-    { account: { ...event.account, sensitivity: "work" } }, { account: { id: "acc_demo" } },
-    { account: { ...event.account, id: "other" } }, { sensitivity: "work", account_id: "acc_demo" },
-    { account: undefined, account_id: "acc_demo", sensitivity: "work" }, { account: undefined },
-  ]) {
+  for (const [changes, skipped] of [
+    [{ account: { ...event.account, sensitivity: "work" } }, "work_account_excluded"],
+    [{ account: { ...event.account, id: "other" } }, "account_not_allowlisted"],
+    [{ event_type: "webhook.test", account: undefined }, "webhook_test"],
+  ] as const) {
     const response = await post(site, { ...event, ...changes });
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ skipped: "work_account_excluded" });
+    expect(await response.json()).toEqual({ skipped });
   }
+  for (const changes of [
+    { account: { id: "acc_demo" } }, { sensitivity: "work", account_id: "acc_demo" },
+    { account: undefined, account_id: "acc_demo", sensitivity: "personal" }, { account: undefined },
+  ]) expect((await post(site, { ...event, ...changes })).status).toBe(400);
   for (const change of [{ folders: [] }, { from: "other@example.com" }, { subject: "Other" }]) {
     const response = await post(site, { ...event, message: { ...event.message, ...change } });
     expect(await response.json()).toEqual({ skipped: "no_rule_match" });
   }
   expect(calls).toEqual([]);
+});
+
+it("warns only on otherwise matching attachment rules with a redacted directory", async () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  onTestFinished(() => warn.mockRestore());
+  const { site, calls } = await start();
+  const message = { ...event.message, attachments: undefined };
+  for (const flags of [{}, { has_attachments: false, attachment_count: 1 }]) {
+    expect(await (await post(site, { ...event, message: { ...message, ...flags } })).json())
+      .toEqual({ skipped: "metadata_only_attachments_unavailable" });
+  }
+  expect(await (await post(site, { ...event, message: { ...message, subject: "Other" } })).json())
+    .toEqual({ skipped: "no_rule_match" });
+  expect(warn).toHaveBeenCalledTimes(2);
+  expect(calls).toEqual([]);
+});
+
+it("shares one deadline across message retrieval and Ledger mapping", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  onTestFinished(() => log.mockRestore());
+  const methods: string[] = [];
+  const endpoint = await listen(createServer((req, res) => {
+    methods.push(req.method!);
+    const body = req.url!.includes("messages") ? { message: { id: event.message.id, account_id: event.account.id,
+      message_id_header: event.message.message_id, account_sensitivity: "personal", text_body: text } }
+      : { space_id: "space_demo", profiles: [] };
+    setTimeout(() => res.end(JSON.stringify(body)), 200);
+  }));
+  const { site } = await start({ letterroost: endpoint, ledger: endpoint, timeoutMs: 320, rules: [rules().rules[2]!] });
+  expect((await post(site, event)).status).toBe(502);
+  expect(methods).toEqual(["GET", "GET"]);
+  expect(JSON.parse(String(log.mock.lastCall?.[0]))).toMatchObject({ stage: "mapping", category: "timeout" });
 });
 
 it("rejects each invalid original before its Ledger request", async () => {
@@ -168,17 +210,17 @@ it("distinguishes per-file and delivery limits", async () => {
   expect(calls).toHaveLength(2);
 });
 
-it("accepts explicit duplicate receipts but never treats conflicting content as a replay", async () => {
-  let error = "already_exists";
+it("rejects undocumented 409 receipts and conflicting content", async () => {
+  let error = "";
   const ledger = await listen(createServer((req, res) => {
     if (req.method === "GET") return res.end(JSON.stringify({ space_id: "space_demo", profiles: [] }));
     res.writeHead(409).end(JSON.stringify({ error }));
   }));
   const { site } = await start({ ledger });
   const summary = { ...event, message: { ...event.message, attachments: [], text_body: text } };
-  expect((await post(site, summary)).status).toBe(200);
-  error = "idempotency_conflict";
-  expect((await post(site, summary)).ok).toBe(false);
+  for (error of ["already_exists", "idempotent_replay", "idempotency_conflict"]) {
+    expect((await post(site, summary)).status).toBe(422);
+  }
 });
 
 it("uses an operator-supplied HTTP(S) site only and keeps untrusted mail subjects as text", () => {
@@ -193,10 +235,12 @@ it("uses an operator-supplied HTTP(S) site only and keeps untrusted mail subject
 
 it("supports wallet XLSX and reconciled single-account bank CSV and rejects ambiguous amounts", async () => {
   const { rules: [first, wallet, summary] } = rules();
-  const envelope: Envelope = { ...event, schema_version: 2, account_id: "acc_demo", sensitivity: "personal" };
-  const parsed = await parsers["generic-original"].parse({ envelope, rule: wallet!, profile: { kind: "wallet" },
+  const envelope: Envelope = { ...event, schema_version: 2, account: { ...event.account, sensitivity: "personal" } };
+  const parsed = await parsers["generic-original"].parse({ envelope, rule: wallet!,
+    profile: { kind: "wallet", account_map: { 零钱: "cash", 卡甲: "card" } },
     attachment: { ...file, filename: "demo.xlsx", bytes: xlsx(wx) } });
-  expect(parsed.rows[0]).toMatchObject({ source_account_id: "wallet_demo", amount_cents: 325 });
+  expect(parsed.rows[0]).toMatchObject({ source_account_id: "wallet_demo", amount_cents: 325,
+    payment_legs: [{ funding_account_id: "cash" }, { funding_account_id: "card" }] });
   const bankInput = {
     envelope: { ...envelope, message: { ...event.message, text_body: text.replace("901.21", "1,001.21") } },
     rule: { ...first!, source_platform: "bank_demo", bank_kind: "credit_card", patterns: summary!.patterns! },
@@ -315,7 +359,7 @@ it("stages immutable originals, mapped rows and evidence over HTTP with a space-
   expect(evidence()).toEqual([statement]);
   const corrected = { ...statement, reference: "manual" };
   await web(base + "/monthly/2026-05/evidence-draft", { statements: [corrected] });
-  expect((await post(site, { ...event, account: undefined, account_id: "acc_demo", sensitivity: "personal",
+  expect((await post(site, { ...event,
     message: { ...event.message, has_attachments: false, attachments: undefined, text_body: text } })).status).toBe(200);
   expect(evidence()).toEqual([corrected]);
   expect(requests.filter(r => r.endsWith("/chunks"))).toHaveLength(2);

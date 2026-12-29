@@ -19,6 +19,10 @@ import { McpToolRegistry } from "./types";
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18"] as const;
 const LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
+
+function negotiateVersion(version: string) {
+  return (SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(version) ? version : LATEST_PROTOCOL_VERSION;
+}
 export const MCP_SERVER_INFO = { name: "ledger", version: "0.3.0" } as const;
 const MCP_MAX_BODY_BYTES = 65_536;
 
@@ -292,11 +296,14 @@ export function registerMcpRoutes(
     }
 
     const protocolHeader = c.req.header("MCP-Protocol-Version");
-    if (
-      protocolHeader !== undefined &&
-      !(SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(protocolHeader)
-    ) {
-      return c.json({ error: "unsupported_protocol_version" }, 400);
+    if (protocolHeader !== undefined) {
+      const date = new Date(protocolHeader);
+      // Accept compatible Streamable HTTP clients that send their preferred date before negotiation.
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(protocolHeader) || protocolHeader < "2025-03-26" ||
+          !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== protocolHeader) {
+        return c.json({ error: "unsupported_protocol_version" }, 400);
+      }
+      c.header("MCP-Protocol-Version", negotiateVersion(protocolHeader));
     }
 
     if (!isJsonAcceptable(c.req.header("Accept"))) {
@@ -336,10 +343,7 @@ export function registerMcpRoutes(
     if (method === "initialize") {
       const requestedVersion =
         isPlainObject(params) && typeof params.protocolVersion === "string" ? params.protocolVersion : null;
-      const negotiated =
-        requestedVersion && (SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(requestedVersion)
-          ? requestedVersion
-          : LATEST_PROTOCOL_VERSION;
+      const negotiated = negotiateVersion(requestedVersion ?? protocolHeader ?? LATEST_PROTOCOL_VERSION);
       c.header("MCP-Protocol-Version", negotiated);
       return c.json(
         jsonRpcResult(id, {

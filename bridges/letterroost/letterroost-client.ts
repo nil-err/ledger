@@ -11,10 +11,10 @@ export type Envelope = {
   schema_version: 2;
   event_id: string;
   event_type: string;
-  account_id: string;
-  sensitivity: "personal";
+  account: { id: string; sensitivity: "personal" };
   message: {
     id: string; message_id: string; from: string; subject: string; date: string;
+    has_attachments?: boolean; attachment_count?: number;
     folders?: string[]; folder?: string; text_body?: string; text_body_truncated?: boolean; attachments?: Attachment[];
   };
 };
@@ -27,10 +27,10 @@ export function sha256(value: string | Uint8Array) {
   return createHash("sha256").update(value).digest("hex");
 }
 
-export function letterroostClient({ letterroost, pat }: Config) {
+export function letterroostClient({ letterroost, pat }: Config, signal: () => AbortSignal) {
   async function read(path: string, limit: number) {
     const response = await fetch(letterroost + "/api/integration/messages/" + path, {
-      headers: { Authorization: "Bearer " + pat }, redirect: "error", signal: AbortSignal.timeout(15_000),
+      headers: { Authorization: "Bearer " + pat }, redirect: "error", signal: signal(),
     });
     if (response.status !== 200 || !response.body || Number(response.headers.get("content-length")) > limit) {
       await response.body?.cancel();

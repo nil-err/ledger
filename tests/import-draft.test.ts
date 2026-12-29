@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { computeRequestHash } from "../src/ledger/idempotency";
@@ -9,8 +10,9 @@ const chunks = ["first", "second"].map(source_row_key => [{
   source_row_key, occurred_on: "2026-01-01", direction: "neutral", amount_cents: 0, raw_status: "交易关闭",
 }]);
 
-async function setup(manifest: object[][] = chunks) {
+async function setup(manifest: object[][] = chunks, fileBacked = false) {
   const app = await createTestSeam({
+    fileBacked,
     envOverrides: { PUBLIC_ORIGIN: origin, BOOTSTRAP_SECRET: "synthetic-bootstrap-for-local-testing" },
   });
   function post(url: string, body: object, headers: Record<string, string> = {}) {
@@ -380,6 +382,64 @@ it("requires same-origin CSRF, exact manifest and complete original for Web uplo
   expect((await a.post(url + "/chunks", { chunk_index: 0, rows: chunks[0] }, a.web)).status).toBe(200);
   expect((await a.post(url + "/commit", {}, a.web)).status).toBe(409);
   expect((await a.post(url + "/chunks", { chunk_index: 1, rows: chunks[1] }, a.web)).status).toBe(200);
-  expect((await a.post(url + "/commit", {}, a.web)).status).toBe(200);
+  expect((await a.post(url + "/commit", { batch_size: 301 }, a.web)).status).toBe(400);
+  expect((await a.post(url + "/commit", { batch_size: 300 }, a.web)).status).toBe(200);
   expect((await put({})).status).toBe(409);
 });
+
+// LEDGER_COMMIT_BENCH=1 pnpm exec vitest run tests/import-draft.test.ts -t "Web commit benchmark"
+it.runIf(process.env.LEDGER_COMMIT_BENCH === "1")("Web commit benchmark with two file-backed batches", async () => {
+  const a = await setup(chunks, true);
+  const base = "/api/spaces/" + a.space_id + "/import-batches";
+  for (const [platform, count] of [["alipay", 3000], ["wechat", 2400]] as const) {
+    const rows = Array.from({ length: count }, (_, i) => {
+      const refund = i % 12 === 11;
+      const key = platform + (refund ? "R" : "") + i;
+      return {
+        source_row_key: key, external_trade_no: key, merchant_order_no: key, counterparty_name: "示例商户",
+        amount_cents: i % 12 >= 10 ? 500 : 100,
+        ...(refund ? { direction: "refund", occurred_on: "2026-06-10",
+          original_external_order_no: i % 120 === 11 ? "missing" : platform + (i - 1) }
+          : { direction: "expense", occurred_on: "2026-06-01",
+            ...(i % 12 === 10 ? { raw_status: i % 120 === 10 ? "退款" : "已支付" } : {}) }),
+      };
+    });
+    const parts = Array.from({ length: count / 50 }, (_, i) => rows.slice(i * 50, i * 50 + 50));
+    const original = rows.map(r => [r.source_row_key, r.direction, r.amount_cents].join(",")).join("\n");
+    const created = await a.post(base, {
+      ...a.meta, source_platform: platform, source_file_sha256: createHash("sha256").update(original).digest("hex"),
+      chunk_hashes: await Promise.all(parts.map(computeRequestHash)),
+    }, { ...a.web, "Idempotency-Key": "demo-" + platform });
+    expect(created.status).toBe(201);
+    const { id } = await created.json<{ id: string }>();
+    const url = base + "/" + id;
+    expect((await a.fetch(url + "/original", { method: "PUT", body: original, headers: {
+      ...a.web, Origin: origin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/octet-stream",
+    } })).status).toBe(204);
+    for (const [chunk_index, rows] of parts.entries()) {
+      expect((await a.post(url + "/chunks", { chunk_index, rows }, a.web)).status).toBe(200);
+    }
+    const start = performance.now();
+    for (let offset = 0; offset < count; offset += 250) {
+      const response = await a.post(url + "/commit", { batch_size: 250 }, a.web);
+      expect(await response.json()).toMatchObject({
+        status: offset + 250 >= count ? "committed" : "committing", processed_count: Math.min(offset + 250, count),
+      });
+    }
+    const elapsed = performance.now() - start;
+    console.log(platform, count, Math.round(elapsed), "ms");
+    expect(elapsed).toBeLessThan(15_000);
+    expect(a.db.get("SELECT needs_review_count, conflict_count FROM import_batches WHERE id = ?", id))
+      .toEqual({ needs_review_count: count - count * 9 / 120, conflict_count: 0 });
+    const matches = a.db.all(`SELECT r.external_refund_no, r.match_status, o.external_order_no
+      FROM refunds r LEFT JOIN order_items i ON i.id = COALESCE(r.order_item_id, r.candidate_order_item_id)
+      LEFT JOIN orders o ON o.id = i.order_id WHERE r.import_batch_id = ? ORDER BY r.rowid`, id);
+    expect(matches).toEqual(rows.flatMap((row, i) => {
+      if (row.direction !== "refund") return [];
+      const candidate = platform === "alipay" && i === 11;
+      const matched = i % 120 !== 11;
+      return [{ external_refund_no: row.external_trade_no, match_status: matched ? "matched" : candidate ? "candidate" : "unmatched",
+        external_order_no: matched || candidate ? platform + (i - 1) : null }];
+    }));
+  }
+}, 120_000);

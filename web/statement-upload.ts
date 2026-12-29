@@ -635,7 +635,7 @@ export async function uploadPanel(params: {
           el.value = snapshot.beneficiaries[personName] ?? "";
         }
         savedBanner.textContent = matched
-          ? `已自动套用「${matched.source_account_id}」映射方案（匹配 ${snapshot.matchedCount} 项），确认无误可直接预览。`
+          ? `当前映射为「${matched.source_account_id}」（匹配 ${snapshot.matchedCount} 项）。请核对来源账户，可在上方下拉框切换。`
           : "";
         invalidate();
       };

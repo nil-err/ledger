@@ -1,4 +1,4 @@
-import { readFileSync, lstatSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 
 export type Patterns = { month: string; opening: string; closing: string; debit?: string; credit?: string };
 export type Rule = {
@@ -71,12 +71,15 @@ export function loadConfig(env: NodeJS.ProcessEnv) {
   const { BRIDGE_RULES_PATH: path, LETTERROOST_PAT: pat, LETTERROOST_WEBHOOK_SECRET: secret,
     LEDGER_INGEST_TOKEN: token } = env;
   const port = Number(env.BRIDGE_PORT ?? 18424);
-  if (!path || !text(secret) || !pat || !/^mh_pat_[a-f0-9]{64}$/.test(pat) ||
-      !token || !/^ldg_pat_[\w-]{43}$/.test(token) || !Number.isInteger(port) || port < 1 || port > 65535)
+  const timeoutMs = Number(env.BRIDGE_TIMEOUT_MS ?? 25_000);
+  if (!path || !text(secret) || !pat || /\s/.test(pat) || !token || /\s/.test(token) ||
+      !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647 ||
+      !Number.isInteger(port) || port < 1 || port > 65535)
     throw Error("Invalid bridge configuration");
-  const stat = lstatSync(path);
-  if (!stat.isFile() || (stat.mode & 0o077)) throw Error("Unsafe rules file");
-  return { port, pat, secret, token, letterroost: base(env.LETTERROOST_BASE_URL), ledger: base(env.LEDGER_BASE_URL),
-    ...validateRules(JSON.parse(readFileSync(path, "utf8"))) };
+  const stat = statSync(path);
+  if (!stat.isFile() || (stat.mode & 0o007)) throw Error("Unsafe rules file");
+  const { allowed_account_ids, rules } = validateRules(JSON.parse(readFileSync(path, "utf8")));
+  return { port, timeoutMs, pat, secret, token, letterroost: base(env.LETTERROOST_BASE_URL), ledger: base(env.LEDGER_BASE_URL),
+    allowed_account_ids, rules };
 }
 export type Config = ReturnType<typeof loadConfig>;

@@ -1,3 +1,4 @@
+import { normalizeWalletAccounts } from "../src/mapping-keys";
 import { formatMoney, parseYuanToCents } from "./format";
 
 export type QuickTransferType =
@@ -272,13 +273,11 @@ export function pickLatestProfile(
 }
 
 export function extractWalletSavedMapping(profile: SavedImportMappingProfile): PersistedWalletMapping {
-  const m = profile.mapping;
+  const m = normalizeWalletAccounts(profile.mapping);
   const accounts =
     m.accounts && typeof m.accounts === "object" && !Array.isArray(m.accounts)
       ? (m.accounts as Record<string, string>)
-      : m.account_map && typeof m.account_map === "object" && !Array.isArray(m.account_map)
-        ? (m.account_map as Record<string, string>)
-        : undefined;
+      : undefined;
   const beneficiaries =
     m.beneficiaries && typeof m.beneficiaries === "object" && !Array.isArray(m.beneficiaries)
       ? (m.beneficiaries as Record<string, string>)
@@ -450,11 +449,11 @@ export function mergePersistedMapping(
   incoming: Record<string, unknown>,
   presentKeys?: MergePresentKeys,
 ): Record<string, unknown> {
-  if (!existing) return { ...incoming };
+  if (!existing) return incoming.kind === "wallet" ? normalizeWalletAccounts({ ...incoming }) : { ...incoming };
   const kind = incoming.kind ?? existing.kind;
   if (kind === "wallet") {
-    const prevAccounts = asStringMap(existing.accounts ?? existing.account_map);
-    const nextAccounts = asStringMap(incoming.accounts ?? incoming.account_map);
+    const prevAccounts = asStringMap(normalizeWalletAccounts(existing).accounts);
+    const nextAccounts = asStringMap(normalizeWalletAccounts(incoming).accounts);
     const prevBeneficiaries = asStringMap(existing.beneficiaries);
     const nextBeneficiaries = asStringMap(incoming.beneficiaries);
     const prevChannel = typeof existing.channel_account_id === "string" && existing.channel_account_id

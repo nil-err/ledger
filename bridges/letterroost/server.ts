@@ -38,23 +38,14 @@ async function readBody(req: IncomingMessage) {
   return Buffer.concat(parts);
 }
 
-// v2 uses account.{id,sensitivity}. Accept flattened deliveries too, but
-// neither representation may override a missing or conflicting clearance.
-type Account = { id?: unknown; sensitivity?: unknown };
-function allowed(event: { account?: Account; account_id?: unknown; sensitivity?: unknown }, ids: string[]) {
-  const nested = Object.hasOwn(event, "account");
-  const flat = Object.hasOwn(event, "account_id") || Object.hasOwn(event, "sensitivity");
-  const id = nested ? event.account?.id : event.account_id;
-  return identifier(id) && ids.includes(id) && (!nested || event.account?.sensitivity === "personal") &&
-    (!flat || (event.account_id === id && event.sensitivity === "personal")) ? id : undefined;
-}
-
-function route(rule: Rule, { event_type, account_id, message }: Envelope) {
-  if (rule.event_type !== event_type || (rule.account_id && rule.account_id !== account_id) ||
+function route(rule: Rule, { event_type, account, message }: Envelope) {
+  if (rule.event_type !== event_type || (rule.account_id && rule.account_id !== account.id) ||
       (rule.folder && !(message.folders ?? [message.folder]).some(f => f === rule.folder || (typeof f === "string" && f.startsWith(rule.folder + "/")))) ||
       (rule.from_contains && !message.from.toLowerCase().includes(rule.from_contains.toLowerCase())) ||
       (rule.subject_regex && !new RegExp(rule.subject_regex, "iu").test(message.subject))) return [];
   if (!rule.attachment_extensions) return [{ rule }];
+  if (!message.attachments && (message.has_attachments === true || (message.attachment_count ?? 0) > 0))
+    return [{ rule, missingDirectory: true }];
   const matches = (message.attachments ?? []).filter(a => {
     const extension = /\.([a-z]+)$/i.exec(a.filename)?.[1]?.toLowerCase();
     return extension && rule.attachment_extensions!.includes(extension);
@@ -64,8 +55,6 @@ function route(rule: Rule, { event_type, account_id, message }: Envelope) {
 }
 
 export function bridgeServer(config: Config) {
-  const mail = letterroostClient(config);
-  const ledger = ledgerClient(config);
   return createServer({ requestTimeout: 15_000 }, async (req, res) => {
     function reply(status: number, data: object) {
       res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store",
@@ -73,6 +62,14 @@ export function bridgeServer(config: Config) {
     }
     if (req.method === "GET" && req.url === "/health") return reply(200, { ok: true });
     if (req.method !== "POST" || req.url !== "/webhook/letterroost") return reply(404, { error: "not_found" });
+    const deadline = performance.now() + config.timeoutMs;
+    const signal = () => {
+      const remaining = Math.ceil(deadline - performance.now());
+      if (remaining <= 0) throw new DOMException("Delivery expired", "TimeoutError");
+      return AbortSignal.timeout(remaining);
+    };
+    const mail = letterroostClient(config, signal);
+    const ledger = ledgerClient(config, signal);
     let eventId: string | undefined;
     let stage = "envelope";
     try {
@@ -87,9 +84,14 @@ export function bridgeServer(config: Config) {
       } catch {
         return reply(400, { error: "invalid_json" });
       }
-      const account_id = allowed(raw ?? {}, config.allowed_account_ids);
-      if (!account_id) return reply(200, { skipped: "work_account_excluded" });
-      const event: Envelope = { ...raw, account_id, sensitivity: "personal" };
+      if (raw?.event_type === "webhook.test") return reply(200, { skipped: "webhook_test" });
+      if (raw?.account?.sensitivity === "work") return reply(200, { skipped: "work_account_excluded" });
+      const account_id = raw?.account?.id;
+      if (!identifier(account_id) || raw.account.sensitivity !== "personal" ||
+          Object.hasOwn(raw, "account_id") || Object.hasOwn(raw, "sensitivity"))
+        return reply(400, { error: "invalid_envelope" });
+      if (!config.allowed_account_ids.includes(account_id)) return reply(200, { skipped: "account_not_allowlisted" });
+      const event: Envelope = raw;
       const m = event.message;
       if (event.schema_version !== 2 || !identifier(event.event_id) || !identifier(m?.id) ||
           typeof m.from !== "string" || typeof m.subject !== "string" ||
@@ -99,7 +101,12 @@ export function bridgeServer(config: Config) {
             new Set(m.attachments.map(a => a.id)).size !== m.attachments.length)))
         return reply(400, { error: "invalid_envelope" });
       eventId = event.event_id;
-      const jobs: { rule: Rule; attachment?: Attachment }[] = config.rules.flatMap(r => route(r, event));
+      const jobs: { rule: Rule; attachment?: Attachment; missingDirectory?: boolean }[] = config.rules.flatMap(r => route(r, event));
+      if (jobs.some(job => job.missingDirectory)) {
+        const skipped = "metadata_only_attachments_unavailable";
+        console.warn(JSON.stringify({ event_id: eventId, stage: "route", category: skipped }));
+        return reply(200, { skipped });
+      }
       if (!jobs.length) return reply(200, { skipped: "no_rule_match" });
       if ((m.message_id != null && typeof m.message_id !== "string") || !Number.isFinite(Date.parse(m.date)))
         return reply(400, { error: "missing_message_identity" });
