@@ -48,7 +48,7 @@ export async function buildAssets(space: { id: string; base_currency: string }, 
   head.append(node("h2", "固定资产", "page-title"), add);
   const metrics = node("div", undefined, "metric-grid");
   const tools = node("div", undefined, "bar-header");
-  const count = node("strong");
+  const count = node("strong", undefined, "ds-num");
   tools.append(count, filter);
   const list = node("div", undefined, "asset-list");
   page.append(head, metrics, tools, list);
@@ -202,7 +202,7 @@ export async function buildAssets(space: { id: string; base_currency: string }, 
     summary.append(
       title,
       node("span", labels[a.status], "badge badge-asset"),
-      node("span", badge, a.warranty_status === "expiring" ? "badge badge-warn" : "badge"),
+      node("span", badge, a.warranty_status === "expiring" ? "badge badge-warn ds-num" : "badge ds-num"),
       node("span", a.daily_cost_cents === null ? "成本未知" : money(a.daily_cost_cents) + " / 天", "asset-daily"),
     );
     card.append(summary);
@@ -220,7 +220,7 @@ export async function buildAssets(space: { id: string; base_currency: string }, 
       const detail = node("dl", undefined, "asset-facts");
       function fact(label: string, value: string) {
         const item = node("div");
-        item.append(node("dt", label, "metric-label"), node("dd", value));
+        item.append(node("dt", label, "metric-label"), node("dd", value, "ds-num"));
         detail.append(item);
       }
       fact("购入日期", a.purchased_on);

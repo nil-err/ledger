@@ -111,7 +111,12 @@ export async function buildConsumables(
   const pending = node("details", undefined, "panel asset-row");
   const list = node("div", undefined, "stock-list");
   page.append(head, metrics, pending, list);
-  function submit(label: string, payload: () => Record<string, unknown>, form?: HTMLFormElement) {
+  function submit(
+    label: string,
+    payload: () => Record<string, unknown>,
+    form?: HTMLFormElement,
+    modalActions?: HTMLDivElement,
+  ) {
     const button = node("button", label, "primary");
     const key = idempotencyKeyForSubmission();
     const error = node("p", undefined, "modal-error");
@@ -143,25 +148,35 @@ export async function buildConsumables(
     }
     if (form) {
       form.onsubmit = run;
-      form.append(error, button);
+      if (modalActions) {
+        modalActions.append(button);
+        form.append(error, modalActions);
+      } else {
+        form.append(error, button);
+      }
     } else button.onclick = run;
     return button;
   }
   function modal(title: string) {
     const dialog = node("dialog", undefined, "modal-dialog");
     const form = node("form", undefined, "modal-form");
+    const actions = node("div", undefined, "modal-actions");
     const cancel = node("button", "取消");
     cancel.type = "button";
     cancel.onclick = () => dialog.close();
+    actions.append(cancel);
     form.append(node("h2", title));
-    dialog.append(form, cancel);
+    dialog.append(form);
     page.append(dialog);
     dialog.onclose = () => dialog.remove();
+    dialog.addEventListener("click", (event) => {
+      if (event.target === dialog) dialog.close();
+    });
     dialog.showModal();
-    return form;
+    return { form, actions };
   }
   add.onclick = () => {
-    const form = modal("新建消耗品");
+    const { form, actions } = modal("新建消耗品");
     const name = textInput("name");
     name.required = true;
     const stock = numberInput("unopened_stock", 0),
@@ -169,14 +184,14 @@ export async function buildConsumables(
     const unit = textInput("unit_label"),
       category = textInput("category"),
       notes = textInput("notes");
-    form.append(
-      field("名称", name),
+    const grid = node("div", undefined, "modal-grid");
+    grid.append(
       field("初始未开封库存", stock),
       field("单位", unit),
       field("低库存阈值", threshold),
       field("分类", category),
-      field("备注", notes),
     );
+    form.append(field("名称", name), grid, field("备注", notes));
     submit(
       "保存",
       () => ({
@@ -189,6 +204,7 @@ export async function buildConsumables(
         notes: notes.value || null,
       }),
       form,
+      actions,
     );
     name.focus();
   };
@@ -200,25 +216,34 @@ export async function buildConsumables(
       node(
         "span",
         "未开封 " + row.unopened_stock + " " + (row.unit_label ?? "件"),
-        row.low_stock ? "badge badge-warn" : "badge",
+        row.low_stock ? "badge badge-warn ds-num" : "badge ds-num",
       ),
     );
     item.append(title);
-    if (row.low_stock) item.append(node("strong", "低库存 · 待补货", "badge badge-warn"));
-    const facts = node("dl", undefined, "asset-facts");
-    const fact = (label: string, value: string) => {
+    if (row.low_stock) item.append(node("strong", "低库存 · 待补货", "badge badge-warn consumable-low-badge"));
+    const facts = node("dl", undefined, "asset-facts consumable-facts");
+    const fact = (label: string, value: string, valueClass = "ds-num") => {
       const box = node("div");
-      box.append(node("dt", label, "metric-label"), node("dd", value));
+      box.append(node("dt", label, "metric-label"), node("dd", value, valueClass));
       facts.append(box);
     };
     fact("开封日", row.opened_on ?? "暂无在用件");
     fact("平均周期", row.average_days === null ? "暂无历史周期" : row.average_days + " 天");
     const days = row.remaining_days;
+    const finishClass =
+      days === null
+        ? "ds-num"
+        : days < 0
+          ? "ds-num tone-loss"
+          : days <= 7
+            ? "ds-num tone-warn"
+            : "ds-num";
     fact(
       "预计用完日",
       days === null
         ? "—"
         : row.expected_finish_on + " · " + (days < 0 ? "已超 " + -days + " 天" : "剩 " + days + " 天"),
+      finishClass,
     );
     item.append(facts);
     const actions = node("div", undefined, "actions");
@@ -226,7 +251,7 @@ export async function buildConsumables(
     function adjust(calibrate: boolean) {
       const button = node("button", calibrate ? "校准库存" : "+ 补录未开封库存");
       button.onclick = () => {
-        const form = modal(row.name + " · " + button.textContent);
+        const { form, actions: modalActions } = modal(row.name + " · " + button.textContent);
         const quantity = numberInput(
           calibrate ? "unopened_stock" : "quantity",
           calibrate ? row.unopened_stock : 1,
@@ -240,6 +265,7 @@ export async function buildConsumables(
             [quantity.name]: quantity.valueAsNumber,
           }),
           form,
+          modalActions,
         );
         quantity.focus();
       };
@@ -256,12 +282,12 @@ export async function buildConsumables(
       if (!row.unopened_stock) item.append(node("small", "未开封库存为 0，补录后才能开封。", "muted"));
       if (row.needs_calibration) actions.append(adjust(true));
     } else actions.append(submit("恢复启用", () => command("restore")));
-    const details = node("details");
+    const details = node("details", undefined, "consumable-details");
     details.append(node("summary", "详情与历史日志"));
     const meta = [row.category, "低库存阈值 " + row.low_stock_threshold, row.notes]
       .filter(Boolean)
       .join(" · ");
-    details.append(node("p", meta, "muted"));
+    details.append(node("p", meta, "muted detail ds-num"));
     function addControls() {
       const controls = node("div", undefined, "actions");
       controls.append(submit("停用归档", () => command("archive")));
@@ -277,7 +303,7 @@ export async function buildConsumables(
       }
       details.insertBefore(controls, logs);
     }
-    const logs = node("div");
+    const logs = node("div", undefined, "consumable-logs");
     details.append(logs);
     let loading = false;
     details.ontoggle = async () => {
@@ -287,19 +313,34 @@ export async function buildConsumables(
       logs.replaceChildren();
       try {
         const result = await deps.api<Detail>(path, "POST", command("get"));
-        for (const l of result.logs)
-          logs.append(
-            node(
-              "p",
-              l.occurred_on +
-                " · " +
-                labels[l.event] +
-                (l.stock_delta ? " " + (l.stock_delta > 0 ? "+" : "") + l.stock_delta : ""),
-            ),
-          );
-        if (!result.logs.length) logs.append(node("p", "暂无日志", "muted"));
+        if (!result.logs.length) {
+          logs.append(node("p", "暂无日志", "muted detail"));
+        } else {
+          const ul = node("ul", undefined, "consumable-log-list");
+          for (const l of result.logs) {
+            const li = node("li", undefined, "consumable-log-row");
+            const main = node("span", undefined, "consumable-log-main");
+            main.append(
+              node("span", l.occurred_on, "consumable-log-date ds-num"),
+              node("span", labels[l.event], "consumable-log-event"),
+            );
+            li.append(main);
+            if (l.stock_delta) {
+              const deltaText = (l.stock_delta > 0 ? "+" : "") + l.stock_delta;
+              li.append(
+                node(
+                  "span",
+                  deltaText,
+                  "consumable-log-delta ds-num " + (l.stock_delta > 0 ? "tone-gain" : "tone-loss"),
+                ),
+              );
+            }
+            ul.append(li);
+          }
+          logs.append(ul);
+        }
       } catch {
-        logs.textContent = "读取失败，请重新展开。";
+        logs.append(node("p", "读取失败，请重新展开。", "tone-loss detail"));
       } finally {
         loading = false;
       }
@@ -310,13 +351,14 @@ export async function buildConsumables(
   function render() {
     metrics.replaceChildren();
     const s = data.summary;
-    for (const [label, count] of Object.entries({
-      在用件数: s.in_use,
-      "7 天内预计用完（含已超期）": s.due_soon,
-      低库存待补货: s.low_stock,
-      待认领采购: s.unclaimed,
-    })) {
-      const box = node("div", undefined, "panel metric-card");
+    const metricEntries: ReadonlyArray<readonly [string, number, boolean]> = [
+      ["在用件数", s.in_use, false],
+      ["7 天内预计用完（含已超期）", s.due_soon, s.due_soon > 0],
+      ["低库存待补货", s.low_stock, s.low_stock > 0],
+      ["待认领采购", s.unclaimed, s.unclaimed > 0],
+    ];
+    for (const [label, count, warn] of metricEntries) {
+      const box = node("div", undefined, warn ? "panel metric-card metric-warn" : "panel metric-card");
       box.append(node("span", label, "metric-label"), node("strong", String(count), "metric-value"));
       metrics.append(box);
     }

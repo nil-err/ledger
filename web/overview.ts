@@ -18,7 +18,7 @@ import { formatMoney, formatShare } from "./format";
 import { renderOnboardingCard } from "./onboarding";
 import type { OverviewQueryRoute } from "./router";
 import { node } from "./ui";
-import { selectHighSignalRowBadges } from "./ux-helpers";
+import { selectHighSignalRowBadges, shouldIgnoreShortcut } from "./ux-helpers";
 export { selectHighSignalRowBadges };
 
 export type AccountingType =
@@ -1100,6 +1100,8 @@ function renderReceipts(
   return panel;
 }
 
+let detachOverviewShortcuts: (() => void) | null = null;
+
 export async function buildOverviewPage(params: {
   selectedSpace: OverviewSpace;
   members: OverviewMember[];
@@ -1109,6 +1111,8 @@ export async function buildOverviewPage(params: {
   filters: OverviewFilterState;
   deps: OverviewUiDeps;
 }): Promise<HTMLElement> {
+  detachOverviewShortcuts?.();
+  detachOverviewShortcuts = null;
   const { selectedSpace, members, accounts, categoryTree, beneficiaries, filters, deps } = params;
   const container = node("div", undefined, "overview");
   const isHousehold = selectedSpace.kind === "household";
@@ -1194,6 +1198,7 @@ export async function buildOverviewPage(params: {
   searchInput.type = "search";
   searchInput.name = "search";
   searchInput.setAttribute("aria-label", "关键词搜索");
+  searchInput.title = "按 / 聚焦搜索";
   searchInput.value = filters.search;
 
   const reviewQuickBtn = node(
@@ -1511,6 +1516,44 @@ export async function buildOverviewPage(params: {
       }
     }
   }
+
+  const onOverviewKeydown = (event: KeyboardEvent) => {
+    if (!container.isConnected) {
+      cleanupShortcuts();
+      return;
+    }
+    const hasOpenDialog = Boolean(document.querySelector("dialog[open]"));
+    if (
+      shouldIgnoreShortcut(
+        {
+          defaultPrevented: event.defaultPrevented,
+          isComposing: event.isComposing,
+          metaKey: event.metaKey,
+          ctrlKey: event.ctrlKey,
+          altKey: event.altKey,
+          target: event.target instanceof Element ? event.target : null,
+        },
+        document.activeElement,
+        hasOpenDialog,
+      )
+    ) {
+      return;
+    }
+    if (event.key === "/" && !dashboardHost.hidden) {
+      event.preventDefault();
+      searchInput.focus();
+      searchInput.select();
+    } else if ((event.key === "n" || event.key === "N") && !event.shiftKey) {
+      event.preventDefault();
+      deps.onOpenQuickRecord("expense");
+    }
+  };
+  const cleanupShortcuts = () => {
+    document.removeEventListener("keydown", onOverviewKeydown);
+    if (detachOverviewShortcuts === cleanupShortcuts) detachOverviewShortcuts = null;
+  };
+  document.addEventListener("keydown", onOverviewKeydown);
+  detachOverviewShortcuts = cleanupShortcuts;
 
   await refreshData();
   return container;

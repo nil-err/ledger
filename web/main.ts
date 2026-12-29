@@ -33,6 +33,7 @@ import {
   type SettingsSection,
 } from "./router";
 import { buildSettingsPage, type SettingsMember, type SettingsSpace } from "./settings";
+import { createThemeSwitcher, initTheme } from "./theme";
 import { field, node, textInput } from "./ui";
 
 interface Me {
@@ -227,6 +228,7 @@ function passwordInput(creating = false) {
 
 function codeInput(required = true) {
   const input = textInput("code", "", "password");
+  input.className = "ds-num";
   input.autocomplete = "one-time-code";
   input.required = required;
   if (required) {
@@ -427,6 +429,7 @@ function renderHeaderChrome(view: Me, selected: SettingsSpace | undefined) {
   }
 
   rightControls.push(
+    createThemeSwitcher({ compact: true }),
     node("span", view.user.display_name, "user-name"),
     action("退出登录", async () => {
       await api("/api/web/logout", "POST");
@@ -741,7 +744,7 @@ async function reload(message?: string) {
       }
     } else {
       nav.replaceChildren();
-      account.replaceChildren();
+      account.replaceChildren(createThemeSwitcher({ compact: true }));
       content.replaceChildren(signIn(options));
     }
     if (seq === reloadSeq && message) inform(message);
@@ -751,6 +754,8 @@ async function reload(message?: string) {
     if (seq === reloadSeq) content.setAttribute("aria-busy", "false");
   }
 }
+
+initTheme();
 
 window.addEventListener("popstate", () => {
   route = parseRoute(location.pathname, location.search);
