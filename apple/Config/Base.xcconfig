@@ -1,0 +1,10 @@
+// Public open-source placeholder configuration for Ledger Apple targets.
+// Private release builds override PRODUCT_BUNDLE_IDENTIFIER and DEVELOPMENT_TEAM
+// via an untracked external xcconfig or xcodebuild flags.
+
+PRODUCT_BUNDLE_IDENTIFIER = org.example.ledger
+MARKETING_VERSION = 0.1.0
+CURRENT_PROJECT_VERSION = 1
+CODE_SIGNING_ALLOWED = NO
+CODE_SIGNING_REQUIRED = NO
+CODE_SIGN_IDENTITY =
