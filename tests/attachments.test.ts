@@ -226,7 +226,7 @@ describe("Single-step filesystem Attachments (FileObjectStore + direct upload + 
     spoofForm.set("file", new File([HTML_BYTES], "fake.png", { type: "image/png" }));
     const spoofRes = await app.send("POST", "/api/web/files", spoofForm, app.owner);
     expect(spoofRes.status).toBe(415);
-    expect(await spoofRes.json()).toEqual({ error: "invalid_file_content" });
+    expect(await spoofRes.json()).toEqual({ error: "invalid_file_content", code: "invalid_file_content" });
     expect(app.objects.listDigests()).toEqual([]);
   });
 
@@ -344,7 +344,7 @@ describe("Single-step filesystem Attachments (FileObjectStore + direct upload + 
       body: overForm,
     });
     expect(overRes.status).toBe(409);
-    expect(await overRes.json()).toEqual({ error: "space_storage_quota_exceeded" });
+    expect(await overRes.json()).toEqual({ error: "space_storage_quota_exceeded", code: "space_storage_quota_exceeded" });
     expect(app.objects.listDigests()).toEqual([file.sha256]);
 
     // Read-only PAT can list & download content

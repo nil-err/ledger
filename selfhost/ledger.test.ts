@@ -133,6 +133,8 @@ it("serves OAuth, MCP, WAL SQLite, filesystem attachments, and /health 503 acros
   expect(info.spaces).toMatchObject([{ kind: "personal" }]);
   expect((await bootstrap("admin")).status).toBe(409);
 
+  // PAT creation and admin invites sit behind the 10-minute Reauth window.
+  expect((await post("/api/auth/reauth", { password: "synthetic-password" }, headers)).status).toBe(200);
   const pat = await post("/api/tokens", { name: "example", scopes: ["ledger:read"] }, headers);
   const { token } = (await pat.json()) as { token: string };
   const rpc = { jsonrpc: "2.0", id: 1, method: "tools/list" };

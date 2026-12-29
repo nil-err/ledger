@@ -41,6 +41,8 @@ it("reconciles approved bank drafts and separately confirms monthly revisions", 
     const Cookie = start.headers.getSetCookie().find((value) => value.includes("ledger_session="))!.split(";")[0]!;
     const me = await request("/api/web/me", { headers: { ...headers, Cookie } });
     const session = { ...headers, Cookie, "X-CSRF-Token": ((await me.json()) as { csrf_token: string }).csrf_token };
+    // PAT creation is behind the 10-minute Reauth window.
+    expect((await request("/api/auth/reauth", { method: "POST", headers: session, body: JSON.stringify({ password: "synthetic-password" }) })).status).toBe(200);
 
     async function post(path: string, body: object, auth = session) {
       const response = await request(path, { method: "POST", headers: auth, body: JSON.stringify(body) });
@@ -448,6 +450,8 @@ it("supports foreign-currency (USD) bank CSV preview, chunk upload, and commit i
     const Cookie = start.headers.getSetCookie().find((v) => v.includes("ledger_session="))!.split(";")[0]!;
     const me = await request("/api/web/me", { headers: { ...headers, Cookie } });
     const session = { ...headers, Cookie, "X-CSRF-Token": ((await me.json()) as { csrf_token: string }).csrf_token };
+    // PAT creation is behind the 10-minute Reauth window.
+    expect((await request("/api/auth/reauth", { method: "POST", headers: session, body: JSON.stringify({ password: "synthetic-password-fx" }) })).status).toBe(200);
 
     async function post(path: string, body: object) {
       const response = await request(path, { method: "POST", headers: session, body: JSON.stringify(body) });

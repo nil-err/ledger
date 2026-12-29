@@ -36,6 +36,28 @@ export interface CreateTestSeamOptions {
   readonly applyMigrations?: boolean;
   readonly fileBacked?: boolean;
   readonly envOverrides?: Partial<LedgerEnv>;
+  /**
+   * After a successful password login / bootstrap / password change, perform a real
+   * `POST /api/auth/reauth` with the same password so legacy tests keep calling 10-minute
+   * Reauth-protected routes the way the Web UI does after its re-auth prompt. Set `false`
+   * to observe the raw `403 reauth_required` behaviour.
+   */
+  readonly autoReauth?: boolean;
+}
+
+const AUTO_REAUTH_FIELDS: Record<string, string> = {
+  "/api/auth/login": "password",
+  "/api/auth/bootstrap": "password",
+  "/api/web/password": "new_password",
+};
+
+async function passwordFrom(request: Request, field: string): Promise<string | undefined> {
+  try {
+    const body = (await request.clone().json()) as Record<string, unknown>;
+    return typeof body[field] === "string" ? (body[field] as string) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 const DEFAULT_TEST_ORIGIN = "https://ledger.example.com";
@@ -133,7 +155,40 @@ export async function createTestSeam(options: CreateTestSeamOptions = {}): Promi
         typeof input === "string"
           ? new Request(new URL(input, DEFAULT_TEST_ORIGIN).toString(), init)
           : input;
-      return (await app.fetch(request, testEnv)) as TestResponse;
+      const url = new URL(request.url);
+      const field = AUTO_REAUTH_FIELDS[url.pathname];
+      const password =
+        options.autoReauth !== false && request.method === "POST" && field
+          ? await passwordFrom(request, field)
+          : undefined;
+      const response = (await app.fetch(request, testEnv)) as TestResponse;
+      if (password && response.status === 200) {
+        const cookie = response.headers
+          .getSetCookie()
+          .map((value) => value.split(";")[0]!)
+          .find((value) => /ledger_session=[A-Za-z0-9_-]{43}$/.test(value));
+        if (cookie) {
+          const me = await app.fetch(new Request(new URL("/api/web/me", url), { headers: { Cookie: cookie } }), testEnv);
+          const csrf = me.ok ? ((await me.json()) as { csrf_token?: string }).csrf_token : undefined;
+          if (csrf) {
+            await app.fetch(
+              new Request(new URL("/api/auth/reauth", url), {
+                method: "POST",
+                headers: {
+                  Cookie: cookie,
+                  "X-CSRF-Token": csrf,
+                  Origin: url.origin,
+                  "Sec-Fetch-Site": "same-origin",
+                  "Content-Type": "application/json",
+                },
+                body: JSON.stringify({ password }),
+              }),
+              testEnv,
+            );
+          }
+        }
+      }
+      return response;
     },
   };
 }

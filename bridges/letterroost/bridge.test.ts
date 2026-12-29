@@ -278,12 +278,14 @@ it("stages immutable originals, mapped rows and evidence over HTTP with a space-
     expect(res.ok, path + " returned " + res.status).toBe(true);
     return res;
   }
-  const bootstrap = await web("auth/bootstrap", { username: "demo-owner", password: crypto.randomUUID(), invite_code: invite });
+  const password = crypto.randomUUID();
+  const bootstrap = await web("auth/bootstrap", { username: "demo-owner", password, invite_code: invite });
   headers.set("Cookie", bootstrap.headers.getSetCookie().find(v => v.includes("ledger_session="))!.split(";")[0]!);
   const me = await (await web("web/me")).json() as { csrf_token: string; spaces: { id: string }[] };
   const space = me.spaces[0]!.id;
   const base = "spaces/" + space;
   headers.set("X-CSRF-Token", me.csrf_token);
+  await web("auth/reauth", { password });
   const { token } = await (await web("tokens", { name: "demo", scopes: ["imports:ingest"], space_id: space }))
     .json() as { token: string };
   const { account } = await (await web(base + "/accounts", { name: "合成示例", account_kind: "funding_account",

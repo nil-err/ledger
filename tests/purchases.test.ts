@@ -115,7 +115,7 @@ async function readPurchase(response: Response, status = 201) {
 
 async function expectError(response: Response, status: number, error: string) {
   expect(response.status, await response.clone().text()).toBe(status);
-  expect(await response.json()).toEqual({ error });
+  expect(await response.json()).toEqual({ error, code: error });
 }
 
 function expectPurchaseCounts(db: LedgerDb, count: number) {

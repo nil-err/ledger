@@ -1,4 +1,4 @@
-import { AuthError, Identity } from "./identity";
+import { AuthError, Identity, MOBILE_TOKEN_PREFIX } from "./identity";
 import { authenticateOAuthAccess, oauthServer } from "./oauth-access";
 import {
   authenticatePat,
@@ -36,6 +36,10 @@ export async function authenticatePatRequest(
 
   if (!bearer.token) {
     throw new AuthError(401, "invalid_token");
+  }
+  // Native interactive tokens are never machine credentials: refuse instead of `invalid_token` retries.
+  if (bearer.token.startsWith(MOBILE_TOKEN_PREFIX)) {
+    throw new AuthError(403, "credential_not_allowed");
   }
 
   const pat = authenticatePat(c.env.DB, clock, bearer.token);

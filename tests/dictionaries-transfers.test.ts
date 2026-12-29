@@ -386,7 +386,7 @@ describe("T5 baseline schema and transfer invariants", () => {
       admin,
     );
     expect(thirdLevelApi.status).toBe(400);
-    expect(await thirdLevelApi.json()).toEqual({ error: "category_max_depth_exceeded" });
+    expect(await thirdLevelApi.json()).toEqual({ error: "category_max_depth_exceeded", code: "category_max_depth_exceeded" });
 
     // DB composite FK physically rejects 3rd-level category
     expect(() =>
@@ -408,7 +408,7 @@ describe("T5 baseline schema and transfer invariants", () => {
       admin,
     );
     expect(crossSpaceApi.status).toBe(400);
-    expect(await crossSpaceApi.json()).toEqual({ error: "invalid_category_parent" });
+    expect(await crossSpaceApi.json()).toEqual({ error: "invalid_category_parent", code: "invalid_category_parent" });
 
     // DB composite FK physically rejects cross-space parent_id
     expect(() =>
@@ -430,7 +430,7 @@ describe("T5 baseline schema and transfer invariants", () => {
       admin,
     );
     expect(dupRes.status).toBe(409);
-    expect(await dupRes.json()).toEqual({ error: "category_name_exists" });
+    expect(await dupRes.json()).toEqual({ error: "category_name_exists", code: "category_name_exists" });
 
     const existingMeal = personalCats.find((c) => c.parent_id === personalL1.id && c.name === "三餐")!;
     const upsertRes = await app.webRequest(
@@ -462,7 +462,7 @@ describe("T5 baseline schema and transfer invariants", () => {
       admin,
     );
     expect(delParentRes.status).toBe(409);
-    expect(await delParentRes.json()).toEqual({ error: "category_in_use" });
+    expect(await delParentRes.json()).toEqual({ error: "category_in_use", code: "category_in_use" });
 
     const archiveParentRes = await app.webRequest(
       `/api/spaces/${admin.personalId}/categories/${personalL1.id}`,
@@ -520,7 +520,7 @@ describe("T5 two-layer Accounts, archival integrity, Transfers, and command-leve
     ] as const) {
       const res = await app.webRequest(`${base}/accounts`, "POST", body, admin);
       expect(res.status, expectedError).toBe(400);
-      expect(await res.json(), expectedError).toEqual({ error: expectedError });
+      expect(await res.json(), expectedError).toEqual({ error: expectedError, code: expectedError });
     }
 
     // Create Payment Channel and two Funding Accounts (same name allowed across different account_kind)
@@ -642,7 +642,7 @@ describe("T5 two-layer Accounts, archival integrity, Transfers, and command-leve
     ] as const) {
       const res = await app.webRequest(`${base}/transfers`, "POST", body, admin);
       expect(res.status, expectedError).toBe(400);
-      expect(await res.json(), expectedError).toEqual({ error: expectedError });
+      expect(await res.json(), expectedError).toEqual({ error: expectedError, code: expectedError });
     }
 
     // DB composite FK also physically blocks inserting a Transfer pointing at a Payment Channel
@@ -680,7 +680,7 @@ describe("T5 two-layer Accounts, archival integrity, Transfers, and command-leve
 
     const delReferencedRes = await app.webRequest(`${base}/accounts/${wallet.id}`, "DELETE", undefined, admin);
     expect(delReferencedRes.status).toBe(409);
-    expect(await delReferencedRes.json()).toEqual({ error: "account_in_use" });
+    expect(await delReferencedRes.json()).toEqual({ error: "account_in_use", code: "account_in_use" });
 
     const archiveRes = await app.webRequest(
       `${base}/accounts/${wallet.id}`,
@@ -718,7 +718,7 @@ describe("T5 two-layer Accounts, archival integrity, Transfers, and command-leve
       admin,
     );
     expect(archivedTransferRes.status).toBe(409);
-    expect(await archivedTransferRes.json()).toEqual({ error: "account_archived" });
+    expect(await archivedTransferRes.json()).toEqual({ error: "account_archived", code: "account_archived" });
 
     // Unreferenced Payment Channel can be deleted cleanly
     const delUnusedRes = await app.webRequest(`${base}/accounts/${channel.id}`, "DELETE", undefined, admin);
@@ -829,12 +829,12 @@ describe("T5 two-layer Accounts, archival integrity, Transfers, and command-leve
       owner,
     );
     expect(conflictRes.status).toBe(409);
-    expect(await conflictRes.json()).toEqual({ error: "idempotency_conflict" });
+    expect(await conflictRes.json()).toEqual({ error: "idempotency_conflict", code: "idempotency_conflict" });
 
     // 4. Cross-actor isolation: Member B reusing Owner's idempotency_key in same Space -> 403
     const crossActorRes = await app.webRequest(`/api/spaces/${usSpaceId}/transfers`, "POST", fxBody, member);
     expect(crossActorRes.status).toBe(403);
-    expect(await crossActorRes.json()).toEqual({ error: "idempotency_forbidden" });
+    expect(await crossActorRes.json()).toEqual({ error: "idempotency_forbidden", code: "idempotency_forbidden" });
 
     // 5. Cross-credential-namespace isolation: Owner reusing 'web' key via 'pat' MCP -> 403
     const crossNsMcp = await app.mcpCall(ownerPat.token, "record_transfer", {
@@ -1158,7 +1158,7 @@ describe("T5 MCP tools, Web CSRF/PAT isolation, and Space write barrier", () => 
         }),
       );
       expect(res.status, `PAT ${method} ${path}`).toBe(403);
-      expect(await res.json()).toEqual({ error: "credential_not_allowed" });
+      expect(await res.json()).toEqual({ error: "credential_not_allowed", code: "credential_not_allowed" });
     }
 
     // All three CSRF conditions enforced on Web write routes
@@ -1177,7 +1177,7 @@ describe("T5 MCP tools, Web CSRF/PAT isolation, and Space write barrier", () => 
       ] as const) {
         const res = await app.webRequest(path, "POST", body, owner, headers);
         expect(res.status, path).toBe(403);
-        expect(await res.json()).toEqual({ error: expectedError });
+        expect(await res.json()).toEqual({ error: expectedError, code: expectedError });
       }
     }
 
@@ -1219,7 +1219,7 @@ describe("T5 MCP tools, Web CSRF/PAT isolation, and Space write barrier", () => 
       owner,
     );
     expect(raceTransferRes.status).toBe(403);
-    expect(await raceTransferRes.json()).toEqual({ error: "space_access_required" });
+    expect(await raceTransferRes.json()).toEqual({ error: "space_access_required", code: "space_access_required" });
 
     // Zero leaked transfers or idempotency_records
     expect(app.db.value<number>("SELECT count(*) AS count FROM transfers WHERE space_id = ?", "count", householdId)).toBe(0);

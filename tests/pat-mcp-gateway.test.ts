@@ -252,7 +252,7 @@ describe("T3 migration prefix and PAT lifecycle", () => {
     ] as const) {
       const res = await app.webRequest("/api/tokens", "POST", payload, admin);
       expect(res.status, expectedError).toBe(400);
-      expect(await res.json(), expectedError).toEqual({ error: expectedError });
+      expect(await res.json(), expectedError).toEqual({ error: expectedError, code: expectedError });
     }
 
     const pat = await app.createPat(admin, { name: "快捷指令", expires_in_days: 1 });
@@ -287,7 +287,7 @@ describe("T3 migration prefix and PAT lifecycle", () => {
       ] as const) {
         const res = await app.webRequest(path, method, body, admin, headers);
         expect(res.status, `${method} ${path}`).toBe(403);
-        expect(await res.json(), `${method} ${path}`).toEqual({ error });
+        expect(await res.json(), `${method} ${path}`).toEqual({ error, code: error });
       }
     }
 
@@ -317,7 +317,8 @@ describe("T3 migration prefix and PAT lifecycle", () => {
       `Bearer realm="ledger", resource_metadata="${RESOURCE_METADATA}", error="invalid_token"`,
     );
 
-    // Create long-lived PAT and verify immediate revocation
+    // Create long-lived PAT and verify immediate revocation (a day later: re-open the 10-minute Reauth window)
+    expect((await app.webRequest("/api/auth/reauth", "POST", { password: "synthetic-password" }, admin)).status).toBe(200);
     const livePat = await app.createPat(admin, { name: "可吊销令牌" });
     expect((await app.mcpRequest({ jsonrpc: "2.0", id: 4, method: "ping" }, { token: livePat.token })).status).toBe(
       200,
@@ -369,14 +370,14 @@ describe("T3 credential isolation matrix and MCP gateway security", () => {
         }),
       );
       expect(barePatRes.status, `PAT ${method} ${path}`).toBe(403);
-      expect(await barePatRes.json(), `PAT ${method} ${path}`).toEqual({ error: "credential_not_allowed" });
+      expect(await barePatRes.json(), `PAT ${method} ${path}`).toEqual({ error: "credential_not_allowed", code: "credential_not_allowed" });
 
       // Even when accompanied by valid session cookie + CSRF headers, Bearer header is rejected on Web routes
       const mixedRes = await app.webRequest(path, method, body, admin, {
         Authorization: `Bearer ${pat.token}`,
       });
       expect(mixedRes.status, `Mixed ${method} ${path}`).toBe(403);
-      expect(await mixedRes.json(), `Mixed ${method} ${path}`).toEqual({ error: "credential_not_allowed" });
+      expect(await mixedRes.json(), `Mixed ${method} ${path}`).toEqual({ error: "credential_not_allowed", code: "credential_not_allowed" });
     }
 
     // Web Session cookie alone cannot authenticate /mcp

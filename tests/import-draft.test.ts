@@ -189,6 +189,8 @@ async function daySetup(manifest: object[][] = chunks) {
   expect((await a.fetch(day)).status).toBe(404);
   a.env.RECONCILIATION_DAY_ENABLED = "true";
   const issue = async () => {
+    // Day grants are Reauth-protected; re-open the 10-minute window (the clock may have advanced).
+    expect((await a.post("/api/auth/reauth", { password: "synthetic-password" }, a.web)).status).toBe(200);
     const res = await a.post(grants, body, a.web);
     expect(res.status).toBe(201);
     const { id, token } = await res.json<{ id: string; token: string }>();

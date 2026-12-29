@@ -137,7 +137,7 @@ describe("Lightweight personal Reimbursement closed loop (Route B)", () => {
       items: [{ order_item_id: itemA, claimed_base_cents: 1_000 }],
     }, app.owner);
     expect(dupClaim.status).toBe(409);
-    expect(await dupClaim.json()).toEqual({ error: "order_item_already_claimed" });
+    expect(await dupClaim.json()).toEqual({ error: "order_item_already_claimed", code: "order_item_already_claimed" });
 
     // 3. Submit locks items and freezes Order Item allocations
     const submitted = await app.send("POST", `${app.personal}/reimbursements/${draft.id}/submit`, {}, app.owner);

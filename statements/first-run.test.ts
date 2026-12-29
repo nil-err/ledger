@@ -52,6 +52,8 @@ it("首次安装、合成账单导入、月核和离线恢复（纯 Node+SQLite 
     const Cookie = start.headers.getSetCookie().find((value) => value.includes("ledger_session="))!.split(";")[0]!;
     const me = await request("/api/web/me", { headers: { ...headers, Cookie } });
     const session = { ...headers, Cookie, "X-CSRF-Token": ((await me.json()) as { csrf_token: string }).csrf_token };
+    // PAT creation is behind the 10-minute Reauth window.
+    expect((await request("/api/auth/reauth", { method: "POST", headers: session, body: JSON.stringify({ password: "synthetic-password" }) })).status).toBe(200);
     const token = await request("/api/tokens", { method: "POST", headers: session, body: JSON.stringify({ name: "demo" }) });
     const pat = ((await token.json()) as { token: string }).token;
     const space = db.value<string>("SELECT default_space_id FROM users", "default_space_id")!;

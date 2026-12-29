@@ -302,7 +302,7 @@ export class PersonalAccessTokens {
     const nowIso = this.clock.nowIso();
 
     this.db.tx(() => {
-      assertLiveWebSession(this.db, this.clock, this.session.id, this.userId);
+      assertLiveWebSession(this.db, this.clock, this.session.id, this.userId, { kind: "web" });
       if (boundSpaceId !== null) {
         assertSpaceWrite(
           this.db,
@@ -363,7 +363,7 @@ export class PersonalAccessTokens {
 
     const nowIso = this.clock.nowIso();
     this.db.tx(() => {
-      assertLiveWebSession(this.db, this.clock, this.session.id, this.userId);
+      assertLiveWebSession(this.db, this.clock, this.session.id, this.userId, { kind: "web" });
       const updated = this.db.run(
         "UPDATE personal_access_tokens SET revoked_at = coalesce(revoked_at, ?) WHERE id = ? AND user_id = ?",
         nowIso,

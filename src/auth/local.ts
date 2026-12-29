@@ -10,7 +10,15 @@ import {
   secretsMatchSync,
   TOKEN_PATTERN,
 } from "./crypto";
-import { assertLiveWebSession, AuthError, Identity, type WebSession } from "./identity";
+import {
+  assertLiveWebSession,
+  AuthError,
+  Identity,
+  summarizeUserAgent,
+  type IssuedMobileSession,
+  type SessionPlatform,
+  type WebSession,
+} from "./identity";
 
 interface Credentials {
   username: string;
@@ -26,7 +34,81 @@ interface Credentials {
 }
 type Body = Record<string, unknown>;
 const invalid = () => new AuthError(401, "invalid_credentials");
+const totpRequired = () => new AuthError(401, "totp_required", { totp_required: true });
+const totpInvalid = () => new AuthError(401, "totp_invalid", { totp_required: true });
 const encoder = new TextEncoder();
+
+/** Number of one-time recovery codes generated per TOTP enrollment / reset. */
+export const RECOVERY_CODE_COUNT = 8;
+const RECOVERY_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"; // Crockford Base32, 5 bits per char
+const RECOVERY_CODE_RE = /^[0-9A-HJKMNP-TV-Z]{12}$/;
+
+/** `XXXX-XXXX-XXXX` (60 bits of CSPRNG entropy). */
+function generateRecoveryCode(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(12));
+  const chars = [...bytes].map((byte) => RECOVERY_ALPHABET[byte & 31]!).join("");
+  return `${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}`;
+}
+
+function normalizeRecoveryCode(code: string): string | null {
+  const normalized = code
+    .toUpperCase()
+    .replace(/[\s-]/g, "")
+    .replace(/O/g, "0")
+    .replace(/[IL]/g, "1");
+  return RECOVERY_CODE_RE.test(normalized) ? normalized : null;
+}
+
+/** Per-user domain-separated SHA-256; plaintext codes are never stored. */
+function recoveryCodeHash(userId: string, normalized: string): string {
+  return hashTokenSync(`ledger:totp-recovery:v1:${userId}:${normalized}`);
+}
+
+type SecondFactor =
+  | { kind: "none" }
+  | { kind: "step"; step: number }
+  | { kind: "legacy_recovery" }
+  | { kind: "recovery"; hash: string };
+
+export interface FactorOutcome {
+  recoveryCodeUsed: boolean;
+  totpDisabledByRecovery: boolean;
+}
+
+export interface LoginResult extends FactorOutcome {
+  token: string;
+  userId: string;
+}
+
+export interface MobileLoginResult extends FactorOutcome {
+  session: IssuedMobileSession;
+  userId: string;
+}
+
+const MOBILE_LOGIN_KEYS = new Set(["username", "password", "code", "totp_code", "recovery_code", "platform", "device_label"]);
+
+function parsePlatform(value: unknown): Exclude<SessionPlatform, "web"> {
+  if (value !== "ios" && value !== "macos") throw new AuthError(400, "invalid_platform");
+  return value;
+}
+
+function parseDeviceLabel(value: unknown, platform: Exclude<SessionPlatform, "web">): string {
+  if (value === undefined || value === null) return platform === "ios" ? "iOS App" : "macOS App";
+  if (typeof value !== "string") throw new AuthError(400, "invalid_device_label");
+  const label = value.trim();
+  // eslint-disable-next-line no-control-regex
+  if (label.length === 0 || label.length > 120 || /[\u0000-\u001f\u007f]/.test(label)) {
+    throw new AuthError(400, "invalid_device_label");
+  }
+  return label;
+}
+
+function factorInput(value: unknown): string | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value !== "string") return "\u0000invalid";
+  const trimmed = value.trim();
+  return trimmed === "" ? undefined : trimmed;
+}
 
 export function bootstrapInviteCode(config: Pick<LedgerEnv, "BOOTSTRAP_INVITE_CODE" | "BOOTSTRAP_SECRET">) {
   return config.BOOTSTRAP_INVITE_CODE || config.BOOTSTRAP_SECRET;
@@ -58,8 +140,14 @@ async function encryptionKey(env: LedgerEnv) {
   return crypto.subtle.importKey("raw", key, "AES-GCM", false, ["encrypt", "decrypt"]);
 }
 
-async function checkCode(env: LedgerEnv, row: Credentials, code: unknown, now: number) {
-  if (typeof code !== "string" || !/^\d{6}$/.test(code) || !row.encrypted_seed) throw invalid();
+async function checkCode(
+  env: LedgerEnv,
+  row: Credentials,
+  code: unknown,
+  now: number,
+  failure: () => AuthError = invalid,
+) {
+  if (typeof code !== "string" || !/^\d{6}$/.test(code) || !row.encrypted_seed) throw failure();
   const packed = decodeBase64Url(row.encrypted_seed);
   const seed = await crypto.subtle.decrypt(
     { name: "AES-GCM", iv: packed.slice(0, 12), additionalData: encoder.encode(row.user_id) },
@@ -74,11 +162,11 @@ async function checkCode(env: LedgerEnv, row: Credentials, code: unknown, now: n
     const mac = new DataView(await crypto.subtle.sign("HMAC", key, counter.buffer));
     const value = (mac.getUint32(mac.getUint8(19) & 15) & 0x7fffffff) % 1000000;
     if (secretsMatchSync(String(value).padStart(6, "0"), code)) {
-      if (row.last_step !== null && row.last_step >= step) throw invalid();
+      if (row.last_step !== null && row.last_step >= step) throw failure();
       return step;
     }
   }
-  throw invalid();
+  throw failure();
 }
 
 export class LocalAuth {
@@ -129,10 +217,118 @@ export class LocalAuth {
        WHERE user_id = ?`,
       userId,
     );
-    this.db.run("UPDATE web_sessions SET revoked_at = ? WHERE user_id = ?", this.clock.nowIso(), userId);
+    this.db.run("DELETE FROM totp_recovery_codes WHERE user_id = ?", userId);
+    this.db.run(
+      "UPDATE web_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+      this.clock.nowIso(),
+      userId,
+    );
   }
 
-  async login(body: Body, bootstrap: boolean, previous: string | undefined): Promise<string> {
+  remainingRecoveryCodes(userId: string): number {
+    return (
+      this.db.value<number>(
+        "SELECT count(*) AS n FROM totp_recovery_codes WHERE user_id = ? AND used_at IS NULL",
+        "n",
+        userId,
+      ) ?? 0
+    );
+  }
+
+  totpEnabled(userId: string): boolean {
+    return Boolean(this.db.get("SELECT 1 FROM local_credentials WHERE user_id = ? AND last_step IS NOT NULL", userId));
+  }
+
+  /** Replaces every recovery code (multi + legacy single) with a fresh set; returns plaintext once. */
+  private regenerateRecoveryCodesInTx(userId: string): string[] {
+    const nowIso = this.clock.nowIso();
+    this.db.run("DELETE FROM totp_recovery_codes WHERE user_id = ?", userId);
+    this.db.run("UPDATE local_credentials SET recovery_hash = NULL WHERE user_id = ?", userId);
+    const codes: string[] = [];
+    while (codes.length < RECOVERY_CODE_COUNT) {
+      const code = generateRecoveryCode();
+      if (codes.includes(code)) continue;
+      this.db.run(
+        "INSERT INTO totp_recovery_codes (id, user_id, code_hash, created_at) VALUES (?, ?, ?, ?)",
+        crypto.randomUUID(),
+        userId,
+        recoveryCodeHash(userId, normalizeRecoveryCode(code)!),
+        nowIso,
+      );
+      codes.push(code);
+    }
+    return codes;
+  }
+
+  /**
+   * Zero-enumeration second factor resolution; only ever called after the password matched.
+   * Accepts `totp_code`, `recovery_code` or the legacy single `code` field.
+   */
+  private async secondFactor(row: Credentials, body: Body): Promise<SecondFactor> {
+    const totp = factorInput(body.totp_code);
+    const recovery = factorInput(body.recovery_code);
+    const legacy = factorInput(body.code);
+    if (row.last_step === null) {
+      if (totp || recovery || legacy) throw invalid();
+      return { kind: "none" };
+    }
+    if (!totp && !recovery && !legacy) throw totpRequired();
+    if (totp && recovery) throw new AuthError(400, "invalid_arguments");
+    const recoveryCandidate = recovery ?? (!totp && legacy && !/^\d{6}$/.test(legacy) ? legacy : undefined);
+    if (recoveryCandidate !== undefined) {
+      if (
+        TOKEN_PATTERN.test(recoveryCandidate) &&
+        row.recovery_hash &&
+        secretsMatchSync(hashTokenSync(recoveryCandidate), row.recovery_hash)
+      ) {
+        return { kind: "legacy_recovery" };
+      }
+      const normalized = normalizeRecoveryCode(recoveryCandidate);
+      if (normalized) {
+        const hash = recoveryCodeHash(row.user_id, normalized);
+        if (this.db.get("SELECT 1 FROM totp_recovery_codes WHERE user_id = ? AND code_hash = ? AND used_at IS NULL", row.user_id, hash)) {
+          return { kind: "recovery", hash };
+        }
+      }
+      throw totpInvalid();
+    }
+    const step = await checkCode(this.env, row, totp ?? legacy, this.clock.nowMs(), totpInvalid);
+    return { kind: "step", step };
+  }
+
+  /** Atomically consumes the verified factor (monotonic `last_step` or single recovery code). */
+  private applyFactorInTx(row: Credentials, factor: SecondFactor): FactorOutcome {
+    this.assertRevision(row);
+    if (factor.kind === "legacy_recovery") {
+      this.disableTotpInTx(row.user_id);
+      return { recoveryCodeUsed: true, totpDisabledByRecovery: true };
+    }
+    if (factor.kind === "recovery") {
+      const used = this.db.run(
+        "UPDATE totp_recovery_codes SET used_at = ? WHERE user_id = ? AND code_hash = ? AND used_at IS NULL",
+        this.clock.nowIso(),
+        row.user_id,
+        factor.hash,
+      );
+      if (used.changes !== 1) throw totpInvalid();
+      return { recoveryCodeUsed: true, totpDisabledByRecovery: false };
+    }
+    if (factor.kind === "step") {
+      this.db.run(
+        "UPDATE local_credentials SET last_step = ?, revision = revision + 1 WHERE user_id = ?",
+        factor.step,
+        row.user_id,
+      );
+    }
+    return { recoveryCodeUsed: false, totpDisabledByRecovery: false };
+  }
+
+  async login(
+    body: Body,
+    bootstrap: boolean,
+    previous: string | undefined,
+    meta: { userAgent?: string | undefined } = {},
+  ): Promise<LoginResult> {
     const auth = new Identity(this.db, this.clock);
     const initialized = auth.initialized();
     if (bootstrap) {
@@ -155,33 +351,28 @@ export class LocalAuth {
       throw new AuthError(400, "invalid_invite_code");
     }
 
+    // 1. throttle -> 2. constant-time KDF (dummy salt for unknown users) -> 3. invalid_credentials
     this.throttle(name);
 
     const row = this.db.get<Credentials>("SELECT * FROM local_credentials WHERE username = ?", name);
     const salt = row?.salt ?? randomToken();
     const hash = await derive(body.password, salt);
 
-    let totpMode: { kind: "none" } | { kind: "disable" } | { kind: "step"; step: number } = { kind: "none" };
+    // 4. second factor strictly after the password matched (totp_required / totp_invalid)
+    let factor: SecondFactor = { kind: "none" };
     if (row) {
       if (bootstrap) throw new AuthError(409, "bootstrap_closed");
       if (!secretsMatchSync(row.password_hash, hash)) throw invalid();
-      if (row.last_step !== null) {
-        if (typeof body.code === "string" && TOKEN_PATTERN.test(body.code) && row.recovery_hash &&
-            secretsMatchSync(hashTokenSync(body.code), row.recovery_hash)) {
-          totpMode = { kind: "disable" };
-        } else {
-          const step = await checkCode(this.env, row, body.code, this.clock.nowMs());
-          totpMode = { kind: "step", step };
-        }
-      } else if (body.code) {
-        throw invalid();
-      }
+      factor = await this.secondFactor(row, body);
     } else if (!bootstrap && !invite) {
       throw invalid();
     }
 
-    return this.db.tx(() => {
-      const token = auth.completeLoginInTx({
+    // 5. consume factor and issue the session in one BEGIN IMMEDIATE transaction
+    let outcome: FactorOutcome = { recoveryCodeUsed: false, totpDisabledByRecovery: false };
+    let userId = row?.user_id ?? "";
+    const token = this.db.tx(() => {
+      const issued = auth.completeLoginInTx({
         username: name,
         existingUserId: row?.user_id ?? null,
         salt,
@@ -189,22 +380,70 @@ export class LocalAuth {
         bootstrap,
         inviteHash: invite ? hashTokenSync(invite) : null,
         previousToken: previous,
+        deviceLabel: summarizeUserAgent(meta.userAgent),
         beforeSession: () => {
           if (!row) return;
-          this.assertRevision(row);
-          if (totpMode.kind === "disable") {
-            this.disableTotpInTx(row.user_id);
-          } else if (totpMode.kind === "step") {
-            this.db.run(
-              "UPDATE local_credentials SET last_step = ?, revision = revision + 1 WHERE user_id = ?",
-              totpMode.step,
-              row.user_id,
-            );
-          }
+          outcome = this.applyFactorInTx(row, factor);
         },
       });
       this.resetThrottleOnSuccessInTx(name);
-      return token;
+      if (!userId) {
+        userId = this.db.value<string>("SELECT user_id FROM local_credentials WHERE username = ?", "user_id", name) ?? "";
+      }
+      return issued;
+    });
+    return { token, userId, ...outcome };
+  }
+
+  /**
+   * Native Apple direct login (`ldg_app_`). Same zero-enumeration order and throttle as Web login,
+   * never accepts bootstrap / invite codes and never issues Cookies.
+   */
+  async mobileLogin(body: Body): Promise<MobileLoginResult> {
+    if (Object.keys(body).some((key) => !MOBILE_LOGIN_KEYS.has(key))) {
+      throw new AuthError(400, "invalid_arguments");
+    }
+    const auth = new Identity(this.db, this.clock);
+    if (!auth.initialized()) throw new AuthError(403, "bootstrap_required");
+    if (typeof body.username !== "string" || !/^[a-zA-Z0-9._-]{3,64}$/.test(body.username)) {
+      throw new AuthError(400, "invalid_username");
+    }
+    const platform = parsePlatform(body.platform);
+    const deviceLabel = parseDeviceLabel(body.device_label, platform);
+    const name = body.username.toLowerCase();
+
+    this.throttle(name);
+    const row = this.db.get<Credentials>("SELECT * FROM local_credentials WHERE username = ?", name);
+    const hash = await derive(body.password, row?.salt ?? randomToken());
+    if (!row || !secretsMatchSync(row.password_hash, hash)) throw invalid();
+    const factor = await this.secondFactor(row, body);
+
+    return this.db.tx(() => {
+      const outcome = this.applyFactorInTx(row, factor);
+      const session = auth.issueMobileSessionInTx(row.user_id, { platform, deviceLabel });
+      this.resetThrottleOnSuccessInTx(name);
+      return { session, userId: row.user_id, ...outcome };
+    });
+  }
+
+  /**
+   * `POST /api/auth/reauth`: verifies the current password (shared throttle + constant-time KDF)
+   * and opens the 10-minute window on the caller's own session.
+   */
+  async reauth(session: WebSession, body: Body): Promise<{ reauthExpiresAt: string }> {
+    if (Object.keys(body).some((key) => key !== "password")) {
+      throw new AuthError(400, "invalid_arguments");
+    }
+    const row = this.db.get<Credentials>("SELECT * FROM local_credentials WHERE user_id = ?", session.user.id);
+    if (!row) throw invalid();
+    this.throttle(row.username);
+    const hash = await derive(body.password, row.salt);
+    if (!secretsMatchSync(hash, row.password_hash)) throw invalid();
+    const identity = new Identity(this.db, this.clock);
+    return this.db.tx(() => {
+      const expires = identity.markReauthenticatedInTx(session);
+      this.resetThrottleOnSuccessInTx(row.username);
+      return { reauthExpiresAt: expires };
     });
   }
 
@@ -269,7 +508,7 @@ export class LocalAuth {
       }
 
       identity.revokeAllTokensInTx(id, "password_changed");
-      const issued = identity.issueSessionInTx(id);
+      const issued = identity.issueSessionInTx(id, undefined, session.deviceLabel ?? undefined);
       this.resetThrottleOnSuccessInTx(row.username);
       return issued;
     });
@@ -281,8 +520,28 @@ export class LocalAuth {
     if (!row) throw invalid();
 
     this.throttle(row.username);
-    if (action !== "confirm" && !secretsMatchSync(await derive(body.password, row.salt), row.password_hash)) {
+    if (action !== "confirm" && action !== "recovery-codes" &&
+        !secretsMatchSync(await derive(body.password, row.salt), row.password_hash)) {
       throw invalid();
+    }
+
+    if (action === "recovery-codes") {
+      if (row.last_step === null) throw new AuthError(409, "totp_not_enabled");
+      const totp = factorInput(body.totp_code) ?? factorInput(body.code);
+      const step = await checkCode(this.env, row, totp, this.clock.nowMs(), totpInvalid);
+      const codes = this.db.tx(() => {
+        assertLiveWebSession(this.db, this.clock, session.id, id, { failure: invalid() });
+        this.assertRevision(row);
+        this.db.run(
+          "UPDATE local_credentials SET last_step = ?, revision = revision + 1 WHERE user_id = ?",
+          step,
+          id,
+        );
+        const generated = this.regenerateRecoveryCodesInTx(id);
+        this.resetThrottleOnSuccessInTx(row.username);
+        return generated;
+      });
+      return { payload: { recovery_codes: codes, remaining_recovery_codes: codes.length } };
     }
 
     if (action === "start" && row.last_step === null) {
@@ -331,11 +590,21 @@ export class LocalAuth {
           step,
           id,
         );
-        this.db.run("UPDATE web_sessions SET revoked_at = ? WHERE user_id = ?", this.clock.nowIso(), id);
+        this.db.run(
+          "UPDATE web_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+          this.clock.nowIso(),
+          id,
+        );
+        const recoveryCodes = this.regenerateRecoveryCodesInTx(id);
+        // Keep the legacy single recovery code from `start` valid for older Web builds.
+        this.db.run("UPDATE local_credentials SET recovery_hash = ? WHERE user_id = ?", row.recovery_hash, id);
         this.resetThrottleOnSuccessInTx(row.username);
-        return identity.issueSessionInTx(id).token;
+        return { token: identity.issueSessionInTx(id, undefined, session.deviceLabel ?? undefined).token, recoveryCodes };
       });
-      return { payload: { ok: true }, token };
+      return {
+        payload: { ok: true, recovery_codes: token.recoveryCodes, remaining_recovery_codes: token.recoveryCodes.length },
+        token: token.token,
+      };
     }
 
     if (action === "disable" && row.last_step !== null) {

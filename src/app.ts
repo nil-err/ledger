@@ -1,4 +1,5 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
+import type { ContentfulStatusCode } from "hono/utils/http-status";
 import type { AppDeps } from "./env";
 import { ImportRollbackConflict } from "./ledger/import-batches";
 import { AuthError } from "./auth/identity";
@@ -37,6 +38,70 @@ function isReservedApiPath(pathname: string): boolean {
     return true;
   }
   return RESERVED_NON_ASSET_PREFIXES.some((prefix) => pathname.startsWith(prefix));
+}
+
+function isProtocolPath(pathname: string): boolean {
+  return (
+    pathname === "/mcp" ||
+    pathname.startsWith("/mcp/") ||
+    pathname.startsWith("/oauth/") ||
+    pathname.startsWith("/.well-known/")
+  );
+}
+
+/** True only when `Accept` explicitly lists `application/problem+json` with a non-zero q-value. */
+export function acceptsProblemJson(accept: string | undefined): boolean {
+  if (!accept) return false;
+  return accept.split(",").some((part) => {
+    const [type, ...params] = part.split(";").map((piece) => piece.trim().toLowerCase());
+    if (type !== "application/problem+json") return false;
+    const q = params.find((param) => param.startsWith("q="));
+    return q === undefined || Number(q.slice(2)) > 0;
+  });
+}
+
+const PROBLEM_TITLES: Record<number, string> = {
+  400: "Bad Request",
+  401: "Unauthorized",
+  403: "Forbidden",
+  404: "Not Found",
+  409: "Conflict",
+  410: "Gone",
+  412: "Precondition Failed",
+  413: "Content Too Large",
+  415: "Unsupported Media Type",
+  422: "Unprocessable Content",
+  429: "Too Many Requests",
+  500: "Internal Server Error",
+  502: "Bad Gateway",
+  503: "Service Unavailable",
+  504: "Gateway Timeout",
+};
+
+/**
+ * RFC 9457 Problem Details. `type` is a stable URN per machine code; `detail` is a sanitized hint;
+ * `code` / `error` keep the legacy machine-readable value for unified client parsers.
+ */
+function problemResponse(
+  c: Context<WebEnv>,
+  status: number,
+  code: string,
+  details?: Record<string, unknown>,
+): Response {
+  const body = {
+    type: `urn:ledger:problem:${code}`,
+    title: PROBLEM_TITLES[status] ?? "Error",
+    status,
+    detail: code.replace(/_/g, " "),
+    code,
+    error: code,
+    request_id: crypto.randomUUID(),
+    ...(details ? { details } : {}),
+  };
+  c.header("Content-Type", "application/problem+json");
+  c.header("Cache-Control", "no-store");
+  c.header("Vary", "Accept");
+  return c.body(JSON.stringify(body), status as ContentfulStatusCode);
 }
 
 export function createApp(partialDeps: Partial<AppDeps> = {}): Hono<WebEnv> {
@@ -91,11 +156,22 @@ export function createApp(partialDeps: Partial<AppDeps> = {}): Hono<WebEnv> {
   });
 
   app.onError((error, c) => {
+    const pathname = new URL(c.req.url).pathname;
+    // OAuth 2.1 (RFC 6749 error JSON) and MCP keep their own wire protocols, never wrapped.
+    const protocolPath = isProtocolPath(pathname);
+    const problem = !protocolPath && acceptsProblemJson(c.req.header("Accept"));
+    if (!protocolPath) c.header("Vary", "Accept", { append: true });
     if (error instanceof ImportRollbackConflict) {
-      return c.json({ error: error.code, conflicts: error.conflicts }, 409);
+      if (problem) return problemResponse(c, 409, error.code, { conflicts: error.conflicts });
+      return c.json({ error: error.code, code: error.code, conflicts: error.conflicts }, 409);
     }
     if (error instanceof AuthError) {
-      return c.json({ error: error.code }, error.status);
+      if (protocolPath) return c.json({ error: error.code }, error.status);
+      if (problem) return problemResponse(c, error.status, error.code, error.details);
+      return c.json(
+        { error: error.code, code: error.code, ...(error.details ? { details: error.details } : {}) },
+        error.status,
+      );
     }
     const err = error instanceof Error ? error : new Error(String(error));
     const stackLine = err.stack?.split("\n").slice(0, 3).join(" | ") ?? err.message;
@@ -110,7 +186,8 @@ export function createApp(partialDeps: Partial<AppDeps> = {}): Hono<WebEnv> {
         stack_summary: stackLine,
       }),
     );
-    return c.json({ error: "internal_error" }, 500);
+    if (problem) return problemResponse(c, 500, "internal_error");
+    return c.json({ error: "internal_error", ...(protocolPath ? {} : { code: "internal_error" }) }, 500);
   });
 
   registerIdentityRoutes(app, deps);
