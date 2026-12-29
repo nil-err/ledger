@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildLoginPayload,
   createInitialLoginFlowState,
+  createRecoveryModalController,
   extractErrorCode,
   extractRetryAfterSeconds,
   extractSecretFromOtpAuthUri,
@@ -363,6 +364,55 @@ describe("web/security — session sorting, platform/device metadata & token pre
     expect(
       extractSecretFromOtpAuthUri("otpauth://totp/Ledger:demo?secret=JBSWY3DPEHPK3PXP&issuer=Ledger"),
     ).toBe("JBSWY3DPEHPK3PXP");
+  });
+
+  it("blocks Esc before confirmation and runs DOM cleanup + onDone/reload exactly once when Esc is pressed after checking saved", () => {
+    let confirmed = false;
+    let unconfirmedPrompts = 0;
+    let domCleanups = 0;
+    let reloadCalls = 0;
+    let prevented = 0;
+
+    const controller = createRecoveryModalController({
+      isConfirmed: () => confirmed,
+      onUnconfirmedCancel: () => {
+        unconfirmedPrompts += 1;
+      },
+      closeAndRemove: () => {
+        domCleanups += 1;
+      },
+      onDone: () => {
+        reloadCalls += 1;
+      },
+      onError: () => {},
+    });
+
+    const escEvent = () => ({
+      preventDefault() {
+        prevented += 1;
+      },
+    });
+
+    // Unchecked + Esc: prevents native close, keeps dialog open, does not clean up or reload
+    expect(controller.handleCancel(escEvent())).toBe(false);
+    expect(prevented).toBe(1);
+    expect(unconfirmedPrompts).toBe(1);
+    expect(domCleanups).toBe(0);
+    expect(reloadCalls).toBe(0);
+
+    // Checked + Esc: still prevents native close, executes single DOM cleanup + onDone/reload
+    confirmed = true;
+    expect(controller.handleCancel(escEvent())).toBe(true);
+    expect(prevented).toBe(2);
+    expect(domCleanups).toBe(1);
+    expect(reloadCalls).toBe(1);
+
+    // Subsequent Esc or Done click never re-runs cleanup or onDone
+    expect(controller.handleCancel(escEvent())).toBe(false);
+    expect(controller.handleDone()).toBe(false);
+    expect(prevented).toBe(3);
+    expect(domCleanups).toBe(1);
+    expect(reloadCalls).toBe(1);
   });
 });
 

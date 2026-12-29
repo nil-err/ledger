@@ -1,4 +1,9 @@
-import { formatCountdownMmSs, type ReauthResponse, type SessionPlatform } from "./security-logic";
+import {
+  createRecoveryModalController,
+  formatCountdownMmSs,
+  type ReauthResponse,
+  type SessionPlatform,
+} from "./security-logic";
 import { field, node, textInput } from "./ui";
 
 export * from "./security-logic";
@@ -301,23 +306,29 @@ export function openRecoveryCodesModal(params: {
   const actions = node("div", undefined, "modal-actions");
   actions.append(copyBtn, doneBtn);
 
-  dialog.addEventListener("cancel", (event) => {
-    if (!confirmCheckbox.checked) {
-      event.preventDefault();
+  const controller = createRecoveryModalController({
+    isConfirmed: () => confirmCheckbox.checked,
+    onUnconfirmedCancel: () => {
       copyStatus.textContent = "请先复制并勾选「我已妥善保存这 8 组一次性恢复码」后再关闭。";
-    }
+    },
+    closeAndRemove: () => {
+      doneBtn.disabled = true;
+      if (dialog.open) dialog.close();
+      dialog.replaceChildren();
+      dialog.remove();
+    },
+    ...(params.onConfirmClose ? { onDone: params.onConfirmClose } : {}),
+    onError: (error: unknown) => {
+      params.inform(error instanceof Error ? error.message : "刷新状态失败，请刷新页面。", true);
+    },
+  });
+
+  dialog.addEventListener("cancel", (event) => {
+    controller.handleCancel(event);
   });
 
   doneBtn.addEventListener("click", () => {
-    if (!confirmCheckbox.checked) return;
-    doneBtn.disabled = true;
-    dialog.close();
-    dialog.remove();
-    if (params.onConfirmClose) {
-      void Promise.resolve(params.onConfirmClose()).catch((error: unknown) => {
-        params.inform(error instanceof Error ? error.message : "刷新状态失败，请刷新页面。", true);
-      });
-    }
+    controller.handleDone();
   });
 
   const body = node("div", undefined, "modal-form");

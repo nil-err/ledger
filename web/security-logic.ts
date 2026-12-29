@@ -292,3 +292,35 @@ export function extractSecretFromOtpAuthUri(uri: string): string | null {
     return null;
   }
 }
+
+export function createRecoveryModalController(deps: {
+  isConfirmed: () => boolean;
+  onUnconfirmedCancel: () => void;
+  closeAndRemove: () => void;
+  onDone?: () => Promise<void> | void;
+  onError: (error: unknown) => void;
+}) {
+  let closed = false;
+  const finish = (): boolean => {
+    if (closed || !deps.isConfirmed()) return false;
+    closed = true;
+    deps.closeAndRemove();
+    if (deps.onDone) {
+      void Promise.resolve(deps.onDone()).catch(deps.onError);
+    }
+    return true;
+  };
+  return {
+    handleCancel(event: { preventDefault(): void }): boolean {
+      event.preventDefault();
+      if (!deps.isConfirmed()) {
+        deps.onUnconfirmedCancel();
+        return false;
+      }
+      return finish();
+    },
+    handleDone(): boolean {
+      return finish();
+    },
+  };
+}
