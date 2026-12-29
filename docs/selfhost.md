@@ -66,6 +66,36 @@ node scripts/backup-restore-drill.mjs "${LEDGER_DATA_DIR:?}" "${BACKUP_DIR:?}"
 
 完整备份含登录凭据和原件，须限制访问，并另行保管配套密钥。设置页的空间导出只含业务数据和文件元数据，不能用于恢复整个实例。
 
+### 全引用校验与恢复后撤销会话
+
+演练和 `--verify-restored` 都做同一组检查，任何一项失败即退出码 1：
+
+- `PRAGMA integrity_check` 为 `ok`，`PRAGMA foreign_key_check` 无违例。
+- 自动发现所有名为 `sha256` 或以 `_sha256` 结尾的列（当前是 `files.sha256` 与 `import_batches.source_file_sha256`，后者只计已上传原件的批次），逐个引用核对 `objects/<sha256>` 存在、大小与登记一致、字节摘要与文件名一致。缺失、大小不符、摘要错误必须全为 0。新迁移新增此类列时自动纳入检查。
+- 不被任何引用的孤儿对象与非法条目单列报告，不自动删除。
+- 在副本上按服务端「一键吊销」同样的语句撤销所有用户的网页会话和 OAuth 令牌并递增 `token_version`，再确认没有可用会话。快照可能早于某次登出或改密，所以恢复后的实例不得沿用旧会话。个人访问令牌不自动吊销，仅报告数量供人工决定是否保留。
+
+```sh
+# 校验一个已解开的备份或恢复目录，--report 另存完整 JSON 报告
+node scripts/backup-restore-drill.mjs --verify-restored "${RESTORED_DIR:?}" --report report.json
+# 真正恢复时，把撤销会话写入该目录的数据库
+node scripts/backup-restore-drill.mjs --verify-restored "${RESTORED_DIR:?}" --apply-revoke
+```
+
+### 定时加密备份
+
+`scripts/backup-encrypted.sh` 通过环境变量配置，使用 SQLite 在线备份 API（不拷贝活的 WAL 文件）加对象目录生成一个加密归档，附带 `manifest.json`（时间点、迁移版本、数据库与对象摘要清单、可选桥接状态快照）、`.sha256` 与 `.meta.json`。归档在校验通过后才发布，默认保留最新 28 份。
+
+```sh
+export BACKUP_DATA_DIR=/path/to/ledger-data BACKUP_OUTPUT_DIR=/path/to/backups
+export BACKUP_GPG_RECIPIENT=<gpg 公钥标识>        # 或 BACKUP_GPG_PASSPHRASE_FILE / BACKUP_AGE_RECIPIENT
+# 可选：BACKUP_RCLONE_DEST、BACKUP_KEEP、BACKUP_BRIDGE_STATUS_URL（桥接的 /status）、BACKUP_SQLITE_MODE=sqlite3|node
+scripts/backup-encrypted.sh
+scripts/backup-encrypted.sh --self-test   # 临时目录内的离线端到端自测
+```
+
+只配置公钥时，主机无法解密，也就无法在备份时确认能解开，脚本只用校验和确认完整性；私钥或口令须离线分开保管，并定期用上面的 `--verify-restored` 在隔离环境解密核验。未配置任何加密方式时脚本拒绝运行，除非显式设置 `BACKUP_ALLOW_PLAINTEXT=1`。
+
 ## 停机冷备份与升级恢复
 
 升级大版本前建议额外留存一份停机冷备：

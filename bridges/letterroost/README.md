@@ -52,3 +52,21 @@ Repayments: 100
 - Webhook 限 2 MiB，完整邮件 JSON 限 8 MiB，单次投递最多 32 个选中附件、单件 32 MiB、合计 64 MiB。同一投递的下游请求共享 `BRIDGE_TIMEOUT_MS`（默认 25 秒，建议小于上游投递超时），不跟随重定向。所有选中附件都须同时通过声明大小、事件 SHA-256、响应头 `X-LetterRoost-SHA256` 和实际内容校验。旧邮件缺少摘要时需先在上游补齐。逐件暂存，失败响应报告成功和失败数，可幂等重放。缺 RFC Message-ID 时使用 `letterroost:<account_id>:<message.id>` 作为稳定标识。
 - 幂等键为 `lr:v1:<account_id>:<RFC Message-ID 的 SHA-256>:<附件 SHA-256 或 body>`。先通过受限映射接口验证 PAT，随后建批并上传原件和分片。每行保留四个来源字段，邮件时间取事件 `message.date`。重试复用原批及分片回执，旧邮件重放不会覆盖后来人工修订的月报。明确的重复回执视为成功，内容或映射发生变化导致的冲突会报错。
 - 下载、解析或写入失败返回非 2xx，检查订阅投递记录、配置、映射和现有草稿。多份原件及月报分别写入，部分成功时可在问题解决后重放原事件。不要改动幂等键或为续传另建批次。
+
+## 观测与告警
+
+`GET /health` 仍只表示进程存活。`GET /status` 返回只含计数、时间戳和固定原因码的 JSON（`schema` 为 `bridge-status/v1`），不含主题、金额、正文、发件人、消息或事件 ID，以及任何令牌。桥接只监听回环地址，抓取方应在同一网络命名空间内访问。状态保存在进程内，重启后计数清零。
+
+| 字段 | 含义 |
+| --- | --- |
+| `last_success_at` | 最近一次全部下游写入成功（含幂等重放）的时间 |
+| `last_webhook_at` | 最近一次通过验签的请求时间；安静邮箱长期为旧值或 `null`，这本身不告警 |
+| `oldest_pending_age_seconds` | 失败后尚未重放成功的最老投递的年龄，没有积压时为 `null`。24 小时仍未恢复的记入 `pending_abandoned` 并移出积压 |
+| `signature_failures` | 验签失败次数（无签名、改包、时间窗外） |
+| `consecutive_auth_failures` | 连续因 LetterRoost 或 Ledger 返回 401/403 失败的投递数，任一次成功即清零；`last_auth_failure_stage` 给出发生阶段 |
+| `consecutive_delivery_failures` | 连续失败投递数 |
+| `filtered_counts` | 按原因计数的跳过邮件，如 `non_personal_blocked`、`account_not_allowlisted`、`folder_not_allowed`、`sender_not_allowed`、`subject_not_matched`、`event_type_mismatch`、`attachment_extension_not_matched`、`metadata_only_attachments_unavailable`、`invalid_envelope` |
+| `duplicate_skips` / `drafts_created` | 重放时 Ledger 已有而跳过的次数 / 本次真正写入的草稿数（月报证据草稿是幂等覆盖，按新建计） |
+| `downstream_errors`、`downstream_errors_by_stage` | 失败的原件或摘要数，及按 `message`、`attachment`、`mapping`、`parse`、`stage` 的分布 |
+
+`alerts` 数组给出当前触发的告警码：`backlog_stale`（最老积压超过 30 分钟）、`auth_failures`（连续 3 次及以上 401/403）、`delivery_failures`（连续失败多于 3 次）。告警在开始和恢复时各输出一行只含告警码的 JSON 日志。仓外的巡检脚本应周期读取 `/status`，并把请求失败本身视为桥接不可用。
