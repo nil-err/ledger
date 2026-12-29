@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -32,10 +32,12 @@ it("runs the packaged server with only dist and migrations, enforcing private mo
   expect(badDir.status).toBe(1);
   expect(JSON.parse(badDir.stderr.trim())).toMatchObject({ level: "error", event: "startup_failed" });
 
-  chmodSync(data, 0o700);
+  chmodSync(data, 0o750);
   chmodSync(config, 0o644);
   expect(spawnSync(process.execPath, args, { ...options, timeout: 3000 }).status).toBe(1);
-  chmodSync(config, 0o600);
+  chmodSync(config, 0o640);
+  symlinkSync(config, config + ".link");
+  options.env.LEDGER_CONFIG = config + ".link";
 
   for (let i = 0; i < 2; i += 1) {
     const child = spawn(process.execPath, args, options);

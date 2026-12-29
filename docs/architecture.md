@@ -71,7 +71,7 @@ flowchart TB
 
 ## 3. 安全边界与凭证矩阵
 
-- **Web Session**：PBKDF2-HMAC-SHA256（600,000 次迭代）本地密码 + 可选 AES-256-GCM 加密 TOTP；Cookie 使用 `HttpOnly; SameSite=Lax; Path=/`（HTTPS 下附 `Secure` 与 `__Host-` 前缀）；全部写路由强制同时校验 `Origin === PUBLIC_ORIGIN`、`Sec-Fetch-Site === same-origin` 与 `X-CSRF-Token`。
+- **Web Session**：PBKDF2-HMAC-SHA256（600,000 次迭代）本地密码 + 可选 AES-256-GCM 加密 TOTP；Cookie 使用 `HttpOnly; SameSite=Lax; Path=/`（HTTPS 下附 `Secure` 与 `__Host-` 前缀）；会话写请求强制校验 `Origin === PUBLIC_ORIGIN` 与 `X-CSRF-Token`，携带 `Sec-Fetch-Site` 时仅接受 `same-origin`。
 - **全局撤权与限流**：
   - `POST /api/web/password`（开启 TOTP 时须校验验证码）与 `POST /api/web/sessions/revoke-all` 在事务内递增 `users.token_version`，立即作废全部既有 Web 会话与 OAuth JWT；
   - 登录限流在成功登录后重置对应用户名桶，避免正常用户误触 429；

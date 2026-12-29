@@ -1,12 +1,12 @@
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { existsSync, statSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
 import { formatSanitizedErrorLog, openLedger } from "./server";
 import { verifyBackup } from "./verify";
 
 function checkPrivate(path: string, directory = false) {
-  const info = lstatSync(path);
-  if (!(directory ? info.isDirectory() : info.isFile()) || (info.mode & 0o077)) {
+  const info = statSync(path);
+  if (!(directory ? info.isDirectory() : info.isFile()) || (info.mode & 0o007)) {
     throw new Error("Unsafe file permissions");
   }
 }

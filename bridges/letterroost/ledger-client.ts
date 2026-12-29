@@ -4,7 +4,7 @@ import { UpstreamError, sha256, type Envelope } from "./letterroost-client";
 import type { Parsed } from "./parsers";
 
 export function idempotencyKey(event: Envelope, digest = "body") {
-  return ["lr", "v1", event.account_id, sha256(event.message.message_id), digest].join(":");
+  return ["lr", "v1", event.account.id, sha256(event.message.message_id), digest].join(":");
 }
 
 type Profile = Pick<Rule, "source_account_id" | "source_platform"> & {
@@ -15,11 +15,11 @@ type Batch = {
   source_layer: string; source_platform: string; summary_json: string; chunk_count: number;
 };
 
-export function ledgerClient({ ledger, token }: Config) {
+export function ledgerClient({ ledger, token }: Config, signal: () => AbortSignal) {
   async function request<T>(path: string, body?: string | Uint8Array, key?: string): Promise<T | null> {
     const upload = body instanceof Uint8Array;
     const response = await fetch(ledger + "/api/" + path, {
-      method: upload ? "PUT" : body ? "POST" : "GET", redirect: "error", signal: AbortSignal.timeout(15_000),
+      method: upload ? "PUT" : body ? "POST" : "GET", redirect: "error", signal: signal(),
       headers: {
         Authorization: "Bearer " + token,
         "Content-Type": upload ? "application/octet-stream" : "application/json",
@@ -31,7 +31,7 @@ export function ledgerClient({ ledger, token }: Config) {
       const error = await response.json().catch(() => null) as { error: string } | null;
       // Ledger replays identical requests with 2xx. Never swallow a digest,
       // source-event or changed-manifest conflict as a successful upload.
-      if (response.status === 409 && ["already_exists", "idempotent_replay", "import_batch_not_draft"].includes(error?.error ?? ""))
+      if (response.status === 409 && error?.error === "import_batch_not_draft")
         return null;
       throw new UpstreamError(response.status);
     }

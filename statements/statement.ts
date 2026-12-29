@@ -1,3 +1,4 @@
+import { normalizeWalletAccounts } from "../src/mapping-keys.ts";
 import { excelWallTime, isClosedStatus } from "./transaction-fields.ts";
 import { archive } from "./archive.ts";
 import { ImportError, readStatementWithMeta, type Platform, type RecordLine } from "./formats.ts";
@@ -32,13 +33,11 @@ function validId(value: unknown) {
   return typeof value === "string" && value.length > 0 && value.length <= 256 && value === value.trim();
 }
 export function mapping(input: unknown): Mapping {
-  const data = input as Mapping;
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw new ImportError("账户映射格式错误");
+  const data = normalizeWalletAccounts(input as Record<string, unknown>) as Mapping;
   const dictionary = (x: unknown) =>
     x === undefined || (x && typeof x === "object" && !Array.isArray(x) && Object.values(x).every(validId));
   if (
-    !data ||
-    typeof data !== "object" ||
-    Array.isArray(data) ||
     Object.keys(data).some(
       (key) => !["source_account_id", "accounts", "beneficiaries", "channel_account_id", "routes", "decisions"].includes(key),
     ) ||

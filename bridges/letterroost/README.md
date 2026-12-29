@@ -29,7 +29,7 @@ node --env-file=/etc/ledger-bridge/bridge.env dist/letterroost/main.mjs
 
 ## 规则和解析范围
 
-- `allowed_account_ids` 填 LetterRoost 内部账号 ID。规则可用 `account_id` 进一步限定。只有明确标记为 `personal` 且命中白名单才可能发出下游请求。优先使用 v2 的 `account.id` / `account.sensitivity`，兼容同时提供两个字段的扁平格式。标记冲突时丢弃。
+- `allowed_account_ids` 填 LetterRoost 内部账号 ID。规则可用 `account_id` 进一步限定。只有明确标记为 `personal` 且命中白名单才可能发出下游请求。仅接受 v2 的 `account.id` / `account.sensitivity`。附件规则命中但缺少附件清单时返回 `metadata_only_attachments_unavailable`，不回源获取附件。
 - 每条规则都要指定事件、目标空间、来源平台、来源账户别名和解析器。一个实例只服务一个空间。`folder` 匹配该文件夹及子目录，`from_contains` 为忽略大小写的子串，`subject_regex` 为忽略大小写的 JavaScript 正则，`attachment_extensions` 为不含点的小写扩展名数组。条件同时满足才命中。发件人显示名可伪造，建议先在上游使用受控规则归档到专用文件夹。仅配置来自可信管理员、运行时间有界的正则。
 - 对相同附件摘要及同一正文分别按顺序使用首条命中的规则。同一邮件可同时命中原件和摘要。示例中前后两条规则演示了这个组合，只有附件时应删除摘要规则。
 - `generic-original` 必填扩展名。按 `source_platform`、`source_account_id` 读取精确匹配的 Ledger 映射。按 CSV 或 XLSX 表头识别 `alipay` 和 `wechat`，解析器使用已保存的钱包映射。ZIP、PDF、没有映射或不支持解析的文件只保存原件，零行批禁止追加分片及提交。解析失败、加密文件或账目不平时需人工检查，桥接不接收解密密码。
@@ -49,6 +49,6 @@ Repayments: 100
 ## 失败与重放
 
 - 签名使用 `X-MailHub-Timestamp` 的十进制秒、一个句点和原始请求字节，HMAC-SHA256 结果与 `X-MailHub-Signature-256` 常量时间比较。时间偏差上限 5 分钟。签名无效返回 401，工作账号或未命中规则返回 200 并标明跳过原因。
-- Webhook 限 2 MiB，完整邮件 JSON 限 8 MiB，单次投递最多 32 个选中附件、单件 32 MiB、合计 64 MiB。单次请求超时 15 秒，不跟随重定向。所有选中附件都须同时通过声明大小、事件 SHA-256、响应头 `X-LetterRoost-SHA256` 和实际内容校验。旧邮件缺少摘要时需先在上游补齐。逐件暂存，失败响应报告成功和失败数，可幂等重放。缺 RFC Message-ID 时使用 `letterroost:<account_id>:<message.id>` 作为稳定标识。
+- Webhook 限 2 MiB，完整邮件 JSON 限 8 MiB，单次投递最多 32 个选中附件、单件 32 MiB、合计 64 MiB。同一投递的下游请求共享 `BRIDGE_TIMEOUT_MS`（默认 25 秒，建议小于上游投递超时），不跟随重定向。所有选中附件都须同时通过声明大小、事件 SHA-256、响应头 `X-LetterRoost-SHA256` 和实际内容校验。旧邮件缺少摘要时需先在上游补齐。逐件暂存，失败响应报告成功和失败数，可幂等重放。缺 RFC Message-ID 时使用 `letterroost:<account_id>:<message.id>` 作为稳定标识。
 - 幂等键为 `lr:v1:<account_id>:<RFC Message-ID 的 SHA-256>:<附件 SHA-256 或 body>`。先通过受限映射接口验证 PAT，随后建批并上传原件和分片。每行保留四个来源字段，邮件时间取事件 `message.date`。重试复用原批及分片回执，旧邮件重放不会覆盖后来人工修订的月报。明确的重复回执视为成功，内容或映射发生变化导致的冲突会报错。
 - 下载、解析或写入失败返回非 2xx，检查订阅投递记录、配置、映射和现有草稿。多份原件及月报分别写入，部分成功时可在问题解决后重放原事件。不要改动幂等键或为续传另建批次。

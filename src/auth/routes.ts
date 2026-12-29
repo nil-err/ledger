@@ -27,7 +27,8 @@ export function verifyRequestOrigin(c: WebContext) {
 export function verifySameOriginWrite(c: WebContext) {
   verifyRequestOrigin(c);
   if (c.req.header("Origin") !== c.env.PUBLIC_ORIGIN) throw new AuthError(403, "invalid_origin");
-  if (c.req.header("Sec-Fetch-Site") !== "same-origin") throw new AuthError(403, "invalid_fetch_site");
+  const site = c.req.header("Sec-Fetch-Site");
+  if (site !== undefined && site !== "same-origin") throw new AuthError(403, "invalid_fetch_site");
 }
 
 export function verifyCsrf(c: WebContext, session: WebSession) {

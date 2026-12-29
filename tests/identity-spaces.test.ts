@@ -316,7 +316,7 @@ describe("T2 invite redemption and Space-first access", () => {
         [{ Origin: "https://other.example.com" }, "invalid_origin"],
         [{ Origin: null }, "invalid_origin"],
         [{ "Sec-Fetch-Site": "same-site" }, "invalid_fetch_site"],
-        [{ "Sec-Fetch-Site": null }, "invalid_fetch_site"],
+        [{ "Sec-Fetch-Site": null, "X-CSRF-Token": null }, "invalid_csrf_token"],
         [{ "X-CSRF-Token": null }, "invalid_csrf_token"],
         [{ "X-CSRF-Token": member.csrf }, "invalid_csrf_token"],
       ] as const) {
@@ -335,7 +335,7 @@ describe("T2 invite redemption and Space-first access", () => {
     const owner = await app.login("admin", { bootstrap: true });
     const spaceId = await app.createHousehold(owner);
     const space = "/api/spaces/" + spaceId;
-    expect((await app.request(space, "PATCH", { name: "示例家庭账本", timezone: "Pacific/Auckland" }, owner)).status).toBe(204);
+    expect((await app.request(space, "PATCH", { name: "示例家庭账本", timezone: "Pacific/Auckland" }, owner, { "Sec-Fetch-Site": null })).status).toBe(204);
     expect((await app.request(space, "PATCH", { timezone: "+08:00" }, owner)).status).toBe(400);
     expect((await app.request(space, "PATCH", { timezone: "UTC+8" }, owner)).status).toBe(400);
     expect((await app.request(space, "PATCH", { base_currency: "USD" }, owner)).status).toBe(204);

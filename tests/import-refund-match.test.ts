@@ -133,3 +133,20 @@ it("matches a unique NFKC key without admitting stale non-ASCII refund hints", a
   expect(db.all("SELECT match_status FROM refunds ORDER BY external_refund_no"))
     .toEqual([{ match_status: "matched" }, { match_status: "unmatched" }]);
 });
+
+it("falls back only after normalized keys miss, even if a literal prefix or unrelated Unicode key exists", async () => {
+  const { db, stage } = await setup();
+  await (await stage([
+    pay("demo_12x"),
+    pay("other", { merchant_order_no: "ＡＢＣ_1" }),
+    pay("demo-small", { amount_cents: 10 }),
+    pay("hint", { raw_status: "Partial REFUND" }),
+  ])).commit();
+  await (await stage([refund("a", "demo"), refund("b", "demo-small")])).commit();
+  expect(db.all(`SELECT r.match_status, o.external_order_no FROM refunds r
+    LEFT JOIN order_items i ON i.id = r.candidate_order_item_id
+    LEFT JOIN orders o ON o.id = i.order_id ORDER BY r.external_refund_no`)).toEqual([
+    { match_status: "candidate", external_order_no: "hint" },
+    { match_status: "unmatched", external_order_no: null },
+  ]);
+});

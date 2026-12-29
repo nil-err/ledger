@@ -281,7 +281,7 @@ describe("T3 migration prefix and PAT lifecycle", () => {
         [{ Origin: "https://evil.example.com" }, "invalid_origin"],
         [{ Origin: null }, "invalid_origin"],
         [{ "Sec-Fetch-Site": "cross-site" }, "invalid_fetch_site"],
-        [{ "Sec-Fetch-Site": null }, "invalid_fetch_site"],
+        [{ "Sec-Fetch-Site": null, "X-CSRF-Token": null }, "invalid_csrf_token"],
         [{ "X-CSRF-Token": null }, "invalid_csrf_token"],
         [{ "X-CSRF-Token": other.csrf }, "invalid_csrf_token"],
       ] as const) {
@@ -458,7 +458,7 @@ describe("T3 credential isolation matrix and MCP gateway security", () => {
         })
       ).status,
     ).toBe(406);
-    for (const unsupportedVersion of ["1999-01-01", "2025-03-26"]) {
+    for (const unsupportedVersion of ["1999-01-01", "2026-02-30", "latest", "2026-1-01"]) {
       expect(
         (
           await app.mcpRequest({ jsonrpc: "2.0", id: 1, method: "ping" }, {
@@ -468,6 +468,14 @@ describe("T3 credential isolation matrix and MCP gateway security", () => {
         ).status,
         `MCP-Protocol-Version=${unsupportedVersion}`,
       ).toBe(400);
+    }
+
+    for (const version of ["2025-03-26", "2027-01-01"]) {
+      const response = await app.mcpRequest({ jsonrpc: "2.0", id: 1, method: "ping" }, {
+        token: rwPat.token, headers: { "MCP-Protocol-Version": version },
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("MCP-Protocol-Version")).toBe("2025-11-25");
     }
 
     const parseErr = await app.mcpRequest("{not-json", { token: rwPat.token });

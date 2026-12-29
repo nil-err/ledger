@@ -219,6 +219,20 @@ describe("Route B Backend P1 Regression Suite (L-02, L-03, L-06, L-07, L-09, L-1
       balanced: true,
     });
 
+    // An unrelated draft must not invalidate the May preview.
+    app.db.run(`INSERT INTO import_batches (id, space_id, created_by_user_id, source_platform, filename, status, created_at)
+      VALUES ('other-draft', ?, ?, 'demo', 'synthetic.csv', 'draft', ?)`, owner.spaceId, owner.userId, app.clock.nowIso());
+
+    app.db.run(`INSERT INTO source_records (id, space_id, import_batch_id, source_platform, source_layer, source_row_key,
+      occurred_on, direction, currency, amount_cents, raw_payload_json, created_at, updated_at)
+      VALUES ('other-row', ?, 'other-draft', 'demo', 'payer_channel', 'demo-key', '2026-06-01', 'neutral', 'CNY', 0, '{}', ?, ?)`,
+      owner.spaceId, app.clock.nowIso(), app.clock.nowIso());
+    const june = await (await app.send("POST", `${base}/monthly/2026-06/preview`, {}, owner)).json<{ preview_hash: string }>();
+    app.db.run("UPDATE import_batches SET version = version + 1 WHERE id = 'other-draft'");
+    const stale = await app.send("POST", `${base}/monthly/2026-06/confirm`, { preview_hash: june.preview_hash }, owner);
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({ error: "monthly_preview_changed" });
+
     // Confirm and verify history returns confirmed_by_name ("demo-alice")
     const confRes = await app.send("POST", `${base}/monthly/2026-05/confirm`, {
       statements,
@@ -548,7 +562,7 @@ describe("Route B Backend P1 Regression Suite (L-02, L-03, L-06, L-07, L-09, L-1
     const savedMapping = await app.send("PUT", `/api/spaces/${spaceA}/import-mappings`, {
       source_platform: "alipay",
       source_account_id: "demo-acct",
-      mapping: { accounts: { "Cookie 密码": "acct_demo_01" } },
+      mapping: { account_map: { "Cookie 密码": "acct_demo_01" } },
     }, owner);
     expect(savedMapping.status).toBe(200);
     expect(await savedMapping.json()).toMatchObject({

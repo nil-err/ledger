@@ -319,7 +319,7 @@ export async function buildImportsPage(params: {
             control.disabled = true;
             try {
               do {
-                active = await api<Batch>(url + "/" + act, "POST", {});
+                active = await api<Batch>(url + "/" + act, "POST", act === "commit" ? { batch_size: 250 } : {});
                 summary.textContent = `${STATUS_LABELS[active.status]} · ${statsText(active)}`;
               } while (active.status !== terminal && page.isConnected);
               await batches();

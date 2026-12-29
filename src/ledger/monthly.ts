@@ -300,7 +300,9 @@ const versionsSql = roots.map(([table, date]) => {
           ? "id,amount_base_cents,return_account_id,returned_on"
           : "id,version";
   return `(SELECT json_group_array(json_array(${fields}) ORDER BY id) FROM ${table} WHERE space_id=?1
-    ${date ? "AND " + date + " BETWEEN ?2 AND ?3" : ""})`;
+    ${date ? "AND " + date + " BETWEEN ?2 AND ?3" : ""}
+    ${table === "import_batches" ? `AND id IN (SELECT import_batch_id FROM source_records
+      WHERE space_id = ?1 AND occurred_on BETWEEN ?2 AND ?3)` : ""})`;
 });
 const barrierSql = `json_array(${versionsSql.join(",")})`;
 const changed = new AuthError(409, "monthly_preview_changed");

@@ -683,7 +683,7 @@ function commit(ctx: ActorContext, space: ActiveSpace, batchId: string, size: nu
     }
 
     const selection = db.all<SourceRow>(
-      `SELECT rowid AS seq, * FROM source_records NOT INDEXED
+      `SELECT rowid AS seq, * FROM source_records
        WHERE space_id = ? AND import_batch_id = ? AND rowid > ? ORDER BY rowid LIMIT ?`,
       space.id,
       batch.id,
@@ -1009,7 +1009,7 @@ export function manageImportBatch(
       if (ctx.credentialNamespace !== "web") {
         throw new AuthError(403, "web_session_required");
       }
-      return commit(ctx, space, batch.id, integer(args.batch_size ?? 50, 1, 100), store);
+      return commit(ctx, space, batch.id, integer(args.batch_size ?? 50, 1, 300), store);
     case "rollback":
       return rollback(ctx, space, batch.id, integer(args.batch_size ?? 50, 1, 100), store);
     default:

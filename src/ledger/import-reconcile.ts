@@ -707,12 +707,49 @@ export function previewRefund(
   return match;
 }
 
-function originalKeyPredicate(key: "?3" | "k.ref") {
-  return `o.external_order_no = ${key} OR p.external_payment_no = ${key}
-        OR length(CAST(o.external_order_no AS BLOB)) != length(trim(o.external_order_no, char(9,10,11,12,13,32)))
-        OR length(CAST(p.external_payment_no AS BLOB)) != length(trim(p.external_payment_no, char(9,10,11,12,13,32)))
-        OR (rtrim(o.external_order_no, '0123456789') = ${key} || '_' AND substr(o.external_order_no, -1) != '_')
-        OR (rtrim(p.external_payment_no, '0123456789') = ${key} || '_' AND substr(p.external_payment_no, -1) != '_')`;
+// Drive each lookup from wanted(ref). Binary range [ref + "_", ref + "`") treats
+// wildcard characters literally. JS checks the final normalized key for equality.
+function externalIds(table: "orders" | "payments", field: "external_order_no" | "external_payment_no") {
+  return `SELECT id FROM wanted CROSS JOIN ${table} WHERE space_id = ?1 AND ${field} = ref
+    UNION SELECT id FROM wanted CROSS JOIN ${table} WHERE space_id = ?1
+      AND ${field} >= ref || '_' AND ${field} < ref || char(96)
+      AND rtrim(${field}, '0123456789') = ref || '_' AND substr(${field}, -1) != '_'
+    UNION SELECT id FROM ${table} WHERE space_id = ?1 AND EXISTS (SELECT 1 FROM wanted)
+      AND length(CAST(${field} AS BLOB)) != length(trim(${field}, char(9,10,11,12,13,32)))`;
+}
+
+const exactOrders = `${externalIds("orders", "external_order_no")}
+  UNION SELECT id FROM orders INDEXED BY idx_orders_payment WHERE space_id = ?1 AND payment_id IN (
+    ${externalIds("payments", "external_payment_no")})`;
+
+const bankOrders = `SELECT id FROM orders INDEXED BY idx_orders_payment WHERE space_id = ?1 AND payment_id IN (
+  SELECT id FROM payments WHERE space_id = ?1 AND external_payment_no = ?3
+  UNION SELECT p.id FROM source_records s CROSS JOIN payments p
+    WHERE s.space_id = ?1 AND s.bank_ref_no = ?3 AND p.space_id = ?1
+      AND p.idempotency_key = 'import:' || s.id AND p.import_batch_id = s.import_batch_id)`;
+
+// Expand only the targets linked to a refund hint, including unposted draft origins.
+const hintedItems = `WITH hints AS MATERIALIZED (
+    SELECT id, import_batch_id FROM source_records INDEXED BY idx_source_records_refund_hints WHERE space_id = ?1
+      AND (raw_status LIKE '%退款%' OR raw_status LIKE '%refund%')
+  ), links AS MATERIALIZED (
+    SELECT l.payment_id, l.order_id, l.order_item_id FROM hints h CROSS JOIN source_record_links l
+      WHERE l.space_id = ?1 AND l.source_record_id = h.id
+  ), hinted_orders AS (
+    SELECT order_id FROM links WHERE order_id IS NOT NULL
+    UNION SELECT id FROM orders INDEXED BY idx_orders_payment WHERE space_id = ?1 AND payment_id IN (
+      SELECT payment_id FROM links WHERE payment_id IS NOT NULL
+      UNION SELECT p.id FROM hints h CROSS JOIN payments p WHERE p.space_id = ?1
+        AND p.idempotency_key = 'import:' || h.id AND p.import_batch_id = h.import_batch_id
+        AND p.reconcile_status = 'draft_import')
+  )
+  SELECT order_item_id AS id FROM links WHERE order_item_id IS NOT NULL
+  UNION SELECT id FROM order_items INDEXED BY idx_order_items_order WHERE space_id = ?1 AND order_id IN hinted_orders`;
+
+function exactRefundKey(item: RefundMatch, original: string, bank: boolean) {
+  return bank
+    ? item.bank_reference === original || item.external_payment_no === original
+    : [item.external_payment_no, item.external_order_no].some((no) => externalOrderNo(no) === original);
 }
 
 export function queryRefundMatches(
@@ -724,51 +761,54 @@ export function queryRefundMatches(
 ): RefundMatch[] {
   const original = refundOriginal(row, data);
   const channel = optionalText(data.channel_account_id);
-  return db.all<RefundMatch>(
-    `SELECT i.id, o.id AS order_id, p.id AS payment_id, o.external_order_no, p.channel_account_id,
-      ${SOURCE_SCOPE} AS source_scope, origin.bank_ref_no AS bank_reference, p.funding_account_id AS bank_account,
-      (i.reconcile_status != 'draft_import' OR ?7 IS NULL OR i.id IN (SELECT value FROM json_each(?7))) AS available,
-      p.external_payment_no, o.merchant_name, o.currency, (SELECT COUNT(*) FROM order_items j
-        WHERE j.space_id = i.space_id AND j.order_id = o.id) AS detail_count,
-      i.allocated_order_cents - COALESCE((SELECT SUM(r.amount_cents) FROM refunds r
-        WHERE r.space_id = i.space_id AND r.order_item_id = i.id AND r.reconcile_status != 'draft_import'),0) AS remaining,
-      (SELECT r.id FROM refunds r WHERE r.space_id = i.space_id AND r.order_item_id = i.id
-        AND r.external_refund_no = ?8 AND r.reconcile_status != 'draft_import') AS duplicate_refund_id,
-      (p.paid_on >= date(?2, '-180 days') AND (?4 IS NULL OR p.channel_account_id = ?4)
-        AND (EXISTS (SELECT 1 FROM source_record_links l JOIN source_records s ON s.space_id = l.space_id AND s.id = l.source_record_id
-        WHERE s.space_id = i.space_id AND (l.payment_id = p.id OR l.order_id = o.id OR l.order_item_id = i.id)
-        AND (s.raw_status LIKE '%退款%' OR s.raw_status LIKE '%refund%'))
-        OR (p.reconcile_status = 'draft_import' AND
-          (origin.raw_status LIKE '%退款%' OR origin.raw_status LIKE '%refund%')))) AS refund_hint
-      FROM order_items i JOIN orders o ON o.space_id = i.space_id AND o.id = i.order_id
-      JOIN payments p ON p.space_id = o.space_id AND p.id = o.payment_id
-      LEFT JOIN source_records origin ON origin.space_id = p.space_id AND origin.import_batch_id = p.import_batch_id
-        AND origin.id = substr(p.idempotency_key, 8) AND p.idempotency_key = 'import:' || origin.id
-      WHERE i.space_id = ?1 AND p.paid_on <= ?2
-        AND ((i.reconcile_status != 'draft_import' AND o.reconcile_status != 'draft_import' AND p.reconcile_status != 'draft_import')
-          OR i.import_batch_id = ?9)
-        AND ((?3 IS NOT NULL AND (${originalKeyPredicate("?3")} ${data.bank_csv ? "OR origin.bank_ref_no = ?3" : ""}))
-          OR (o.currency = ?5 AND remaining >= ?6 AND refund_hint))`,
-    space,
-    row.occurred_on,
-    original,
-    channel,
-    row.currency,
-    row.amount_cents,
-    projectedItems ? JSON.stringify(projectedItems) : null,
-    optionalText(data.external_refund_no) ?? row.external_trade_no,
-    row.import_batch_id,
-  );
+  const bank = Boolean(data.bank_csv);
+  function lookup(hint: boolean) {
+    const items = hint ? hintedItems : `WITH wanted(ref) AS MATERIALIZED (SELECT ?3)
+      SELECT id FROM order_items INDEXED BY idx_order_items_order WHERE space_id = ?1 AND order_id IN (${bank ? bankOrders : exactOrders})`;
+    return db.all<RefundMatch>(
+      `WITH candidates AS MATERIALIZED (${items})
+       SELECT i.id, o.id AS order_id, p.id AS payment_id, o.external_order_no, p.channel_account_id,
+        ${SOURCE_SCOPE} AS source_scope, origin.bank_ref_no AS bank_reference, p.funding_account_id AS bank_account,
+        (i.reconcile_status != 'draft_import' OR ?7 IS NULL OR i.id IN (SELECT value FROM json_each(?7))) AS available,
+        p.external_payment_no, o.merchant_name, o.currency, (SELECT COUNT(*) FROM order_items j
+          WHERE j.space_id = i.space_id AND j.order_id = o.id) AS detail_count,
+        i.allocated_order_cents - COALESCE((SELECT SUM(r.amount_cents) FROM refunds r
+          WHERE r.space_id = i.space_id AND r.order_item_id = i.id AND r.reconcile_status != 'draft_import'),0) AS remaining,
+        (SELECT r.id FROM refunds r WHERE r.space_id = i.space_id AND r.order_item_id = i.id
+          AND r.external_refund_no = ?8 AND r.reconcile_status != 'draft_import') AS duplicate_refund_id,
+        ${hint ? 1 : 0} AS refund_hint
+        FROM candidates c CROSS JOIN order_items i ON i.space_id = ?1 AND i.id = c.id
+        JOIN orders o ON o.space_id = i.space_id AND o.id = i.order_id
+        JOIN payments p ON p.space_id = o.space_id AND p.id = o.payment_id
+        LEFT JOIN source_records origin ON origin.space_id = p.space_id AND origin.import_batch_id = p.import_batch_id
+          AND origin.id = substr(p.idempotency_key, 8) AND p.idempotency_key = 'import:' || origin.id
+        WHERE i.space_id = ?1 AND p.paid_on <= ?2
+          AND ((i.reconcile_status != 'draft_import' AND o.reconcile_status != 'draft_import' AND p.reconcile_status != 'draft_import')
+            OR i.import_batch_id = ?9)
+          ${hint ? `AND p.paid_on >= date(?2, '-180 days') AND (?4 IS NULL OR p.channel_account_id = ?4)
+            AND o.currency = ?5 AND remaining >= ?6` : ""}`,
+      space,
+      row.occurred_on,
+      original,
+      channel,
+      row.currency,
+      row.amount_cents,
+      projectedItems ? JSON.stringify(projectedItems) : null,
+      optionalText(data.external_refund_no) ?? row.external_trade_no,
+      row.import_batch_id,
+    );
+  }
+  if (original) {
+    const exact = lookup(false).filter((item) => exactRefundKey(item, original, bank));
+    if (exact.length) return exact;
+  }
+  return merchantKey(row.counterparty_name) ? lookup(true) : [];
 }
 
 function selectRefundMatch(row: SourceRow, data: Record<string, unknown>, rows: RefundMatch[]) {
   const original = refundOriginal(row, data);
   const exact = original
-    ? rows.filter((item) =>
-        data.bank_csv
-          ? item.bank_reference === original || item.external_payment_no === original
-          : [item.external_payment_no, item.external_order_no].some((no) => externalOrderNo(no) === original),
-      )
+    ? rows.filter((item) => exactRefundKey(item, original, Boolean(data.bank_csv)))
     : [];
   const channel = optionalText(data.channel_account_id);
   const scope = sourceScope(row, data);
@@ -862,18 +902,18 @@ export function historicalAmbiguity(db: LedgerDb, space: string, batch: string, 
   if (!keys.length) return ambiguousFrom;
   const orders = db.all<{ external_order_no: string | null; external_payment_no: string | null; paid_on: string }>(
     `WITH wanted AS MATERIALIZED (
-      SELECT value AS ref FROM json_each(?1) WHERE EXISTS (
-        SELECT 1 FROM refunds r WHERE r.space_id = ?2 AND r.original_external_order_no = value
+      SELECT value AS ref FROM json_each(?2) WHERE EXISTS (
+        SELECT 1 FROM refunds r WHERE r.space_id = ?1 AND r.original_external_order_no = value
           AND r.match_status != 'matched' AND (r.reconcile_status = 'needs_review' OR r.import_batch_id = ?3)
           AND r.manually_edited_at IS NULL)
       )
       SELECT o.external_order_no, p.external_payment_no, p.paid_on
       FROM orders o JOIN payments p ON p.space_id = o.space_id AND p.id = o.payment_id
-      WHERE EXISTS (SELECT 1 FROM wanted) AND o.space_id = ?2
+      WHERE o.space_id = ?1 AND o.id IN (${exactOrders})
         AND (o.reconcile_status != 'draft_import' OR o.import_batch_id = ?3)
-        AND EXISTS (SELECT 1 FROM wanted k WHERE ${originalKeyPredicate("k.ref")}) ORDER BY p.paid_on`,
-    JSON.stringify(keys),
+        ORDER BY p.paid_on`,
     space,
+    JSON.stringify(keys),
     batch,
   );
   const seen = new Set<string>();
@@ -902,7 +942,7 @@ export function proposeHistoricalRefundsInTx(
     const cutoff = ambiguousFrom.get(key) ?? null;
     if (cutoff) {
       db.run(
-        `UPDATE refunds SET match_status = 'unmatched', candidate_order_item_id = NULL,
+        `UPDATE refunds INDEXED BY idx_refunds_orig_order_no SET match_status = 'unmatched', candidate_order_item_id = NULL,
            version = version + 1, updated_at = ? WHERE space_id = ? AND original_external_order_no = ?
            AND match_status = 'candidate' AND reconcile_status = 'needs_review' AND manually_edited_at IS NULL
            AND refunded_on >= ? AND refunded_on >= ?`,
@@ -915,7 +955,7 @@ export function proposeHistoricalRefundsInTx(
     }
     if (items.length !== 1 || (cutoff && cutoff <= row.occurred_on)) continue;
     db.run(
-      `UPDATE refunds AS r SET match_status = 'candidate', candidate_order_item_id = ?1,
+      `UPDATE refunds AS r INDEXED BY idx_refunds_orig_order_no SET match_status = 'candidate', candidate_order_item_id = ?1,
          version = version + 1, updated_at = ?2
        WHERE r.space_id = ?3 AND r.match_status = 'unmatched' AND r.reconcile_status = 'needs_review'
          AND r.manually_edited_at IS NULL AND r.original_external_order_no = ?4
