@@ -12,6 +12,7 @@ statements/fixtures.ts
 !web/**/*.ts
 !web/**/*.html
 !web/**/*.css
+!design-tokens/generated/tokens.css
 !migrations/*.sql
 !selfhost/*.ts
 selfhost/*.test.ts
