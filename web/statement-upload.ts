@@ -1,3 +1,4 @@
+import { hasCredentialKey } from "../src/mapping-keys";
 import { createPresetAccounts, openCreateAccountModal, PRESET_ACCOUNTS } from "./account-modal";
 import { activeAccountOptions, beneficiaryOptions, type LedgerApi } from "./bill-model";
 import type { AccountItem, BeneficiaryItem } from "./dictionaries";
@@ -107,6 +108,7 @@ interface PreviewResult {
   };
   readonly currency: string;
   readonly details: PreviewRow[];
+  readonly errors: { line: number; reason: string }[];
   readonly persistProfile?: {
     readonly source_platform: string;
     readonly source_account_id: string;
@@ -151,10 +153,11 @@ function walletPreview(
       : {}),
   };
   return {
-    plan: mapped.rows.length ? draft(mapped, location.origin, space) : undefined,
+    errors: mapped.errors,
+    plan: mapped.rows.length && !mapped.error_count ? draft(mapped, location.origin, space) : undefined,
     currency: "CNY",
     stats: {
-      total: mapped.details.length,
+      total: mapped.records.length,
       ready,
       missingAccount,
       held,
@@ -186,11 +189,12 @@ function bankPreview(bytes: Uint8Array, map: Bank, persistProfile?: PreviewResul
     )
     .join(" · ");
   return {
+    errors: summary.errors,
     plan: upload,
     currency: map.currency,
     stats: {
       total: summary.total,
-      ready: Math.max(0, summary.total - issueCount - summary.duplicates),
+      ready: Math.max(0, summary.total - summary.error_count - issueCount - summary.duplicates),
       missingAccount: 0,
       held: issueCount,
       balanceNote,
@@ -222,6 +226,12 @@ function renderPreviewTable(result: PreviewResult): HTMLElement {
     result.stats.held > 0 ? "metric-card flat-card metric-warn" : "metric-card flat-card",
   );
   wrap.append(metrics);
+  if (result.errors.length) {
+    const errors = node("details");
+    errors.append(node("summary", `解析异常 ${result.errors.length} 行，请修正后再上传`),
+      node("pre", result.errors.map(e => `第 ${e.line} 行：${e.reason}`).join("\n")));
+    wrap.append(errors);
+  }
 
   if (result.stats.footerIgnored && result.stats.footerIgnored > 0) {
     wrap.append(
@@ -657,7 +667,7 @@ export async function uploadPanel(params: {
       const raw = row.raw_payload;
       const method = (raw[wx ? "支付方式" : "收/付款方式"] ?? "").trim().replace(/^\/$/, "");
       for (const part of [method, ...method.split(/[&＆+＋\n]/)]) {
-        const key = part.trim().replace(/\s*[¥￥]\d+(?:\.\d+)?$/, "");
+        const key = part.trim().replace(/\s*[¥￥](?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/, "");
         if (!key || methods.has(key) || (part === method && /[&＆+＋\n]/.test(part)) || /立减|红包|优惠|券/.test(key)) {
           continue;
         }
@@ -758,7 +768,7 @@ export async function uploadPanel(params: {
       };
       for (const apply of rules) apply(config);
       const mapped = mapRecords(bill.platform, bill.original, bill.records, mapping(config), bill.truncated_footer_lines);
-      return walletPreview(mapped, space.id, config, {
+      return walletPreview({ ...mapped, extension: bill.extension }, space.id, config, {
         channelPresent: true,
         accounts: [...methods.keys()],
         beneficiaries: [...beneficiarySelects.keys()],
@@ -1014,10 +1024,8 @@ export async function uploadPanel(params: {
     bank: boolean,
   ): Promise<() => PreviewResult> {
     if (configJsonFile.size > 1024 * 1024) throw new ImportError("映射文件不能超过 1 MiB。");
-    const parsed: unknown = JSON.parse(await configJsonFile.text(), (key, value) => {
-      if (/password|passphrase|secret|token|密码/i.test(key)) throw new ImportError("映射文件不能包含密码或凭据。");
-      return value;
-    });
+    const parsed: unknown = JSON.parse(await configJsonFile.text());
+    if (hasCredentialKey(parsed)) throw new ImportError("映射文件不能包含密码或凭据。");
     const assertAccount = (
       id: string,
       kind: AccountItem["account_kind"] = "funding_account",
@@ -1117,7 +1125,8 @@ export async function uploadPanel(params: {
         renderPreviewTable(result),
       );
       if (!result.plan) {
-        status.textContent = "存在未通过校验的银行差额或空账单，请核对后重新预览。";
+        status.textContent = result.errors.length ? "请查看解析异常行，修正后重新预览。" :
+          "存在未通过校验的银行差额或空账单，请核对后重新预览。";
         return;
       }
       plan = result.plan;

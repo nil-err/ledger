@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 import { identifier, type Config } from "./config";
 
+export class UpstreamError extends Error {
+  constructor(readonly status: number) { super("Upstream request failed"); }
+}
+
 export const maxAttachment = 32 * 1024 * 1024;
 export type Attachment = { id: string; filename: string; size: number; sha256: string; content_type?: string };
 export type Envelope = {
@@ -11,7 +15,7 @@ export type Envelope = {
   sensitivity: "personal";
   message: {
     id: string; message_id: string; from: string; subject: string; date: string;
-    folders?: string[]; folder?: string; text_body?: string; attachments?: Attachment[];
+    folders?: string[]; folder?: string; text_body?: string; text_body_truncated?: boolean; attachments?: Attachment[];
   };
 };
 export type Message = {
@@ -30,7 +34,8 @@ export function letterroostClient({ letterroost, pat }: Config) {
     });
     if (response.status !== 200 || !response.body || Number(response.headers.get("content-length")) > limit) {
       await response.body?.cancel();
-      throw Error("Invalid integration response");
+      if (response.status === 200) throw Error("Invalid integration response size");
+      throw new UpstreamError(response.status);
     }
     const chunks: Uint8Array[] = [];
     let length = 0;

@@ -93,9 +93,27 @@ test("unknowns and conflicts stop the entire batch, missing balance is never zer
   assert.equal(preview(csv(charge),map).summary.balances[0]?.difference_cents, null);
   map.accounts.A!.opening_cents = 1;
   assert.equal(preview(csv(charge),map).summary.balances[0]?.difference_cents, -1);
-  for (const bad of ["0.001","1e2","9999999999999999"]) assert.throws(() => preview(csv(charge.replace("200",bad)),mapping));
+  for (const bad of ["0.001","1e2","9999999999999999",'"20,00"']) {
+    const result = preview(csv(charge.replace("200", bad), charge), mapping);
+    assert.equal(result.confirmation, undefined);
+    assert.equal(result.summary.error_count, 1);
+    assert.equal(result.summary.errors[0]?.line, 2);
+    assert.equal(result.entries[0]?.line, 3);
+  }
   assert.throws(() => preview(csv(charge + ",extra"),mapping));
   assert.throws(() => preview(csv(charge),{ ...mapping, columns:{ ...mapping.columns, debit:"贷" } }));
+});
+
+test("balances descending dates with grouped amounts without changing source lines", () => {
+  const map = structuredClone(mapping);
+  map.accounts.A!.closing_cents = 120001;
+  const later = '2026-01-02,A,"1,000.01",,"1,200.01",002,pay,Q,,,CNY,';
+  const result = preview(csv(later, charge), map);
+  assert.ok(result.confirmation);
+  assert.equal(result.entries[0]?.row.amount_cents, 100001);
+  assert.equal(result.entries[0]?.line, 2);
+  const mixed = preview(csv(later, charge, "2026-01-03,A,1,,1201.01,003,pay,Z,,,CNY,"), map);
+  assert.ok(mixed.summary.balances[0]?.issues.includes("out_of_order"));
 });
 
 test("scoped local confirmation binds raw file, mapping, operation and ordered chunk manifest", () => {

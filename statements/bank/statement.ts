@@ -38,9 +38,10 @@ function safe(value: number) {
   return value;
 }
 function cents(value: string) {
-  const match = /^(-?\d+)(?:\.(\d{1,2}))?$/.exec(value);
-  check(match);
-  return safe(Number(match[1]! + (match[2] ?? "").padEnd(2, "0")));
+  const match = /^(-?(?:\d+|\d{1,3}(?:,\d{3})+))(?:\.(\d{1,2}))?$/.exec(value);
+  if (!match) return undefined;
+  const amount = Number(match[1]!.replaceAll(",", "") + (match[2] ?? "").padEnd(2, "0"));
+  return Number.isSafeInteger(amount) ? amount : undefined;
 }
 function validDate(day: string) {
   return /^\d{4}-\d\d-\d\d$/.test(day) && Number.isFinite(Date.parse(day)) &&
@@ -80,7 +81,8 @@ function read(bytes: Uint8Array, map: Mapping) {
   const allowed = [...required,"balance","shared","original","peer","currency","base_amount"];
   check(required.every(k => Object.hasOwn(map.columns, k)) && Object.keys(map.columns).every(k => allowed.includes(k)) &&
     names.every(k => header.includes(k)) && new Set(names).size === names.length);
-  return records.map((fields, i) => {
+  const errors: { line: number; reason: string }[] = [];
+  const entries = records.flatMap((fields, i) => {
     const raw: Record<string,string> = Object.fromEntries(header.map((name, j) => [name, fields[j]!]));
     const get = (name: keyof Columns) => map.columns[name] ? raw[map.columns[name]!]!.trim() : "";
     const account = lookup(map.accounts, get("account"));
@@ -88,6 +90,13 @@ function read(bytes: Uint8Array, map: Mapping) {
     const event = lookup(map.events, get("event"));
     const reference = get("reference"), shared = get("shared"), original = get("original"), date = get("date");
     const debit = cents(get("debit") || "0"), credit = cents(get("credit") || "0");
+    const baseAmount = get("base_amount") ? cents(get("base_amount")) : null;
+    const balance = get("balance") ? cents(get("balance")) : null;
+    if (debit === undefined || credit === undefined || baseAmount === undefined || balance === undefined ||
+        !Number.isSafeInteger(debit + credit)) {
+      errors.push({ line: i + 2, reason: "金额或余额格式错误或越界" });
+      return [];
+    }
     const review: string[] = [];
     if (!account) review.push("missing_account");
     if (!validDate(date) || date.slice(0,7) !== map.month) review.push("invalid_period");
@@ -102,7 +111,6 @@ function read(bytes: Uint8Array, map: Mapping) {
     if (repayment && (!peer || peer.kind === account?.kind || !shared)) review.push("repayment_route");
     if (event && out !== (event === "expense" || (repayment && !card))) review.push("direction_conflict");
     const amount = safe(debit + credit);
-    const baseAmount = get("base_amount") ? cents(get("base_amount")) : null;
     if (baseAmount !== null && (baseAmount < 0 || (amount > 0 && baseAmount <= 0))) review.push("invalid_fx_amount");
     if (map.base_currency) {
       if (map.currency !== map.base_currency) {
@@ -119,7 +127,6 @@ function read(bytes: Uint8Array, map: Mapping) {
     }
     const delta = !account || review.includes("invalid_amount_sides") || review.includes("currency_mismatch")
       ? null : out === card ? amount : -amount;
-    const balance = get("balance") ? cents(get("balance")) : null;
     const key = JSON.stringify([account?.source_account_id, event, reference]);
     const row = {
       source_account_id: account?.source_account_id, bank_ref_no: reference, occurred_on: date,
@@ -143,8 +150,9 @@ function read(bytes: Uint8Array, map: Mapping) {
       row: { ...row, source_row_key: digest(key, version) }, disposition: "new" as "new" | "duplicate" | "linked" | "counterpart",
       target_count: 0, targets: [] as string[] };
   });
+  return { entries, errors };
 }
-type Entry = ReturnType<typeof read>[number];
+type Entry = ReturnType<typeof read>["entries"][number];
 
 function resolvedBaseCents(row: {
   amount_cents: number;
@@ -217,8 +225,9 @@ function statement(account: Account, entries: Entry[], unknown: boolean, running
   if (!entries.length || account.opening_cents == null || account.closing_cents == null) issues.add("missing_evidence");
   let previous = "";
   let movement: number | null = 0;
-  for (const e of entries) {
-    if (e.disposition === "duplicate") continue;
+  const ordered = entries.filter(e => e.disposition !== "duplicate");
+  if (ordered[0] && ordered[0].row.occurred_on > ordered.at(-1)!.row.occurred_on) ordered.reverse();
+  for (const e of ordered) {
     if (e.row.occurred_on < previous) issues.add("out_of_order");
     previous = e.row.occurred_on;
     if (e.review.length) issues.add("needs_review");
@@ -254,14 +263,14 @@ function prepare(bytes: Uint8Array, map: Mapping) {
     id(x.funding_account_id) && validDate(x.date) && events.includes(x.event) && safe(x.amount_cents) > 0 &&
     id(x.currency) && (x.shared === undefined || x.shared === "" || id(x.shared)) &&
     (x.split === undefined || typeof x.split === "boolean") && (x.locked === undefined || typeof x.locked === "boolean")) && new Set(evidence.map(x => x.target)).size === evidence.length);
-  const entries = read(bytes, map);
+  const { entries, errors } = read(bytes, map);
   reconcile(entries, evidence);
   const grouped = index(entries, e => e.account?.source_account_id ?? "");
-  const balances = accounts.map(a => statement(a, grouped.get(a.source_account_id) ?? [], grouped.has(""), !!map.columns.balance));
+  const balances = accounts.map(a => statement(a, grouped.get(a.source_account_id) ?? [], grouped.has("") || errors.length > 0, !!map.columns.balance));
   const rows = entries.filter(e => !e.review.length && e.disposition === "new").map(e => e.row);
   const hash = sha(bytes);
   const summary = { space_id: map.space_id, source_platform: map.source_platform, month: map.month, currency: map.currency,
-    source_file_sha256: hash, balances, total: entries.length, proposed: rows.length,
+    source_file_sha256: hash, balances, total: entries.length + errors.length, errors, error_count: errors.length, proposed: rows.length,
     linked: entries.filter(e => e.disposition === "linked").length,
     duplicates: entries.filter(e => e.disposition === "duplicate").length,
     counterparts: entries.filter(e => e.disposition === "counterpart").length,

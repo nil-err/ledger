@@ -35,6 +35,7 @@ import { field, node, textInput } from "./ui";
 
 interface Me {
   totp_enabled: boolean;
+  damaged_objects: number;
   user: { id: string; display_name: string; is_admin: boolean };
   default_space_id: string | null;
   csrf_token: string;
@@ -673,6 +674,9 @@ async function renderSettings(view: Me, selected: SettingsSpace | undefined, opt
       buildJoinForm: () => signIn(options, true),
     },
   });
+  if (view.damaged_objects) {
+    page.prepend(node("p", `最近一次检查发现 ${view.damaged_objects} 个附件或账单原件缺失或大小异常，请检查备份。`, "review-banner"));
+  }
   if (me === view && route.tab === "settings") content.replaceChildren(page);
 }
 

@@ -85,6 +85,7 @@ export function buildContentDisposition(
  * All lookups strictly validate 64-character lowercase hex SHA-256 digests to prevent path traversal.
  */
 export class FileObjectStore {
+  damagedObjectCount = 0;
   readonly objectsDir: string;
   private readonly tmpDir: string;
 
@@ -284,8 +285,9 @@ export function sweepOrphanObjects(
 export function verifyActiveObjectReferences(
   db: LedgerDb,
   store: FileObjectStore,
-  options: { verifyDigests?: boolean } = {},
+  options: { verifyDigests?: boolean; reportDamage?: boolean } = {},
 ): void {
+  const damaged = new Set<string>();
   const verifyDigests = options.verifyDigests ?? false;
 
   const files = db.all<{ id: string; sha256: string; size_bytes: number }>(
@@ -297,6 +299,10 @@ export function verifyActiveObjectReferences(
     }
     const meta = store.stat(file.sha256);
     if (!meta || meta.sizeBytes !== file.size_bytes) {
+      if (options.reportDamage) {
+        damaged.add(file.sha256);
+        continue;
+      }
       throw new Error(`Missing or inconsistent object for attachment ${file.id}`);
     }
     if (verifyDigests) {
@@ -335,6 +341,10 @@ export function verifyActiveObjectReferences(
       throw new Error(`Invalid import original metadata for batch ${batch.id}`);
     }
     const meta = store.stat(digest);
+    if (options.reportDamage && meta?.sizeBytes !== size) {
+      damaged.add(digest);
+      continue;
+    }
     if (!meta) {
       throw new Error(`Missing import original for batch ${batch.id}`);
     }
@@ -348,4 +358,5 @@ export function verifyActiveObjectReferences(
       }
     }
   }
+  if (options.reportDamage) store.damagedObjectCount = damaged.size;
 }

@@ -1,6 +1,6 @@
 import { chunks, requestHash } from "../../statements/batches";
 import { identifier, type Config, type Rule } from "./config";
-import { sha256, type Envelope } from "./letterroost-client";
+import { UpstreamError, sha256, type Envelope } from "./letterroost-client";
 import type { Parsed } from "./parsers";
 
 export function idempotencyKey(event: Envelope, digest = "body") {
@@ -33,7 +33,7 @@ export function ledgerClient({ ledger, token }: Config) {
       // source-event or changed-manifest conflict as a successful upload.
       if (response.status === 409 && ["already_exists", "idempotent_replay", "import_batch_not_draft"].includes(error?.error ?? ""))
         return null;
-      throw Error("Ledger request failed");
+      throw new UpstreamError(response.status);
     }
     if (upload && response.status === 204) return null;
     const receipt = await response.json();

@@ -12,8 +12,8 @@
 
 - **微信**：支持单工作表、1900 日期系统的 `.xlsx`（含 Office Standard / Agile 加密）。
 - **支付宝 / 银行 CSV**：共用 `decodeCsvText(bytes)`——优先严格 UTF-8（自动去除 BOM），失败自动回退 GB18030；按表头定位明细，保留引号、字段内换行与单号前导零；支付宝 CSV 遇到全 `-` 分隔线或表尾汇总说明段时自动优雅截断并在预览元数据中上报 `truncated_footer_lines`。
-- **压缩包**：支持根目录仅含单份 CSV / XLSX 的 ZIP32（仅内存解压，拒绝路径穿越、符号链接、多文件、嵌套压缩包、ZIP64 与 AES ZIP），输入与外层解包各限 32 MiB，工作簿解压总量限 128 MiB。
-- **边界容错**：单批最多 50,000 行；未识别方向、未配置流转规则或缺少外部单号的边界行会生成稳定的 `source_row_key`（支持按交易号或 `source_row_key` 在 `decisions` / `routes` 中配置），默认作为 `needs_review` 随批次入库而不阻断其余正常账单。
+- **压缩包**：支持有注释或子目录的 ZIP32，忽略 `__MACOSX` 和说明文件后须唯一确定一份 CSV / XLSX（仅内存解压，拒绝路径穿越、账单符号链接、ZIP64 与 AES ZIP），输入与外层解包各限 32 MiB，工作簿解压总量限 128 MiB。
+- **边界容错**：单批最多 50,000 行。钱包按表头识别平台，XLSX 公式只读取缓存值。解析异常行在预览中列出行号和原因，修正后才能上传。未识别方向、未配置流转规则或缺少外部单号的边界行会生成稳定的 `source_row_key`（支持按交易号或 `source_row_key` 在 `decisions` / `routes` 中配置），默认作为 `needs_review` 随批次入库而不阻断其余正常账单。
 
 自动化脚本可复用 `statements/statement.ts` 的 `prepareFile(name, bytes, mapping(config), passwords)` 与 `statements/batches.ts` 的 `draft(bill, origin, space)`；银行账单可使用 `statements/bank/statement.ts` 的 `uploadPlan(bytes, map, origin)`。
 
@@ -50,7 +50,7 @@
 | `POST /api/imports/batches` | 头 `Idempotency-Key`（1–128 字符，不含逗号），正文含 `space_id`、`source_layer`、`source_platform`、`filename`、`source_file_sha256`、`chunk_hashes`。201 返回批次 `id`。 |
 | `PUT /api/imports/batches/:id/original` | `Content-Type: application/octet-stream`，正文为 1 字节至 32 MiB 原件，成功 204（同摘要幂等重试返回 204）。 |
 | `POST /api/imports/batches/:id/chunks` | 按序提交 `{"space_id":"...","chunk_index":0,"rows":[...]}`（每片 1–100 行，JSON ≤ 512 KiB）。 |
-| `GET /api/spaces/:spaceId/import-mappings` / `PUT` / `DELETE` | 读写/删除空间级平台映射配置（Web 写入，Web 与 `imports:ingest` 只读；自动拒绝密码/密钥键名）。 |
+| `GET /api/spaces/:spaceId/import-mappings` / `PUT` / `DELETE` | 读写/删除空间级平台映射配置（Web 写入，Web 与 `imports:ingest` 只读；拒绝顶层密码/密钥键名）。 |
 | `POST /api/spaces/:spaceId/monthly/:month/evidence-draft` / `GET` | 预填/读取月度对账凭证草稿。 |
 | `POST /api/spaces/:spaceId/import-batches/:id/commit` 或 `/rollback` | Web 人工核对后执行；`committing`/`rolling_back` 可续跑直至终态。 |
 

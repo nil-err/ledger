@@ -2,7 +2,7 @@ import { readFileSync, lstatSync } from "node:fs";
 
 export type Patterns = { month: string; opening: string; closing: string; debit?: string; credit?: string };
 export type Rule = {
-  event_type: "mail.archived" | "mail.collected";
+  event_type: "mail.archived" | "mail.collected" | "mail.received";
   account_id?: string;
   folder?: string;
   from_contains?: string;
@@ -36,7 +36,7 @@ export function validateRules(config: Rules) {
     const summary = rule.parser === "credit-card-summary";
     const extensions = rule.attachment_extensions;
     if (Object.keys(rule).some(k => !fields.includes(k)) ||
-        !["mail.archived", "mail.collected"].includes(rule.event_type) ||
+        !["mail.archived", "mail.collected", "mail.received"].includes(rule.event_type) ||
         (rule.account_id !== undefined && !ids.includes(rule.account_id)) ||
         !identifier(rule.target_space_id) || rule.target_space_id !== rules[0]!.target_space_id ||
         !text(rule.source_platform) || rule.source_platform.length > 64 ||
@@ -44,7 +44,7 @@ export function validateRules(config: Rules) {
         [rule.folder, rule.from_contains, rule.subject_regex].some(v => v !== undefined && !text(v)) ||
         (!summary && rule.parser !== "generic-original") ||
         (!summary && !extensions) || (extensions !== undefined && (!Array.isArray(extensions) ||
-          !extensions.length || extensions.some(e => !["csv", "xlsx", "pdf"].includes(e)))) ||
+          !extensions.length || extensions.some(e => !["csv", "xlsx", "pdf", "zip"].includes(e)))) ||
         (summary && (!identifier(rule.funding_account_id) || !/^[A-Z]{3}$/.test(rule.currency ?? ""))) ||
         (rule.bank_kind !== undefined && !["credit_card", "deposit"].includes(rule.bank_kind)))
       throw Error("Invalid bridge rule");

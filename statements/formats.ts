@@ -7,6 +7,7 @@ import { decryptWorkbook } from "./office.ts";
 export type Platform = "wechat" | "alipay";
 export type RecordLine = { line: number; fields: Record<string, string> };
 export type StatementReadResult = {
+  platform: Platform;
   records: RecordLine[];
   truncatedFooterLines: number;
 };
@@ -103,9 +104,12 @@ function workbook(buffer: Uint8Array) {
   check(sheets.length === 1 && !/date1904=["'](?:true|1)["']/.test(decode("xl/workbook.xml")));
   const rows: string[][] = [];
   const parser = new SaxesParser();
+  let formula = false, cached = false;
   let row: string[] = [], column = 0, value = "", type = "", text = false;
   parser.on("opentag", ({ name, attributes }) => {
-    check(name !== "f");
+    // Formula text is never evaluated. Only the cached value is usable.
+    if (name === "f") formula = true;
+    if (name === "v") cached = true;
     if (name === "row") {
       row = [];
       const line = Number(attributes.r ?? rows.length + 1);
@@ -117,6 +121,7 @@ function workbook(buffer: Uint8Array) {
       check(ref);
       column = [...ref[1]!].reduce((n, letter) => n * 26 + letter.charCodeAt(0) - 64, 0) - 1;
       check(column < 128 && row[column] === undefined);
+      formula = cached = false;
       type = attributes.t ?? "n";
       value = "";
     }
@@ -126,6 +131,7 @@ function workbook(buffer: Uint8Array) {
   parser.on("closetag", ({ name }) => {
     text = false;
     if (name !== "c") return;
+    if (formula) check(cached && value.length && type !== "e");
     if (type === "s") {
       check(/^\d+$/.test(value) && shared[Number(value)] !== undefined);
       value = shared[Number(value)]!;
@@ -139,14 +145,14 @@ function workbook(buffer: Uint8Array) {
 }
 
 export async function readStatementWithMeta(
-  platform: Platform,
+  format: Platform | "csv" | "xlsx",
   bytes: Uint8Array,
   password?: string,
 ): Promise<StatementReadResult> {
   let rows: string[][];
   try {
     check(bytes.length <= maxInput);
-    if (platform === "wechat") {
+    if (format === "wechat" || format === "xlsx") {
       if (bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
         check(bytesToHex(bytes.subarray(0, 8)) === "d0cf11e0a1b11ae1");
         if (!password) throw new ImportError("请提供工作簿解密密码");
@@ -172,9 +178,14 @@ export async function readStatementWithMeta(
     throw new ImportError("文件格式、编码或密码错误");
   }
   check(rows.length <= 60000);
-  const expected = headers[platform].split(" ");
-  const start = rows.findIndex((row) => row && expected.every((key) => row.some((cell) => cell.trim() === key)));
-  check(start >= 0);
+  const candidates: Platform[] = format === "csv" || format === "xlsx" ? ["wechat", "alipay"] : [format];
+  const matches = candidates.map(platform => {
+    const expected = headers[platform].split(" ");
+    const start = rows.findIndex(row => row && expected.every(key => row.some(cell => cell.trim() === key)));
+    return { platform, start };
+  }).filter(match => match.start >= 0);
+  check(matches.length === 1);
+  const { platform, start } = matches[0]!;
   const names = rows[start]!.map((cell) => cell.trim());
   check(names.every((name) => name.length <= 128) && new Set(names.filter(Boolean)).size === names.filter(Boolean).length);
   const records: RecordLine[] = [];
@@ -199,7 +210,7 @@ export async function readStatementWithMeta(
     records.push({ line: index + 1, fields });
   }
   check(records.length > 0 && records.length <= 50000);
-  return { records, truncatedFooterLines };
+  return { platform, records, truncatedFooterLines };
 }
 
 export async function readStatement(platform: Platform, bytes: Uint8Array, password?: string) {

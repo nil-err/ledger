@@ -35,7 +35,7 @@ docker compose up -d --no-build --wait
 curl -fsS "http://127.0.0.1:${LEDGER_PORT:-8080}/health"
 ```
 
-- `/health` 与 `/healthz` 会实时执行 SQLite `SELECT 1` 探活，数据库不可读或异常时返回 HTTP `503`。
+- `/health` 与 `/healthz` 会实时执行 SQLite `SELECT 1` 探活，数据库不可读或异常时返回 HTTP `503`。启动和每小时维护会统计缺失或大小异常的活跃对象，`/health` 的 `damaged_objects` 和设置页显示最近检查结果。关联原件异常会阻止该批次追加分片与提交，恢复后用 `--verify` 完整校验。
 - 服务端每小时自动清理过期 OAuth 凭证并扫描清理未被引用的孤儿对象文件；未捕获异常仅输出脱敏后的结构化 JSON 日志（方法、路径、错误类型与堆栈摘要，不打印请求体与凭证）。
 
 ## 浏览器首次使用

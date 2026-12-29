@@ -2,8 +2,20 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage } from "node:http";
 import { identifier, type Config, type Rule } from "./config";
 import { ledgerClient } from "./ledger-client";
-import { letterroostClient, maxAttachment, type Attachment, type Envelope } from "./letterroost-client";
+import { letterroostClient, UpstreamError, maxAttachment, type Attachment, type Envelope } from "./letterroost-client";
 import { parsers } from "./parsers";
+
+const maxTotal = 64 * 1024 * 1024;
+
+function diagnose(err: unknown, event_id: string | undefined, stage: string) {
+  const status = err instanceof UpstreamError ? err.status : undefined;
+  const client = status !== undefined && status >= 400 && status < 500 && ![408, 425, 429].includes(status);
+  const category = status ? "upstream_http" : stage === "parse" ? "statement_invalid" :
+    err instanceof TypeError ? "network" : err instanceof DOMException ? "timeout" :
+    stage === "attachment" ? "attachment_invalid" : "ingest_failed";
+  console.error(JSON.stringify({ event_id, stage, category, upstream_status: status }));
+  return client || category === "statement_invalid" || category === "attachment_invalid" ? 422 : 502;
+}
 
 const maxBody = 2 * 1024 * 1024;
 
@@ -39,7 +51,7 @@ function allowed(event: { account?: Account; account_id?: unknown; sensitivity?:
 
 function route(rule: Rule, { event_type, account_id, message }: Envelope) {
   if (rule.event_type !== event_type || (rule.account_id && rule.account_id !== account_id) ||
-      (rule.folder && !(message.folders ?? [message.folder]).includes(rule.folder)) ||
+      (rule.folder && !(message.folders ?? [message.folder]).some(f => f === rule.folder || (typeof f === "string" && f.startsWith(rule.folder + "/")))) ||
       (rule.from_contains && !message.from.toLowerCase().includes(rule.from_contains.toLowerCase())) ||
       (rule.subject_regex && !new RegExp(rule.subject_regex, "iu").test(message.subject))) return [];
   if (!rule.attachment_extensions) return [{ rule }];
@@ -61,6 +73,8 @@ export function bridgeServer(config: Config) {
     }
     if (req.method === "GET" && req.url === "/health") return reply(200, { ok: true });
     if (req.method !== "POST" || req.url !== "/webhook/letterroost") return reply(404, { error: "not_found" });
+    let eventId: string | undefined;
+    let stage = "envelope";
     try {
       const bytes = await readBody(req);
       if (!bytes) return reply(413, { error: "payload_too_large" });
@@ -84,41 +98,64 @@ export function bridgeServer(config: Config) {
             m.attachments.some(a => !identifier(a?.id) || typeof a.filename !== "string") ||
             new Set(m.attachments.map(a => a.id)).size !== m.attachments.length)))
         return reply(400, { error: "invalid_envelope" });
+      eventId = event.event_id;
       const jobs: { rule: Rule; attachment?: Attachment }[] = config.rules.flatMap(r => route(r, event));
       if (!jobs.length) return reply(200, { skipped: "no_rule_match" });
-      if (typeof m.message_id !== "string" || !m.message_id.trim() || !Number.isFinite(Date.parse(m.date)))
+      if ((m.message_id != null && typeof m.message_id !== "string") || !Number.isFinite(Date.parse(m.date)))
         return reply(400, { error: "missing_message_identity" });
+      const header = m.message_id?.trim() ? m.message_id : undefined;
+      m.message_id = header ?? `letterroost:${account_id}:${m.id}`;
 
-      // First matching rule per original/body. Verify every selected file
-      // before creating even the first batch from a multi-file delivery.
-      const files = new Map<string, Attachment & { bytes: Buffer }>();
+      // Bound the delivery before writes, then verify and stage each original independently.
+      const files = new Set<string>();
       let total = 0;
       for (const { attachment } of jobs) {
         if (!attachment || files.has(attachment.id)) continue;
-        total += attachment.size;
-        if (total > maxAttachment || files.size >= 32) return reply(413, { error: "attachments_too_large" });
-        const bytes = await mail.fetchAttachment(m.id, attachment);
-        files.set(attachment.id, { ...attachment, bytes });
+        files.add(attachment.id);
+        if (Number.isSafeInteger(attachment.size) && attachment.size > 0 && attachment.size <= maxAttachment)
+          total += attachment.size;
+        if (total > maxTotal || files.size > 32) return reply(413, { error: "attachments_too_large" });
       }
       const needText = jobs.some(j => j.rule.parser === "credit-card-summary" ||
         (j.rule.bank_kind && j.attachment?.filename.toLowerCase().endsWith(".csv")));
-      const message = needText && !m.text_body ? await mail.fetchMessage(m.id) : undefined;
-      if (message && (message.account_id !== account_id || message.message_id_header !== m.message_id))
+      stage = "message";
+      const message = needText && (!m.text_body || m.text_body_truncated) ? await mail.fetchMessage(m.id) : undefined;
+      if (message && (message.account_id !== account_id || (header && message.message_id_header !== header)))
         return reply(422, { error: "message_mismatch" });
 
       const seen = new Set<string>();
+      const staged = new Set<string>();
+      let failed = 0, status = 200;
       for (const { rule, attachment } of jobs) {
-        const key = attachment?.sha256 ?? "body";
+        const key = attachment ? "file:" + attachment.id : "body";
         if (seen.has(key)) continue;
         seen.add(key);
-        const profile = await ledger.mapping(rule);
-        const parsed = await parsers[rule.parser].parse({ envelope: event, rule, profile, message,
-          ...(attachment ? { attachment: files.get(attachment.id)! } : {}) });
-        await ledger.stage(event, rule, parsed);
+        try {
+          if (attachment && attachment.size > maxAttachment) {
+            failed++;
+            status = Math.max(status, 413);
+            continue;
+          }
+          stage = "attachment";
+          const original = attachment && { ...attachment, bytes: await mail.fetchAttachment(m.id, attachment) };
+          const digest = original?.sha256 ?? "body";
+          if (staged.has(digest)) continue;
+          stage = "mapping";
+          const profile = await ledger.mapping(rule);
+          stage = "parse";
+          const parsed = await parsers[rule.parser].parse({ envelope: event, rule, profile, message,
+            ...(original ? { attachment: original } : {}) });
+          stage = "stage";
+          await ledger.stage(event, rule, parsed);
+          staged.add(digest);
+        } catch (err) {
+          failed++;
+          status = Math.max(status, diagnose(err, eventId, stage));
+        }
       }
-      reply(200, { ok: true });
-    } catch {
-      reply(502, { error: "ingest_failed" });
+      reply(status, { ok: !failed, succeeded: staged.size, failed, ...(failed ? { error: "ingest_failed" } : {}) });
+    } catch (err) {
+      reply(diagnose(err, eventId, stage), { error: "ingest_failed" });
     }
   });
 }

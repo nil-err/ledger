@@ -68,9 +68,9 @@ export function mapping(input: unknown): Mapping {
 }
 
 function cents(text: string) {
-  const parts = /^[¥￥]?(\d+)(?:\.(\d{1,2}))?$/.exec(text.trim());
+  const parts = /^[¥￥]?(\d+|\d{1,3}(?:,\d{3})+)(?:\.(\d{1,2}))?$/.exec(text.trim());
   if (!parts) throw new ImportError("金额格式错误");
-  const value = Number(parts[1] + (parts[2] ?? "").padEnd(2, "0"));
+  const value = Number(parts[1]!.replaceAll(",", "") + (parts[2] ?? "").padEnd(2, "0"));
   if (!Number.isSafeInteger(value)) throw new ImportError("金额越界");
   return value;
 }
@@ -152,7 +152,7 @@ function funding(row: Row, method: string, config: Mapping) {
     return;
   }
   for (const part of sources) {
-    const match = /^(.+?)\s*[¥￥](\d+(?:\.\d{1,2})?)$/.exec(part);
+    const match = /^(.+?)\s*[¥￥]((?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?)$/.exec(part);
     if (!match) return "unsplit_payment";
     const id = account(match[1]!.trim());
     const value = cents(match[2]!);
@@ -286,27 +286,31 @@ export function mapRecords(
   const rows: Row[] = [];
   const review: { line: number; reason: string; held: boolean }[] = [];
   const details = [];
+  const errors: { line: number; reason: string }[] = [];
   let first = "";
   let last = "";
   const seen = new Map<string, string>();
   for (const record of records) {
+    let normalized;
     try {
-      const { row, reason, held } = normalize(platform, record, config);
-      const day = row.occurred_at.slice(0, 10);
-      if (!first || day < first) first = day;
-      if (day > last) last = day;
-      details.push({ line: record.line, reason, held, row });
-      if (reason) review.push({ line: record.line, reason, held });
-      const previous = seen.get(row.source_row_key);
-      const raw = JSON.stringify(row.raw_payload);
-      if (previous && previous !== raw) throw new ImportError("交易单号重复且原文冲突");
-      if (previous && !row.external_trade_no) throw new ImportError("缺少交易单号且原文重复");
-      seen.set(row.source_row_key, raw);
-      rows.push(row);
+      normalized = normalize(platform, record, config);
     } catch (e) {
-      if (e instanceof ImportError) throw new ImportError("第 " + record.line + " 行" + e.message);
-      throw e;
+      if (!(e instanceof ImportError)) throw e;
+      errors.push({ line: record.line, reason: e.message });
+      continue;
     }
+    const { row, reason, held } = normalized;
+    const day = row.occurred_at.slice(0, 10);
+    if (!first || day < first) first = day;
+    if (day > last) last = day;
+    details.push({ line: record.line, reason, held, row });
+    if (reason) review.push({ line: record.line, reason, held });
+    const previous = seen.get(row.source_row_key);
+    const raw = JSON.stringify(row.raw_payload);
+    if (previous && previous !== raw) throw new ImportError("交易单号重复且原文冲突");
+    if (previous && !row.external_trade_no) throw new ImportError("缺少交易单号且原文重复");
+    seen.set(row.source_row_key, raw);
+    rows.push(row);
   }
   return {
     platform,
@@ -318,6 +322,8 @@ export function mapRecords(
     mappingHash: sha(JSON.stringify(config)),
     rows,
     review,
+    errors,
+    error_count: errors.length,
     period: { first, last },
     channel: config.channel_account_id,
     source: config.source_account_id,
@@ -344,6 +350,8 @@ export async function prepareFile(
     }
   }
   if (!/\.(csv|xlsx)$/i.test(name)) throw new ImportError("请选择一份微信 XLSX、支付宝 CSV 或单文件 ZIP");
-  const bill = await prepare(/\.xlsx$/i.test(name) ? "wechat" : "alipay", bytes, config, passwords.xlsx);
-  return { ...bill, extension: extension ?? bill.extension, original: input, hash: sha(input) };
+  const format = /\.xlsx$/i.test(name) ? "xlsx" : "csv";
+  const { platform, records, truncatedFooterLines } = await readStatementWithMeta(format, bytes, passwords.xlsx);
+  const bill = mapRecords(platform, input, records, config, truncatedFooterLines);
+  return { ...bill, extension: extension ?? "." + format };
 }

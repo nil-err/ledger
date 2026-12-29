@@ -89,6 +89,7 @@ function loadStaticAssets(root: string): StaticAssetHandler {
 export function runMaintenance(db: LedgerDb, objects: FileObjectStore, clock: ClockPort) {
   const oauthCleaned = cleanupOAuthCredentials(db, clock);
   const objectsCleaned = sweepOrphanObjects(db, objects);
+  verifyActiveObjectReferences(db, objects, { reportDamage: true });
   return { oauthCleaned, objectsCleaned };
 }
 
@@ -135,7 +136,10 @@ export async function openLedger(
 
     migrate(db, options.migrationsDir ?? "migrations");
     const objects = new FileObjectStore(objectsDir);
-    verifyActiveObjectReferences(db, objects);
+    verifyActiveObjectReferences(db, objects, { reportDamage: true });
+    if (objects.damagedObjectCount) {
+      console.warn(JSON.stringify({ event: "object_damage", damaged_objects: objects.damagedObjectCount }));
+    }
 
     const env: LedgerEnv = {
       ...config,
@@ -182,7 +186,7 @@ export async function openLedger(
             const alive = db.get<{ alive: number }>("SELECT 1 AS alive");
             const ok = alive?.alive === 1;
             response = Response.json(
-              { status: ok ? "ok" : "error" },
+              { status: ok ? "ok" : "error", damaged_objects: objects.damagedObjectCount },
               { status: ok ? 200 : 503, headers: { "Cache-Control": "no-store" } },
             );
           } catch (healthErr) {

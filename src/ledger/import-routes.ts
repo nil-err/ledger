@@ -79,7 +79,7 @@ export function registerImportRoutes(app: Hono<WebEnv>, { clock }: AppDeps) {
 
   app.post(patPath + "/:batchId/chunks", upload, async (c) => {
     const { args, draftPatId } = await uploadInput(c);
-    return c.json(ingestImportChunk(actor(c, true), c.req.param("batchId")!, args, draftPatId));
+    return c.json(ingestImportChunk(actor(c, true), c.req.param("batchId")!, args, draftPatId, c.env.OBJECTS));
   });
 
   app.put(patPath + "/:batchId/original", upload, async (c) => {
@@ -114,7 +114,7 @@ export function registerImportRoutes(app: Hono<WebEnv>, { clock }: AppDeps) {
     }),
   );
   app.post(web + "/:batchId/chunks", async (c) =>
-    c.json(ingestImportChunk(actor(c, false), c.req.param("batchId")!, await webInput(c), null)),
+    c.json(ingestImportChunk(actor(c, false), c.req.param("batchId")!, await webInput(c), null, c.env.OBJECTS)),
   );
 
   // Draft-only and imports:ingest credentials cannot read originals, list, review, commit, or roll back.

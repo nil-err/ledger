@@ -1,10 +1,11 @@
+import { spawnSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { openLedger } from "../../selfhost/server";
 import { mailSource } from "../../src/letterroost-url";
 import { ali, csv, wx, xlsx } from "../../statements/fixtures";
@@ -60,6 +61,14 @@ async function start(config: Partial<Config> = {}) {
   return { calls, site };
 }
 
+it("reports startup failures without echoing credentials", () => {
+  const proc = spawnSync(process.execPath, ["dist/letterroost/main.mjs"], {
+    env: { LETTERROOST_PAT: pat, LETTERROOST_WEBHOOK_SECRET: secret }, encoding: "utf8",
+  });
+  expect(proc.status).toBe(1);
+  expect(JSON.parse(proc.stderr)).toEqual({ stage: "startup", category: "invalid_configuration" });
+});
+
 it("rejects unsigned, stale, oversized and byte-modified requests before routing", async () => {
   const { site, calls } = await start();
   expect((await fetch(site + "/health")).status).toBe(200);
@@ -110,18 +119,53 @@ it("drops work, ambiguous and non-allowlisted accounts without either service se
   expect(calls).toEqual([]);
 });
 
-it("verifies all original bytes, both hashes and sizes before the first Ledger request", async () => {
+it("rejects each invalid original before its Ledger request", async () => {
   const letterroost = await listen(createServer((req, res) => {
     if (!req.url?.endsWith("/missing")) res.setHeader("X-LetterRoost-SHA256", req.url?.endsWith("/bad") ? "0".repeat(64) : file.sha256);
     res.end(req.url?.endsWith("/corrupt") ? Buffer.alloc(original.length) : original);
   }));
-  const { site, calls } = await start({ letterroost });
+  const { site, calls } = await start({ letterroost, rules: [rules().rules[0]!] });
   for (const change of [{ id: "missing" }, { id: "bad" }, { id: "corrupt" }, { id: "other", sha256: "1".repeat(64) },
     { id: "other", size: file.size - 1 }, { id: "other", size: 33 * 1024 * 1024 }]) {
-    const response = await post(site, { ...event, message: { ...event.message, attachments: [file, { ...file, ...change }] } });
-    expect(response.ok).toBe(false);
+    const response = await post(site, { ...event, message: { ...event.message, attachments: [{ ...file, ...change }] } });
+    expect(response.status).toBe(change.size && change.size > 32 * 1024 * 1024 ? 413 : 422);
   }
   expect(calls).toEqual([]);
+});
+
+it("refetches truncated text without RFC headers, routes descendants only and sanitizes failures", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  onTestFinished(() => log.mockRestore());
+  let status = 200, reads = 0;
+  const letterroost = await listen(createServer((_req, res) => {
+    reads++;
+    res.writeHead(status).end(JSON.stringify({ message: { id: event.message.id, account_id: event.account.id,
+      account_sensitivity: "personal", text_body: text } }));
+  }));
+  const ledger = await listen(createServer((req, res) =>
+    res.end(JSON.stringify(req.method === "GET" ? { space_id: "space_demo", profiles: [] } : {}))));
+  const { site } = await start({ letterroost, ledger, rules: [rules().rules[2]!] });
+  const message = { ...event.message, folders: ["Statements/demo"], message_id: undefined,
+    text_body: "truncated-private", text_body_truncated: true };
+  expect(await (await post(site, { ...event, message: { ...message, folders: ["StatementsOther"] } })).json())
+    .toEqual({ skipped: "no_rule_match" });
+  expect((await post(site, { ...event, message })).status).toBe(200);
+  expect(reads).toBe(1);
+  for (status of [401, 429, 500]) {
+    expect((await post(site, { ...event, message })).status).toBe(status === 401 ? 422 : 502);
+    expect(JSON.parse(String(log.mock.lastCall?.[0]))).toMatchObject({ stage: "message", event_id: event.event_id, upstream_status: status });
+  }
+  for (const value of [pat, secret, message.text_body, text]) expect(JSON.stringify(log.mock.calls)).not.toContain(value);
+});
+
+it("distinguishes per-file and delivery limits", async () => {
+  const { site, calls } = await start({ rules: [rules().rules[0]!] });
+  const send = (count: number) => post(site, { ...event, message: { ...event.message,
+    attachments: Array.from({ length: count }, (_, i) => ({ ...file, id: "demo_" + i, size: 32 * 1024 * 1024 })) } });
+  expect((await send(3)).status).toBe(413);
+  expect(calls).toHaveLength(0);
+  expect((await send(2)).status).toBe(502);
+  expect(calls).toHaveLength(2);
 });
 
 it("accepts explicit duplicate receipts but never treats conflicting content as a replay", async () => {
@@ -153,14 +197,18 @@ it("supports wallet XLSX and reconciled single-account bank CSV and rejects ambi
   const parsed = await parsers["generic-original"].parse({ envelope, rule: wallet!, profile: { kind: "wallet" },
     attachment: { ...file, filename: "demo.xlsx", bytes: xlsx(wx) } });
   expect(parsed.rows[0]).toMatchObject({ source_account_id: "wallet_demo", amount_cents: 325 });
-  const bank = await parsers["generic-original"].parse({
+  const bankInput = {
     envelope: { ...envelope, message: { ...event.message, text_body: text.replace("901.21", "1,001.21") } },
     rule: { ...first!, source_platform: "bank_demo", bank_kind: "credit_card", patterns: summary!.patterns! },
     profile: { kind: "bank", currency: "CNY", events: { purchase: "expense" },
       columns: { date: "day", account: "name", debit: "out", credit: "in", event: "type", reference: "ref" },
       accounts: { example: { source_account_id: "wallet_demo", funding_account_id: "acct_demo_01", debit: "out" } } },
     attachment: { ...file, bytes: Buffer.from("day,name,out,in,type,ref\n2026-05-10,example,1.20,,purchase,ref_demo") },
-  });
+  } as const;
+  const bank = await parsers["generic-original"].parse(bankInput);
+  const review = await parsers["generic-original"].parse({ ...bankInput,
+    attachment: { ...bankInput.attachment, bytes: Buffer.from("day,name,out,in,type,ref\n2026-05-10,example,1.20,,unknown,ref_demo") } });
+  expect(review).toMatchObject({ rows: [], original: { filename: "statement.csv" } });
   expect(bank.rows[0]).toMatchObject({ bank_kind: "credit_card", amount_cents: 120, funding_account_id: "acct_demo_01" });
   await expect(parsers["credit-card-summary"].parse({ rule: summary!,
     envelope: { ...envelope, message: { ...event.message, text_body: text + "\nOpening: 4" } } })).rejects.toThrow();
@@ -217,7 +265,7 @@ it("stages immutable originals, mapped rows and evidence over HTTP with a space-
     if (req.headers.authorization) requests.push(req.method + " " + req.url!.split("?")[0]);
   });
   const ordinary = await (await web("tokens", { name: "ordinary" })).json() as { token: string };
-  const invalid = await start({ ledger, letterroost, token: ordinary.token, ...config });
+  const invalid = await start({ ledger, letterroost, token: ordinary.token, ...config, rules: [config.rules[0]!] });
   expect((await post(invalid.site, event)).ok).toBe(false);
   expect(requests).toEqual(["GET /api/" + base + "/import-mappings"]);
   const { site } = await start({ ledger, letterroost, token, ...config });
@@ -232,7 +280,7 @@ it("stages immutable originals, mapped rows and evidence over HTTP with a space-
   };
   server.prependListener("request", interrupt);
   expect((await post(site, payload)).ok).toBe(false);
-  expect(db.all("SELECT status, chunk_count FROM import_batches")).toEqual([{ status: "draft", chunk_count: 0 }]);
+  expect(db.all("SELECT status, chunk_count FROM import_batches")).toEqual(Array(2).fill({ status: "draft", chunk_count: 0 }));
   expect(Buffer.from(objects.read(file.sha256)!)).toEqual(original);
   expect((await post(site, payload)).status).toBe(200);
   const batches = () => db.all<{ id: string; filename: string; status: string; row_count: number; chunk_count: number }>(
@@ -279,4 +327,18 @@ it("stages immutable originals, mapped rows and evidence over HTTP with a space-
   });
   expect(inject.status).toBe(409);
   expect(batches()).toEqual(before);
+
+  const received = validateRules({ ...config, rules: [{ ...config.rules[0]!, event_type: "mail.received", attachment_extensions: ["zip"] }] });
+  const zipSite = await start({ ledger, letterroost, token, ...received });
+  const mixed = { ...event, event_type: "mail.received", message: { ...event.message, message_id: undefined,
+    folders: ["Statements/demo"], attachments: [
+      { ...file, id: "empty", filename: "empty.zip", size: 0 },
+      { ...file, filename: "demo.zip" },
+    ] } };
+  for (const event_id of ["first", "replay"]) {
+    const response = await post(zipSite.site, { ...mixed, event_id });
+    expect(response.status).toBe(422);
+    expect(await response.json()).toMatchObject({ succeeded: 1, failed: 1 });
+  }
+  expect(batches().filter(b => b.filename === "demo.zip")).toMatchObject([{ row_count: 0, status: "draft" }]);
 });

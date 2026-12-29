@@ -129,6 +129,14 @@ it("uploads through imports:draft, retries lost creation and chunk replies, clea
     await expect(draft.upload(changed, id, () => {}, localPreview(changed, origin, space, id).upload_confirmation)).rejects.toThrow("409");
     expect((await upload(statement, id, () => {})).row_count).toBe(51);
     expect(objects.stat(statement.hash)).not.toBeNull();
+    objects.delete(statement.hash);
+    const blocked = await request(`/api/spaces/${space}/import-batches/${id}/commit`, {
+      method: "POST", headers: session, body: "{}",
+    });
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toMatchObject({ error: "import_original_missing" });
+    expect((await api.preview(id)).status).toBe("draft");
+    objects.put(statement.original);
     expect((await finish("rollback", id)).status).toBe("rolled_back");
     // L-10: Rolling back immediately cleans up the unreferenced original object file on disk.
     expect(objects.stat(statement.hash)).toBeNull();
