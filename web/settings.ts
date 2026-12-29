@@ -13,6 +13,25 @@ import {
 } from "./dictionaries";
 import { formatDateTime } from "./format";
 import type { SettingsSection } from "./router";
+import {
+  copyToClipboard,
+  createPlatformIcon,
+  extractSecretFromOtpAuthUri,
+  formatTokenPrefixDisplay,
+  getReauthRemaining,
+  isLegacyDayGrantPrefix,
+  LOW_RECOVERY_CODES_THRESHOLD,
+  openDangerConfirmModal,
+  openOneTimeTokenModal,
+  openRecoveryCodesModal,
+  platformDisplayLabel,
+  resolveDeviceLabel,
+  resolveSessionPlatform,
+  sortSessions,
+  type DayGrantItem,
+  type ReauthStateStore,
+  type SessionSummary,
+} from "./security";
 import { createThemeSwitcher } from "./theme";
 import { field, node, textInput } from "./ui";
 
@@ -60,13 +79,6 @@ interface CreatedPatToken extends SettingsPatToken {
   token: string;
 }
 
-interface DayGrantItem {
-  id: string;
-  created_at: string;
-  expires_at: string;
-  revoked_at: string | null;
-}
-
 interface DayGrantsResponse {
   enabled: boolean;
   grants: DayGrantItem[];
@@ -77,10 +89,12 @@ export interface SettingsUiDeps {
   download(path: string): Promise<Blob>;
   inform(text: string, isError?: boolean): void;
   reload(message?: string): Promise<void>;
+  requestReauth(): Promise<void>;
   onSelectSpace(spaceId: string): Promise<void>;
   onSectionChange(section: SettingsSection): void;
   onPasswordChanged(nextCsrfToken: string): void;
   onSessionsRevoked(): Promise<void>;
+  onTotpDisabled(): Promise<void>;
   buildJoinForm(): HTMLElement;
 }
 
@@ -466,29 +480,105 @@ function invitePanel(
   return panel;
 }
 
-function passwordAndSessionsPanel(totpEnabled: boolean, deps: SettingsUiDeps) {
-  const panel = section("密码与登录设备");
-  panel.append(
+function reauthStatusBar(reauthStore: ReauthStateStore, deps: SettingsUiDeps) {
+  const bar = node("div", undefined, "reauth-status-bar");
+  bar.setAttribute("role", "status");
+
+  const pill = node("span", "", "badge reauth-pill");
+  const desc = node("span", "", "muted detail");
+  const verifyBtn = actionBtn("立即复验", deps.inform, async () => {
+    await deps.requestReauth();
+    deps.inform("安全复验已通过，10 分钟内有效。");
+  });
+  verifyBtn.className = "reauth-trigger-btn";
+
+  const left = node("div", undefined, "reauth-status-main");
+  left.append(pill, desc);
+  bar.append(left, verifyBtn);
+
+  let timer: number | null = null;
+  let unsubscribe: (() => void) | null = null;
+
+  const stopTimer = () => {
+    if (timer !== null) {
+      window.clearInterval(timer);
+      timer = null;
+    }
+  };
+
+  const renderState = () => {
+    if (bar.dataset.mounted === "true" && !bar.isConnected) {
+      stopTimer();
+      unsubscribe?.();
+      unsubscribe = null;
+      return;
+    }
+    const status = getReauthRemaining(reauthStore.get());
+    if (status.active) {
+      bar.classList.add("is-active");
+      pill.className = "badge badge-gain reauth-pill ds-num";
+      pill.textContent = `安全复验有效 · 剩余 ${status.countdown}`;
+      desc.textContent = "10 分钟窗口内执行敏感操作无需重复输入密码。";
+      verifyBtn.hidden = true;
+      if (timer === null) {
+        timer = window.setInterval(renderState, 1000);
+      }
+    } else {
+      stopTimer();
+      bar.classList.remove("is-active");
+      pill.className = "badge reauth-pill";
+      pill.textContent = "未复验";
+      desc.textContent = "修改密码、踢出设备、管理两步验证或令牌时将弹窗验证当前密码（10 分钟内有效）。";
+      verifyBtn.hidden = false;
+    }
+  };
+
+  unsubscribe = reauthStore.subscribe(() => renderState());
+  renderState();
+  queueMicrotask(() => {
+    bar.dataset.mounted = "true";
+  });
+  return bar;
+}
+
+function loginAndTotpPanel(
+  user: { id: string; display_name: string; is_admin: boolean },
+  totpEnabled: boolean,
+  initialRemainingCodes: number,
+  deps: SettingsUiDeps,
+) {
+  const panel = section("登录与两步验证");
+  let remainingCodes = initialRemainingCodes;
+
+  // --- Sub-block 1: Account & Password ---
+  const pwBlock = node("div", undefined, "security-subblock");
+  const pwHead = node("div", undefined, "security-subhead");
+  pwHead.append(
+    node("h3", "账户与密码"),
+    node("span", `当前账号：${user.display_name}`, "badge"),
+  );
+  pwBlock.append(
+    pwHead,
     node(
       "p",
-      "修改密码后会立即注销其他设备的 Web 登录会话与 OAuth 授权（当前浏览器保持登录）；个人访问令牌（PAT）与 LifeLog 对账令牌不受影响，如需作废请在下方列表单独吊销。",
-      "muted",
+      "修改密码后会立即注销其他设备的 Web 登录会话与 OAuth 授权（含移动端会话，当前浏览器保持登录）；个人访问令牌（PAT）与 LifeLog 对账令牌不受影响，如需作废请在下方列表单独吊销。",
+      "muted detail",
     ),
   );
 
   const currentPw = passwordInput("current_password", "current-password");
   const newPw = passwordInput("new_password", "new-password");
   const confirmPw = passwordInput("confirm_password", "new-password");
-  const code = totpCodeInput(true);
+  const pwTotpCode = totpCodeInput(true);
 
-  const fields: HTMLElement[] = [
+  const pwFields: HTMLElement[] = [
     field("当前密码", currentPw),
     field("新密码（至少 12 位）", newPw),
     field("确认新密码", confirmPw),
-    ...(totpEnabled ? [field("动态验证码", code)] : []),
+    ...(totpEnabled ? [field("动态验证码", pwTotpCode)] : []),
   ];
 
-  const pwForm = formBlock("修改密码", fields, deps.inform, async () => {
+  const pwForm = formBlock("修改密码", pwFields, deps.inform, async () => {
     if (newPw.value !== confirmPw.value) {
       throw new Error("两次输入的新密码不一致。");
     }
@@ -498,125 +588,368 @@ function passwordAndSessionsPanel(totpEnabled: boolean, deps: SettingsUiDeps) {
     const payload: Record<string, unknown> = {
       current_password: currentPw.value,
       new_password: newPw.value,
-      ...(totpEnabled ? { code: code.value.trim() } : {}),
+      ...(totpEnabled ? { code: pwTotpCode.value.trim() } : {}),
     };
     const res = await deps.api<{ ok: boolean; csrf_token: string }>("/api/web/password", "POST", payload);
-    currentPw.value = newPw.value = confirmPw.value = code.value = "";
+    currentPw.value = newPw.value = confirmPw.value = pwTotpCode.value = "";
     deps.onPasswordChanged(res.csrf_token);
     deps.inform("密码已修改，其他设备的 Web 登录会话与 OAuth 授权已失效；PAT 与 LifeLog 对账令牌需在下方单独吊销。");
   });
+  pwBlock.append(pwForm);
 
-  const revokeBox = node("div", undefined, "danger-zone");
-  const revokeText = node("div");
-  revokeText.append(
-    node("strong", "注销全部 Web 会话与 OAuth 授权"),
+  // --- Sub-block 2: TOTP & 8 Recovery Codes ---
+  const totpBlock = node("div", undefined, "security-subblock");
+
+  function renderTotpContent() {
+    totpBlock.replaceChildren();
+    const head = node("div", undefined, "security-subhead");
+    const badges = node("div", undefined, "badge-row");
+    badges.append(node("span", totpEnabled ? "已启用" : "未启用", totpEnabled ? "badge badge-gain" : "badge"));
+    if (totpEnabled) {
+      const low = remainingCodes <= LOW_RECOVERY_CODES_THRESHOLD;
+      badges.append(
+        node(
+          "span",
+          `剩余恢复码 ${remainingCodes} / 8 组`,
+          `badge ds-num${low ? " badge-warn" : ""}`,
+        ),
+      );
+    }
+    head.append(node("h3", "两步验证（TOTP）"), badges);
+    totpBlock.append(head);
+
+    if (!totpEnabled) {
+      const startPw = passwordInput("password", "current-password");
+      totpBlock.append(
+        node(
+          "p",
+          "使用手机验证器扫码绑定。启用后登录和修改密码需要输入 6 位动态验证码，确认激活后将一次性展示 8 组高熵恢复码。",
+          "muted detail",
+        ),
+        formBlock("启用两步验证", [field("当前密码", startPw)], deps.inform, async () => {
+          const { uri } = await deps.api<{ uri: string; recovery?: string }>("/api/web/totp/start", "POST", {
+            password: startPw.value,
+          });
+          startPw.value = "";
+          renderEnrollmentStep(uri);
+        }),
+      );
+      return;
+    }
+
+    if (remainingCodes <= LOW_RECOVERY_CODES_THRESHOLD) {
+      totpBlock.append(
+        node(
+          "div",
+          `剩余恢复码不足（仅剩 ${remainingCodes} 组），建议立即重新生成 8 组一次性恢复码并离线保管。`,
+          "inline-callout",
+        ),
+      );
+    } else {
+      totpBlock.append(
+        node(
+          "p",
+          "两步验证已保护你的账号登录与密码修改。丢失验证器时可使用一次性恢复码登录并停用。",
+          "muted detail",
+        ),
+      );
+    }
+
+    const actionsGrid = node("div", undefined, "security-actions-stack");
+
+    // Regenerate 8 recovery codes
+    const regenDet = node("details", undefined, "inline-edit security-action-box");
+    const regenCode = totpCodeInput(true);
+    regenCode.name = "totp_code";
+    regenDet.append(
+      node("summary", "重新生成 8 组恢复码"),
+      node("p", "生成新的 8 组一次性恢复码后，原有的剩余恢复码将立即作废。", "muted detail"),
+      formBlock("重新生成 8 组恢复码", [field("6 位动态验证码", regenCode)], deps.inform, async () => {
+        const res = await deps.api<{ recovery_codes: string[]; remaining_recovery_codes: number }>(
+          "/api/web/totp/recovery-codes",
+          "POST",
+          { totp_code: regenCode.value.trim() },
+        );
+        regenCode.value = "";
+        remainingCodes = res.remaining_recovery_codes;
+        renderTotpContent();
+        openRecoveryCodesModal({
+          title: "新的 8 组一次性恢复码",
+          subtitle: "原有恢复码已全部作废。请立即复制并妥善保存这 8 组新恢复码。",
+          codes: res.recovery_codes,
+          inform: deps.inform,
+        });
+      }),
+    );
+
+    // Disable TOTP (supports TOTP code OR recovery code)
+    const disableDet = node("details", undefined, "inline-edit security-action-box");
+    const disablePw = passwordInput("password", "current-password");
+    let useRecovery = false;
+    const disableFactor = textInput("totp_code", "", "text");
+    disableFactor.className = "ds-num";
+    disableFactor.required = true;
+    const disableFactorLabel = node("span", "6 位动态验证码", "field-title");
+    const disableFactorWrap = node("label");
+    disableFactorWrap.append(disableFactorLabel, disableFactor);
+    const toggleModeBtn = node("button", "改用一次性恢复码", "ghost-btn");
+    toggleModeBtn.type = "button";
+
+    const syncDisableMode = () => {
+      if (useRecovery) {
+        disableFactor.name = "recovery_code";
+        disableFactor.inputMode = "text";
+        disableFactor.autocomplete = "off";
+        disableFactor.removeAttribute("pattern");
+        disableFactor.placeholder = "例如 ABCD-EFGH-JKLM";
+        disableFactorLabel.textContent = "一次性恢复码";
+        toggleModeBtn.textContent = "改用 6 位动态验证码";
+      } else {
+        disableFactor.name = "totp_code";
+        disableFactor.inputMode = "numeric";
+        disableFactor.autocomplete = "one-time-code";
+        disableFactor.pattern = "[0-9]{6}";
+        disableFactor.placeholder = "6 位动态验证码";
+        disableFactorLabel.textContent = "6 位动态验证码";
+        toggleModeBtn.textContent = "改用一次性恢复码";
+      }
+    };
+    syncDisableMode();
+    toggleModeBtn.addEventListener("click", () => {
+      useRecovery = !useRecovery;
+      disableFactor.value = "";
+      syncDisableMode();
+      disableFactor.focus();
+    });
+
+    const disableForm = node("form");
+    const disableSubmit = node("button", "确认停用两步验证", "danger");
+    disableSubmit.type = "submit";
+    disableForm.append(field("当前密码", disablePw), disableFactorWrap, toggleModeBtn, disableSubmit);
+    disableForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void runButton(disableSubmit, deps.inform, async () => {
+        const factorVal = disableFactor.value.trim();
+        await deps.api("/api/web/totp/disable", "POST", {
+          password: disablePw.value,
+          ...(useRecovery ? { recovery_code: factorVal } : { totp_code: factorVal }),
+        });
+        disablePw.value = disableFactor.value = "";
+        await deps.onTotpDisabled();
+      });
+    });
+
+    disableDet.append(
+      node("summary", "停用两步验证"),
+      node(
+        "p",
+        "停用后将立即注销全部设备的登录会话，原有恢复码全部作废（账本数据与 PAT 令牌不受影响）。",
+        "muted detail",
+      ),
+      disableForm,
+    );
+
+    actionsGrid.append(regenDet, disableDet);
+    totpBlock.append(actionsGrid);
+  }
+
+  function renderEnrollmentStep(uri: string) {
+    totpBlock.replaceChildren();
+    const qr = qrcode(0, "M");
+    qr.addData(uri);
+    qr.make();
+    const image = node("img");
+    image.alt = "请用验证器扫描此二维码";
+    image.src = qr.createDataURL(5);
+    const qrWrap = node("div", undefined, "totp-qr-wrap");
+    qrWrap.append(image);
+
+    const secret = extractSecretFromOtpAuthUri(uri);
+    const secretRow = node("div", undefined, "totp-secret-row");
+    if (secret) {
+      const secretCode = node("code", secret, "recovery-code ds-num");
+      const copySecretBtn = actionBtn("复制密钥", deps.inform, async () => {
+        const ok = await copyToClipboard(secret);
+        deps.inform(ok ? "验证器手动密钥已复制。" : "复制失败，请手动选中复制。", !ok);
+      });
+      secretRow.append(node("span", "无法扫码？手动输入密钥：", "muted detail"), secretCode, copySecretBtn);
+    }
+
+    const confirmCode = totpCodeInput(true);
+    confirmCode.name = "totp_code";
+    const enrollActions = node("div", undefined, "actions");
+    enrollActions.append(
+      actionBtn("取消绑定", deps.inform, async () => {
+        renderTotpContent();
+      }),
+    );
+
+    totpBlock.append(
+      node("h3", "扫码绑定验证器"),
+      node("p", "请在 10 分钟内使用验证器扫码，输入 6 位动态验证码完成激活；确认后将一次性展示 8 组恢复码。", "muted detail"),
+      qrWrap,
+      ...(secret ? [secretRow] : []),
+      formBlock("确认启用两步验证", [field("6 位动态验证码", confirmCode)], deps.inform, async () => {
+        const res = await deps.api<{ ok: boolean; recovery_codes: string[]; remaining_recovery_codes: number }>(
+          "/api/web/totp/confirm",
+          "POST",
+          { totp_code: confirmCode.value.trim() },
+        );
+        confirmCode.value = "";
+        openRecoveryCodesModal({
+          title: "两步验证已开启 · 保存 8 组恢复码",
+          subtitle: "其他设备的登录会话已自动退出。请立即复制并离线保存这 8 组一次性恢复码。",
+          codes: res.recovery_codes,
+          inform: deps.inform,
+          onConfirmClose: async () => {
+            await deps.reload("两步验证已开启，请妥善保管 8 组一次性恢复码。");
+          },
+        });
+      }),
+      enrollActions,
+    );
+  }
+
+  renderTotpContent();
+  panel.append(pwBlock, totpBlock);
+  return panel;
+}
+
+function activeSessionsPanel(initialSessions: SessionSummary[], deps: SettingsUiDeps) {
+  const panel = section("活跃设备与会话");
+  let currentSessions = sortSessions(initialSessions);
+
+  const head = node("div", undefined, "security-panel-head");
+  const titleGroup = node("div", undefined, "security-subhead");
+  const countBadge = node("span", "", "badge ds-num");
+  titleGroup.append(node("h2", "活跃设备与会话"), countBadge);
+
+  const revokeAllBtn = node("button", "退出全部设备", "danger");
+  revokeAllBtn.type = "button";
+  revokeAllBtn.addEventListener("click", () => {
+    openDangerConfirmModal({
+      title: "确认退出全部设备",
+      target: `当前账号下的全部 ${currentSessions.length} 台活跃设备（Web 登录会话与 OAuth 授权及移动端会话）`,
+      consequence: "所有设备（包含当前浏览器）将立即退出登录，需要重新输入密码验证。",
+      fallback: "个人访问令牌（PAT）与 LifeLog 对账令牌不受影响，账本数据完好保留；如需作废令牌请在下方列表单独吊销。",
+      confirmLabel: "确认退出全部设备",
+      onConfirm: async () => {
+        await deps.api("/api/web/sessions/revoke-all", "POST", {});
+        await deps.onSessionsRevoked();
+      },
+    });
+  });
+
+  // Replace the default section h2 with structured header row
+  panel.replaceChildren();
+  head.append(titleGroup, revokeAllBtn);
+  panel.append(
+    head,
     node(
       "p",
-      "将立即注销所有设备的 Web 登录会话与 OAuth 授权（当前浏览器也会退出）；个人访问令牌（PAT）与 LifeLog 对账令牌不受影响，如需作废请在下方列表单独吊销。",
+      "Web 浏览器会话为 7 天滑动有效（绝对上限 14 天）；iOS / macOS 原生客户端会话为 30 天滑动有效（绝对上限 90 天）。",
       "muted detail",
     ),
   );
-  const revokeBtn = actionBtn(
-    "注销全部 Web 会话与 OAuth 授权",
-    deps.inform,
-    async () => {
-      if (
-        !window.confirm(
-          "确认注销所有设备的 Web 登录会话与 OAuth 授权？当前浏览器将退出登录；个人访问令牌（PAT）与 LifeLog 对账令牌不受影响，如需作废请在下方列表单独吊销。",
-        )
-      ) {
-        return;
-      }
-      await deps.api("/api/web/sessions/revoke-all", "POST", {});
-      await deps.onSessionsRevoked();
-    },
-    "danger",
-  );
-  revokeBox.append(revokeText, revokeBtn);
 
-  panel.append(pwForm, revokeBox);
-  return panel;
-}
+  const list = node("ul", undefined, "session-list");
+  panel.append(list);
 
-function totpPanel(enabled: boolean, deps: SettingsUiDeps) {
-  const panel = section("两步验证 · " + (enabled ? "已开启" : "未开启"));
-  const password = passwordInput("password", "current-password");
-  const code = totpCodeInput(true);
-  const fields = [field("当前密码", password), ...(enabled ? [field("动态验证码", code)] : [])];
+  async function refreshSessions() {
+    const res = await deps.api<{ sessions: SessionSummary[] }>("/api/web/sessions");
+    currentSessions = sortSessions(res.sessions);
+    renderList();
+  }
 
-  panel.append(
-    node(
-      "p",
-      enabled
-        ? "关闭后所有浏览器都会退出登录，原恢复码将立即失效。"
-        : "使用手机验证器扫码绑定。开启后每次登录和修改密码都需要输入 6 位动态验证码。",
-      "muted",
-    ),
-    formBlock(enabled ? "关闭两步验证" : "开始绑定", fields, deps.inform, async () => {
-      if (enabled) {
-        await deps.api("/api/web/totp/disable", "POST", { password: password.value, code: code.value });
-        location.replace("/");
-        return;
-      }
-      const { uri, recovery } = await deps.api<{ uri: string; recovery: string }>("/api/web/totp/start", "POST", {
-        password: password.value,
-      });
-      password.value = "";
-      const qr = qrcode(0, "M");
-      qr.addData(uri);
-      qr.make();
-      const image = node("img");
-      image.alt = "请用验证器扫描此二维码";
-      image.src = qr.createDataURL(5);
-      const saved = textInput("saved", "yes", "checkbox");
-      saved.required = true;
-      const recoveryText = node("code", recovery, "recovery-code");
-      panel.replaceChildren(
-        node("h2", "绑定验证器"),
-        node("p", "请在 10 分钟内扫码并输入验证码。不要将二维码或恢复码分享给他人。", "muted"),
-        image,
-        node("p", "请妥善保存下方一次性恢复码，离开此页后无法再次查看："),
-        recoveryText,
-        formBlock(
-          "确认开启",
-          [field("我已保存恢复码", saved), field("6 位动态验证码", code)],
-          deps.inform,
-          async () => {
-            await deps.api("/api/web/totp/confirm", "POST", { code: code.value });
-            panel.replaceChildren();
-            await deps.reload("两步验证已开启。");
-          },
-        ),
-        actionBtn("取消", deps.inform, async () => {
-          panel.replaceWith(totpPanel(false, deps));
-        }),
+  function renderList() {
+    countBadge.textContent = `共 ${currentSessions.length} 台`;
+    list.replaceChildren();
+    if (!currentSessions.length) {
+      list.append(node("li", "暂无活跃设备会话。", "muted"));
+      return;
+    }
+    for (const session of currentSessions) {
+      const platform = resolveSessionPlatform(session);
+      const label = resolveDeviceLabel(session);
+      const li = node("li", undefined, `session-row${session.is_current ? " is-current" : ""}`);
+
+      const iconBox = node("div", undefined, "session-platform-icon");
+      iconBox.append(createPlatformIcon(platform));
+
+      const main = node("div", undefined, "session-main");
+      const topLine = node("div", undefined, "session-title-line");
+      topLine.append(
+        node("strong", label),
+        node("span", platformDisplayLabel(platform), "badge"),
+        ...(session.is_current ? [node("span", "当前设备", "badge badge-current")] : []),
       );
-    }),
-  );
+
+      const metaLine = node("div", undefined, "session-meta muted detail ds-num");
+      const metaParts = [
+        `上次活跃 ${session.last_seen_at ? formatDateTime(session.last_seen_at) : "刚刚"}`,
+        `登录于 ${formatDateTime(session.created_at)}`,
+        `滑动过期 ${formatDateTime(session.expires_at)}`,
+        `绝对上限 ${session.absolute_expires_at ? formatDateTime(session.absolute_expires_at) : "—"}`,
+      ];
+      metaLine.textContent = metaParts.join(" · ");
+      main.append(topLine, metaLine);
+
+      const right = node("div", undefined, "session-actions");
+      if (session.is_current) {
+        right.append(node("span", "当前会话", "muted detail"));
+      } else {
+        right.append(
+          actionBtn(
+            "踢出",
+            deps.inform,
+            async () => {
+              await deps.api(`/api/web/sessions/${encodeURIComponent(session.id)}`, "DELETE");
+              await refreshSessions();
+              deps.inform(`已踢出设备「${label}」。`);
+            },
+            "danger",
+          ),
+        );
+      }
+
+      li.append(iconBox, main, right);
+      list.append(li);
+    }
+  }
+
+  renderList();
   return panel;
 }
 
-function patPanel(
+function tokensAndDayGrantsPanel(
   initialTokens: SettingsPatToken[],
+  initialDayGrants: DayGrantsResponse | null,
   spaces: readonly SettingsSpace[],
   selectedSpace: SettingsSpace | undefined,
   deps: SettingsUiDeps,
 ) {
   const spaceNames = new Map(spaces.map((s) => [s.id, s.name]));
-  const panel = section("API 访问令牌（PAT）");
+  const panel = section("API 令牌与单日对账令牌");
   panel.append(
     node(
-      "p",
-      "供自动化工具（如邮件账单桥接）或 MCP 客户端调用接口。令牌仅在创建时展示一次，吊销后立即失效。",
-      "muted",
+      "div",
+      "安全红线：机器令牌（PAT / OAuth 2.1）永不可提交账单入账（commit）；正式入账仅允许人工在网页端或原生 App 核对确认。",
+      "security-redline-banner",
     ),
   );
 
-  const tokenList = node("ul", undefined, "record-list");
-  const generated = node("div", undefined, "generated");
-  generated.hidden = true;
-  generated.setAttribute("role", "status");
-  let revealedTokenId: string | null = null;
+  // --- Sub-block A: PAT ---
+  const patBlock = node("div", undefined, "security-subblock");
+  patBlock.append(
+    node("h3", "个人访问令牌（PAT）"),
+    node(
+      "p",
+      "供自动化工具（如邮件账单桥接）或 MCP 客户端调用接口。明文令牌仅在创建时展示一次，吊销后立即失效。",
+      "muted detail",
+    ),
+  );
+
+  const tokenList = node("ul", undefined, "token-card-list");
 
   const nameInput = textInput("name", "");
   nameInput.required = true;
@@ -651,7 +984,7 @@ function patPanel(
     } else if (mode === "read_only") {
       scopeHint.textContent = "仅可查询账本汇总与明细，不可写入或修改任何数据。";
     } else if (mode === "read_write") {
-      scopeHint.textContent = "可通过 MCP 或 API 读写账本（仍不可直接提交导入草稿，正式入账仅限网页端确认）。";
+      scopeHint.textContent = "可通过 MCP 或 API 读写账本（仍不可直接提交导入草稿，正式入账仅限人工确认）。";
     } else {
       scopeHint.textContent = "供外部工具单次上传指定草稿批次，不可提交正式账。";
     }
@@ -662,7 +995,7 @@ function patPanel(
   const expirySelect = node("select");
   expirySelect.name = "expires_in_days";
   for (const [value, label] of [
-    ["", "长期有效"],
+    ["", "永不过期"],
     ["7", "7 天"],
     ["30", "30 天"],
     ["90", "90 天"],
@@ -671,64 +1004,74 @@ function patPanel(
     expirySelect.add(new Option(label, value));
   }
 
-  function clearRevealed() {
-    revealedTokenId = null;
-    generated.replaceChildren();
-    generated.hidden = true;
-  }
-
-  function renderList(rows: SettingsPatToken[]) {
+  function renderPatList(rows: SettingsPatToken[]) {
     tokenList.replaceChildren();
     if (!rows.length) {
       tokenList.append(node("li", "暂无访问令牌。", "muted"));
       return;
     }
     for (const pat of rows) {
-      const row = node("li");
-      const summary = node("div");
-      const status = pat.revoked_at
-        ? "已吊销"
+      const li = node("li", undefined, "token-card");
+      const body = node("div", undefined, "token-card-body");
+
+      const statusKind = pat.revoked_at
+        ? { text: "已吊销", cls: "badge badge-danger" }
         : pat.expires_at && Date.parse(pat.expires_at) <= Date.now()
-          ? "已过期"
-          : "生效中";
-      const scopeText = pat.scopes.map((s) => SCOPE_LABELS[s] ?? s).join(" + ");
-      const boundText = pat.bound_space_id ? `绑定空间：${spaceNames.get(pat.bound_space_id) ?? "已指定空间"}` : "";
-      const expiryText = pat.expires_at ? `到期 ${formatDateTime(pat.expires_at)}` : "长期有效";
-      const lastUsedText = pat.last_used_at ? `最近使用 ${formatDateTime(pat.last_used_at)}` : "尚未使用";
-      summary.append(
-        node("strong", `${pat.name} · ${status}`),
-        node(
-          "span",
-          [pat.token_prefix + "…", scopeText, boundText, expiryText, lastUsedText].filter(Boolean).join(" · "),
-          "muted detail",
-        ),
-      );
-      row.append(summary);
-      if (!pat.revoked_at) {
-        row.append(
-          actionBtn(
-            "吊销",
-            deps.inform,
-            async () => {
-              if (!window.confirm(`吊销令牌「${pat.name}」？吊销令牌后立即失效，使用该令牌的工具将无法访问。`)) return;
-              await deps.api("/api/tokens/" + pat.id, "DELETE");
-              if (revealedTokenId === pat.id) clearRevealed();
-              await refreshList();
-              deps.inform("访问令牌已吊销并立即失效。");
-            },
-            "danger",
-          ),
-        );
+          ? { text: "已过期", cls: "badge badge-muted" }
+          : { text: "生效中", cls: "badge badge-gain" };
+
+      const row1 = node("div", undefined, "token-card-row1");
+      row1.append(node("strong", pat.name), node("span", statusKind.text, statusKind.cls));
+
+      const row2 = node("div", undefined, "token-card-row2");
+      row2.append(node("code", formatTokenPrefixDisplay(pat.token_prefix), "token-prefix ds-num"));
+      for (const scope of pat.scopes) {
+        row2.append(node("span", SCOPE_LABELS[scope] ?? scope, "badge badge-info"));
       }
-      tokenList.append(row);
+      if (pat.bound_space_id) {
+        row2.append(node("span", `空间：${spaceNames.get(pat.bound_space_id) ?? "已指定空间"}`, "badge"));
+      }
+
+      const row3 = node(
+        "div",
+        [
+          `创建于 ${formatDateTime(pat.created_at)}`,
+          `最后使用 ${pat.last_used_at ? formatDateTime(pat.last_used_at) : "尚未使用"}`,
+          `过期日 ${pat.expires_at ? formatDateTime(pat.expires_at) : "永不过期"}`,
+        ].join(" · "),
+        "muted detail ds-num",
+      );
+
+      body.append(row1, row2, row3);
+      li.append(body);
+      if (!pat.revoked_at) {
+        const revokeBtn = node("button", "吊销", "danger");
+        revokeBtn.type = "button";
+        revokeBtn.addEventListener("click", () => {
+          openDangerConfirmModal({
+            title: "吊销 API 访问令牌",
+            target: `访问令牌「${pat.name}」（${formatTokenPrefixDisplay(pat.token_prefix)}）`,
+            consequence: "吊销后立即失效且无法恢复，使用该令牌的外部脚本或 MCP 客户端将立即失去访问权限。",
+            fallback: "已有账本数据与其他令牌不受影响，可随时创建新令牌替代。",
+            confirmLabel: "确认吊销令牌",
+            onConfirm: async () => {
+              await deps.api("/api/tokens/" + pat.id, "DELETE");
+              await refreshPatList();
+              deps.inform(`已吊销访问令牌「${pat.name}」。`);
+            },
+          });
+        });
+        li.append(revokeBtn);
+      }
+      tokenList.append(li);
     }
   }
 
-  async function refreshList() {
-    renderList((await deps.api<{ tokens: SettingsPatToken[] }>("/api/tokens")).tokens);
+  async function refreshPatList() {
+    renderPatList((await deps.api<{ tokens: SettingsPatToken[] }>("/api/tokens")).tokens);
   }
 
-  panel.append(
+  patBlock.append(
     formBlock(
       "创建令牌",
       [
@@ -761,179 +1104,164 @@ function patPanel(
         const created = await deps.api<CreatedPatToken>("/api/tokens", "POST", payload);
         nameInput.value = "";
         hash.value = "";
-        revealedTokenId = created.id;
-        const value = textInput("new_pat", created.token);
-        value.readOnly = true;
-        generated.replaceChildren(
-          field("新令牌（仅展示一次，离开此页后无法查看）", value),
-          actionBtn("复制", deps.inform, async () => {
-            value.select();
-            if (navigator.clipboard) {
-              await navigator.clipboard.writeText(created.token);
-              deps.inform("访问令牌已复制。");
-            }
-          }),
-          actionBtn("隐藏", deps.inform, async () => clearRevealed()),
-        );
-        generated.hidden = false;
-        value.focus();
-        value.select();
-        await refreshList();
-        deps.inform("访问令牌已创建，请立即复制保存。");
+        await refreshPatList();
+        openOneTimeTokenModal({
+          title: "访问令牌已创建",
+          tokenName: created.name,
+          token: created.token,
+          inform: deps.inform,
+        });
       },
     ),
     scopeHint,
-    generated,
     tokenList,
   );
+  renderPatList(initialTokens);
+  panel.append(patBlock);
 
-  renderList(initialTokens);
-  return panel;
-}
+  // --- Sub-block B: Reconciliation Day Grants (`ldg_day_*` + legacy `ldg_day_***`) ---
+  if (selectedSpace) {
+    const dayBlock = node("div", undefined, "security-subblock");
+    const dayHead = node("div", undefined, "security-subhead");
+    const dayStatusBadge = node("span", "", "badge");
+    dayHead.append(
+      node("h3", "单日只读对账令牌（LifeLog）"),
+      node("span", `空间：${selectedSpace.name}`, "badge"),
+      dayStatusBadge,
+    );
+    dayBlock.append(
+      dayHead,
+      node(
+        "p",
+        "仅允许外部日历或 LifeLog 查询指定日期「是否已记账 / 是否已核清」，绝不暴露金额、分类或商户明细。",
+        "muted detail",
+      ),
+    );
 
-function lifeLogDayGrantPanel(space: SettingsSpace, deps: SettingsUiDeps) {
-  const details = node("details", undefined, "panel");
-  const summary = node("summary", "LifeLog 单日只读对账令牌（默认关闭，可选）");
-  details.append(summary);
+    const base = `/api/spaces/${encodeURIComponent(selectedSpace.id)}/reconciliation/grants`;
+    const formSlot = node("div");
+    const grantList = node("ul", undefined, "token-card-list");
 
-  const body = node("div", undefined, "day-grant-body");
-  body.append(
-    node(
-      "p",
-      "签发后，外部日历或 LifeLog 仅可查询指定日期「是否已记账 / 是否已核清」，绝不暴露任何金额、分类或商户明细。",
-      "muted",
-    ),
-  );
+    const renderDayState = (data: DayGrantsResponse) => {
+      dayStatusBadge.textContent = data.enabled ? "已开启接口" : "未开启接口";
+      dayStatusBadge.className = data.enabled ? "badge badge-gain" : "badge badge-muted";
 
-  const statusRegion = node("div");
-  const generated = node("div", undefined, "generated");
-  generated.hidden = true;
-  generated.setAttribute("role", "status");
-  const list = node("ul", undefined, "record-list");
-  let loaded = false;
-  let revealedId: string | null = null;
-
-  const base = `/api/spaces/${encodeURIComponent(space.id)}/reconciliation/grants`;
-
-  async function refresh() {
-    statusRegion.replaceChildren(node("p", "正在读取单日对账令牌状态…", "muted detail"));
-    try {
-      const data = await deps.api<DayGrantsResponse>(base);
-      loaded = true;
-      renderState(data);
-    } catch (error) {
-      statusRegion.replaceChildren(
-        node("p", error instanceof Error ? error.message : "读取单日对账令牌状态失败。", "tone-loss"),
-      );
-    }
-  }
-
-  function renderState(data: DayGrantsResponse) {
-    statusRegion.replaceChildren();
-    if (!data.enabled) {
-      statusRegion.append(
-        node(
-          "p",
-          "当前实例未开启单日只读对账接口（需在服务端环境变量中配置 RECONCILIATION_DAY_ENABLED=true）。开启后可在此签发令牌。",
-          "review-block-hint",
-        ),
-      );
-    } else {
-      const daysInput = textInput("expires_in_days", "30", "number");
-      daysInput.min = "1";
-      daysInput.max = "30";
-      daysInput.required = true;
-      statusRegion.append(
-        formBlock("签发单日只读令牌", [field("有效期（1–30 天）", daysInput)], deps.inform, async () => {
-          const days = Number(daysInput.value);
-          const created = await deps.api<{ id: string; token: string; expires_at: string }>(base, "POST", {
-            expires_in_days: days,
-          });
-          revealedId = created.id;
-          const value = textInput("new_day_grant", created.token);
-          value.readOnly = true;
-          generated.replaceChildren(
-            field("新单日只读令牌（仅展示一次，离开此页后无法查看）", value),
-            actionBtn("复制", deps.inform, async () => {
-              value.select();
-              if (navigator.clipboard) {
-                await navigator.clipboard.writeText(created.token);
-                deps.inform("单日只读令牌已复制。");
-              }
-            }),
-            actionBtn("隐藏", deps.inform, async () => {
-              revealedId = null;
-              generated.replaceChildren();
-              generated.hidden = true;
-            }),
-          );
-          generated.hidden = false;
-          value.focus();
-          value.select();
-          await refresh();
-          deps.inform("单日只读对账令牌已签发。");
-        }),
-      );
-    }
-
-    list.replaceChildren();
-    if (!data.grants.length) {
-      list.append(node("li", "当前空间尚未签发单日只读令牌。", "muted"));
-    } else {
-      for (const grant of data.grants) {
-        const li = node("li");
-        const status = grant.revoked_at
-          ? "已吊销"
-          : Date.parse(grant.expires_at) <= Date.now()
-            ? "已过期"
-            : "生效中";
-        const info = node("div");
-        info.append(
-          node("strong", `单日只读令牌 · ${status}`),
+      formSlot.replaceChildren();
+      if (!data.enabled) {
+        formSlot.append(
           node(
-            "span",
-            `签发于 ${formatDateTime(grant.created_at)} · 到期 ${formatDateTime(grant.expires_at)}`,
+            "p",
+            "当前实例未开启单日只读对账接口（需在服务端环境变量中配置 RECONCILIATION_DAY_ENABLED=true）。开启后可在此签发令牌。",
             "muted detail",
           ),
         );
-        li.append(info);
-        if (!grant.revoked_at) {
-          li.append(
-            actionBtn(
-              "吊销",
-              deps.inform,
-              async () => {
-                if (!window.confirm("吊销该单日只读对账令牌？吊销令牌后立即失效。")) return;
-                await deps.api(`${base}/${encodeURIComponent(grant.id)}`, "DELETE");
-                if (revealedId === grant.id) {
-                  revealedId = null;
-                  generated.replaceChildren();
-                  generated.hidden = true;
-                }
-                await refresh();
-                deps.inform("单日只读令牌已吊销。");
-              },
-              "danger",
-            ),
-          );
-        }
-        list.append(li);
+      } else {
+        const daysInput = textInput("expires_in_days", "30", "number");
+        daysInput.min = "1";
+        daysInput.max = "30";
+        daysInput.required = true;
+        formSlot.append(
+          formBlock("签发单日只读令牌", [field("有效期（1–30 天）", daysInput)], deps.inform, async () => {
+            const days = Number(daysInput.value);
+            const created = await deps.api<{ id: string; token: string; token_prefix: string; expires_at: string }>(
+              base,
+              "POST",
+              { expires_in_days: days },
+            );
+            await refreshDayGrants();
+            openOneTimeTokenModal({
+              title: "单日只读对账令牌已签发",
+              tokenName: `${selectedSpace.name} · 单日只读对账（${days} 天）`,
+              token: created.token,
+              inform: deps.inform,
+            });
+          }),
+        );
       }
+
+      grantList.replaceChildren();
+      if (!data.grants.length) {
+        grantList.append(node("li", "当前空间尚未签发单日只读令牌。", "muted"));
+        return;
+      }
+      for (const grant of data.grants) {
+        const li = node("li", undefined, "token-card");
+        const body = node("div", undefined, "token-card-body");
+
+        const statusKind = grant.revoked_at
+          ? { text: "已吊销", cls: "badge badge-danger" }
+          : Date.parse(grant.expires_at) <= Date.now()
+            ? { text: "已过期", cls: "badge badge-muted" }
+            : { text: "生效中", cls: "badge badge-gain" };
+
+        const legacy = isLegacyDayGrantPrefix(grant.token_prefix);
+        const row1 = node("div", undefined, "token-card-row1");
+        row1.append(
+          node("strong", "单日只读对账令牌"),
+          node("span", statusKind.text, statusKind.cls),
+          ...(legacy ? [node("span", "旧前缀兼容", "badge badge-muted")] : []),
+        );
+
+        const row2 = node("div", undefined, "token-card-row2");
+        row2.append(
+          node("code", formatTokenPrefixDisplay(grant.token_prefix), "token-prefix ds-num"),
+          node("span", "单日只读对账", "badge badge-info"),
+        );
+
+        const row3 = node(
+          "div",
+          `创建于 ${formatDateTime(grant.created_at)} · 过期日 ${formatDateTime(grant.expires_at)}`,
+          "muted detail ds-num",
+        );
+
+        body.append(row1, row2, row3);
+        li.append(body);
+        if (!grant.revoked_at) {
+          const revokeBtn = node("button", "吊销", "danger");
+          revokeBtn.type = "button";
+          revokeBtn.addEventListener("click", () => {
+            openDangerConfirmModal({
+              title: "吊销单日只读对账令牌",
+              target: `单日只读对账令牌（${formatTokenPrefixDisplay(grant.token_prefix)}）`,
+              consequence: "吊销后立即失效，外部同步任务将无法读取该空间单日核对状态。",
+              fallback: "账本数据与其他令牌不受影响。",
+              confirmLabel: "确认吊销令牌",
+              onConfirm: async () => {
+                await deps.api(`${base}/${encodeURIComponent(grant.id)}`, "DELETE");
+                await refreshDayGrants();
+                deps.inform("单日只读对账令牌已吊销。");
+              },
+            });
+          });
+          li.append(revokeBtn);
+        }
+        grantList.append(li);
+      }
+    };
+
+    async function refreshDayGrants() {
+      const data = await deps.api<DayGrantsResponse>(base);
+      renderDayState(data);
     }
+
+    if (initialDayGrants) {
+      renderDayState(initialDayGrants);
+    } else {
+      formSlot.append(node("p", "无法读取单日只读对账令牌状态。", "muted detail"));
+    }
+
+    dayBlock.append(formSlot, grantList);
+    panel.append(dayBlock);
   }
 
-  details.addEventListener("toggle", () => {
-    if (details.open && !loaded) void refresh();
-  });
-
-  body.append(statusRegion, generated, list);
-  details.append(body);
-  return details;
+  return panel;
 }
 
 export async function buildSettingsPage(params: {
   user: { id: string; display_name: string; is_admin: boolean };
   totpEnabled: boolean;
+  remainingRecoveryCodes: number;
+  reauthStore: ReauthStateStore;
   spaces: SettingsSpace[];
   selectedSpace: SettingsSpace | undefined;
   defaultSpaceId: string | null;
@@ -945,6 +1273,8 @@ export async function buildSettingsPage(params: {
   const {
     user,
     totpEnabled,
+    remainingRecoveryCodes,
+    reauthStore,
     spaces,
     selectedSpace,
     defaultSpaceId,
@@ -977,7 +1307,7 @@ export async function buildSettingsPage(params: {
   const subTabs: ReadonlyArray<readonly [SettingsSection, string]> = [
     ["accounts", "基础与账户"],
     ["categories", "分类与成员"],
-    ["security", "安全与 API 令牌"],
+    ["security", "安全与令牌"],
   ];
 
   const subButtons = new Map<SettingsSection, HTMLButtonElement>();
@@ -1111,13 +1441,21 @@ export async function buildSettingsPage(params: {
         }
         body.replaceChildren(...panels);
       } else {
-        const pats = await deps.api<{ tokens: SettingsPatToken[] }>("/api/tokens");
+        const [sessionsRes, pats, dayGrants] = await Promise.all([
+          deps.api<{ sessions: SessionSummary[] }>("/api/web/sessions"),
+          deps.api<{ tokens: SettingsPatToken[] }>("/api/tokens"),
+          selectedSpace
+            ? deps
+                .api<DayGrantsResponse>(`/api/spaces/${encodeURIComponent(selectedSpace.id)}/reconciliation/grants`)
+                .catch(() => null)
+            : Promise.resolve(null),
+        ]);
         if (seq !== renderSeq) return;
         const panels: HTMLElement[] = [
-          passwordAndSessionsPanel(totpEnabled, deps),
-          totpPanel(totpEnabled, deps),
-          patPanel(pats.tokens, spaces, selectedSpace, deps),
-          ...(selectedSpace ? [lifeLogDayGrantPanel(selectedSpace, deps)] : []),
+          reauthStatusBar(reauthStore, deps),
+          loginAndTotpPanel(user, totpEnabled, remainingRecoveryCodes, deps),
+          activeSessionsPanel(sessionsRes.sessions, deps),
+          tokensAndDayGrantsPanel(pats.tokens, dayGrants, spaces, selectedSpace, deps),
         ];
         body.replaceChildren(...panels);
       }
