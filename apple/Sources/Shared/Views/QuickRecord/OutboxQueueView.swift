@@ -37,7 +37,25 @@ public struct OutboxQueueView: View {
             )
           }
 
-          if let unpersisted = unpersistedCommitted {
+          // Final polish #4: Surface partition-scoped in-memory server-confirmed drafts awaiting local persistence
+          // even if disk read failed, so user can recover without ever double-POSTing Stage 1!
+          ForEach(coordinator.unpersistedCommittedDraftsForCurrentPartition) { committedDraft in
+            LedgerBanner(
+              tone: .warning,
+              icon: "checkmark.seal.fill",
+              title: "服务端已入账，仅本地记录/附件待补保存",
+              detail: "「\(committedDraft.payload.displayTitle)」已入账（ID：\(committedDraft.confirmedRecord?.resourceID ?? "-")，原幂等键已冻结）。点击重试仅执行本地落盘与附件补传，绝不重复记账。",
+              actionTitle: "重试本地保存"
+            ) {
+              Task {
+                let outcome = await coordinator.retryLocalPersistenceAndAttachments(for: committedDraft)
+                handleRetryOutcome(outcome)
+              }
+            }
+          }
+
+          if let unpersisted = unpersistedCommitted,
+             !coordinator.hasUnpersistedServerCommit(for: unpersisted.draft.id) {
             LedgerBanner(
               tone: .warning,
               icon: "checkmark.seal.fill",
@@ -56,7 +74,7 @@ public struct OutboxQueueView: View {
             LedgerBanner(tone: .warning, icon: "info.circle", title: "操作结果", detail: feedbackMessage)
           }
 
-          if coordinator.unfinishedDrafts.isEmpty {
+          if coordinator.unfinishedDrafts.isEmpty && coordinator.unpersistedCommittedDraftsForCurrentPartition.isEmpty {
             ContentUnavailableView {
               Label("暂无未提交草稿", systemImage: "checkmark.circle")
             } description: {
@@ -187,7 +205,11 @@ public struct OutboxQueueView: View {
                 if coordinator.submittingDraftID == draft.id {
                   ProgressView().controlSize(.small).tint(DesignTokens.textOnFill)
                 }
-                Text(draft.confirmedRecord != nil ? "补传失败小票" : "使用原幂等键重试")
+                Text(
+                  (draft.confirmedRecord != nil || coordinator.hasUnpersistedServerCommit(for: draft.id))
+                    ? "仅重试本地保存与补传小票"
+                    : "使用原幂等键重试"
+                )
               }
             }
             .buttonStyle(LedgerPrimaryButtonStyle())

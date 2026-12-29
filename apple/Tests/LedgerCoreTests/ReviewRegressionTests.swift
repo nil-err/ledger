@@ -1384,4 +1384,307 @@ final class ReviewRegressionTests: XCTestCase {
 
     XCTAssertEqual(transport.recordedRequests.count, 0)
   }
+
+  // MARK: - Final Polish #1: Cancelling a 401 waiter during in-flight rotation MUST NOT evict session or cancel rotation.
+  func testFinalPolish1_CancelledRotationWaiterNeverEvictsSessionOrCancelsInFlightRotation() async throws {
+    let clock = MutableClock()
+    let day0 = clock.now
+    let releaseRefresh = LockedBox<CheckedContinuation<Void, Never>?>(nil)
+
+    let transport = MockHTTPTransport { req in
+      if req.url.path == "/api/mobile/auth/refresh" {
+        await withCheckedContinuation { cont in
+          releaseRefresh.withLock { $0 = cont }
+        }
+        let exp = SpaceDateHelper.formatISO8601(clock.now.addingTimeInterval(30 * 86400))
+        let abs = SpaceDateHelper.formatISO8601(day0.addingTimeInterval(90 * 86400))
+        return try TestFixtures.jsonResponse(
+          MobileSessionDTO(
+            token: "ldg_app_ROTATED_AFTER_CANCEL_000000000000000000",
+            sessionID: "ses_v2_cancel_safe",
+            expiresAt: exp,
+            absoluteExpiresAt: abs
+          )
+        )
+      }
+      return HTTPResponse(statusCode: 204)
+    }
+
+    let (auth, _, _, _, _) = makeStack(transport: transport, clock: clock)
+    try await auth.establishAuthenticatedSession(
+      origin: TestFixtures.originA,
+      response: TestFixtures.loginResponse(
+        userID: "usr_alice",
+        displayName: "Alice",
+        token: "ldg_app_INITIAL_V1_000000000000000000000000000",
+        now: day0
+      )
+    )
+    let v1Creds = try XCTUnwrap(auth.activeSession?.credentials)
+
+    // Start in-flight rotation (v1 -> v2)
+    clock.advance(days: 8)
+    let refreshTask = Task { @MainActor in
+      await auth.refreshSessionIfNeeded()
+    }
+    await waitUntil { releaseRefresh.value != nil }
+    XCTAssertNotNil(releaseRefresh.value)
+
+    // Park a normal 401 waiter on the in-flight rotation, then CANCEL the waiter (e.g. user refresh cancels old load)
+    let waiterTask = Task { @MainActor in
+      await auth.handlePassiveSessionInvalidation(
+        for: v1Creds,
+        error: LedgerAPIError.serverError(.init(statusCode: 401, code: "session_expired"))
+      )
+    }
+    await waitUntil { auth.pendingRefreshWaiterCount == 1 }
+    XCTAssertEqual(auth.pendingRefreshWaiterCount, 1)
+
+    waiterTask.cancel()
+    let evicted = await waiterTask.value
+    XCTAssertFalse(evicted, "Cancelled 401 waiter MUST NOT evict the active session")
+    XCTAssertTrue(auth.isAuthenticated, "Session MUST remain alive while same-gen rotation is still in flight")
+    XCTAssertEqual(auth.activeSession?.tokenVersion, 1)
+
+    // Release rotation -> completes cleanly to tokenVersion 2 (was NOT cancelled!)
+    releaseRefresh.withLock { cont in
+      cont?.resume()
+      cont = nil
+    }
+    await refreshTask.value
+    XCTAssertTrue(auth.isAuthenticated)
+    XCTAssertEqual(auth.activeSession?.tokenVersion, 2)
+    XCTAssertEqual(auth.activeSession?.token, "ldg_app_ROTATED_AFTER_CANCEL_000000000000000000")
+  }
+
+  // MARK: - Final Polish #2: revoke-all 401 NEVER reports false success or destroys drafts; stale v1 retries once on v2.
+  func testFinalPolish2_RevokeAll401NeverReportsFalseSuccessAndRetriesAfterRotation() async throws {
+    let clock = MutableClock()
+    let day0 = clock.now
+    let releaseFirstRevokeAll = LockedBox<CheckedContinuation<Void, Never>?>(nil)
+    let revokeAllCalls = LockedBox(0)
+    let secondRevokeAllStatus = LockedBox(500)
+
+    let transport = MockHTTPTransport { req in
+      if req.url.path == "/api/mobile/auth/refresh" {
+        let exp = SpaceDateHelper.formatISO8601(clock.now.addingTimeInterval(30 * 86400))
+        let abs = SpaceDateHelper.formatISO8601(day0.addingTimeInterval(90 * 86400))
+        return try TestFixtures.jsonResponse(
+          MobileSessionDTO(
+            token: "ldg_app_V2_FOR_REVOKE_ALL_0000000000000000000",
+            sessionID: "ses_v2_ra",
+            expiresAt: exp,
+            absoluteExpiresAt: abs
+          )
+        )
+      }
+      if req.url.path == "/api/mobile/auth/revoke-all" {
+        let callIndex = revokeAllCalls.withLock { c -> Int in
+          c += 1
+          return c
+        }
+        if callIndex == 1 {
+          await withCheckedContinuation { cont in
+            releaseFirstRevokeAll.withLock { $0 = cont }
+          }
+          return try TestFixtures.problemResponse(status: 401, code: "session_expired")
+        }
+        if secondRevokeAllStatus.value == 200 {
+          return try TestFixtures.jsonResponse(OkResponse(ok: true))
+        }
+        return try TestFixtures.problemResponse(status: secondRevokeAllStatus.value, code: "internal_error")
+      }
+      return HTTPResponse(statusCode: 204)
+    }
+
+    let (auth, _, _, outboxStore, _) = makeStack(transport: transport, clock: clock)
+    try await auth.establishAuthenticatedSession(
+      origin: TestFixtures.originA,
+      response: TestFixtures.loginResponse(
+        userID: "usr_alice",
+        displayName: "Alice",
+        token: "ldg_app_V1_FOR_REVOKE_ALL_0000000000000000000",
+        now: day0
+      )
+    )
+    let aliceScope = try XCTUnwrap(auth.currentScope)
+    let partition = aliceScope.partition
+
+    // Stage a pending draft to prove failed revoke-all NEVER destroys local drafts!
+    let draft = OutboxDraft(
+      origin: TestFixtures.originA,
+      userID: "usr_alice",
+      spaceID: TestFixtures.sharedSpace.id,
+      spaceName: TestFixtures.sharedSpace.name,
+      spaceTimezone: TestFixtures.sharedSpace.timezone,
+      baseCurrency: TestFixtures.sharedSpace.baseCurrency,
+      idempotencyKey: "app_ra_draft_01",
+      createdAt: day0,
+      updatedAt: day0,
+      payload: .expense(TestFixtures.samplePurchaseRequest(idempotencyKey: "app_ra_draft_01", amountCents: 1_200))
+    )
+    try await outboxStore.upsertDraft(draft, for: partition)
+
+    // 1. Start revoke-all with v1; while suspended, rotate to v2; first revoke-all returns 401, retry with v2 fails with 500
+    let revokeTask = Task { @MainActor in
+      await auth.performLogout(for: aliceScope, draftDisposition: .destroyLocalDrafts, isRevokeAll: true)
+    }
+    await waitUntil { releaseFirstRevokeAll.value != nil }
+    clock.advance(days: 8)
+    await auth.refreshSessionIfNeeded()
+    XCTAssertEqual(auth.activeSession?.tokenVersion, 2)
+
+    releaseFirstRevokeAll.withLock { cont in
+      cont?.resume()
+      cont = nil
+    }
+    await revokeTask.value
+
+    // Must NOT report false "已退出全部设备" success and MUST stay authenticated with error surfaced & draft intact!
+    XCTAssertEqual(revokeAllCalls.value, 2, "Stale v1 401 after rotation should retry revoke-all once with v2")
+    XCTAssertTrue(auth.isAuthenticated, "Failed revoke-all retry MUST NOT log out locally claiming revoke-all succeeded")
+    XCTAssertNotNil(auth.sessionsErrorMessage)
+    XCTAssertNil(auth.signedOutNotice)
+    let remaining1 = await outboxStore.loadDrafts(for: partition, now: clock.now)
+    XCTAssertEqual(remaining1.count, 1)
+
+    // 2. When server genuinely confirms revoke-all (200 OK), THEN teardown succeeds with proper revoke-all notice!
+    secondRevokeAllStatus.withLock { $0 = 200 }
+    await auth.performLogout(for: aliceScope, draftDisposition: .keepLocalDrafts, isRevokeAll: true)
+    XCTAssertFalse(auth.isAuthenticated)
+    XCTAssertEqual(revokeAllCalls.value, 3)
+  }
+
+  // MARK: - Final Polish #3: Space change fires synchronously before await and OutboxCoordinator rejects cross-space submission.
+  func testFinalPolish3_SpaceChangeFiresSynchronouslyAndRejectsMismatchedSpaceSubmission() async throws {
+    let clock = MutableClock()
+    let transport = MockHTTPTransport { req in
+      if req.url.path.hasSuffix("/default") {
+        return HTTPResponse(statusCode: 204)
+      }
+      XCTFail("Mismatched space submission MUST abort with 0 record HTTP requests (unexpected: \(req.url.path))")
+      return HTTPResponse(statusCode: 500)
+    }
+    let (auth, coordinator, _, _, _) = makeStack(transport: transport, clock: clock)
+    try await auth.establishAuthenticatedSession(
+      origin: TestFixtures.originA,
+      response: TestFixtures.loginResponse(
+        userID: "usr_alice",
+        displayName: "Alice",
+        token: "ldg_app_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        now: clock.now,
+        spaces: [TestFixtures.sharedSpace, spaceB]
+      )
+    )
+
+    var observedSpaceChange: String?
+    auth.registerActiveSpaceChangedHook { newSpaceID in
+      observedSpaceChange = newSpaceID
+    }
+    // Switch active space to Space B
+    await auth.selectSpace(spaceB.id)
+    XCTAssertEqual(observedSpaceChange, spaceB.id)
+    XCTAssertEqual(auth.activeSession?.activeSpaceID, spaceB.id)
+
+    // Attempting to submit a record bound to old Space A while activeSpace is Space B MUST abort with 0 requests!
+    transport.clearRecordedRequests()
+    let outcome = try await coordinator.submitNewRecord(
+      space: TestFixtures.sharedSpace,
+      payload: .expense(TestFixtures.samplePurchaseRequest(idempotencyKey: "app_cross_space_01", amountCents: 900)),
+      attachments: []
+    )
+    XCTAssertEqual(outcome, .sessionInvalidated)
+    XCTAssertEqual(transport.recordedRequests.count, 0)
+  }
+
+  // MARK: - Final Polish #4: Normal `submitDraft` retry after server-commit + local-write-failure skips Stage 1 (ZERO second POST!).
+  func testFinalPolish4_NormalSubmitDraftRetryAfterLocalPersistFailureZeroDoublePost() async throws {
+    let clock = MutableClock()
+    let stage1Posts = LockedBox(0)
+    let attachmentUploads = LockedBox(0)
+    let outboxURLBox = LockedBox<URL?>(nil)
+
+    let transport = MockHTTPTransport { req in
+      if req.url.path.hasSuffix("/purchases") {
+        stage1Posts.withLock { $0 += 1 }
+        if let url = outboxURLBox.value {
+          try Data("{corrupt-after-stage1-commit".utf8).write(to: url, options: .atomic)
+        }
+        let resp = PurchaseRecordResponse(
+          spaceID: TestFixtures.sharedSpace.id,
+          payment: .init(id: "pay_srv_p4", amountCents: 6_200, baseAmountCents: 6_200, currency: "CNY", paidOn: "2026-12-30"),
+          order: .init(id: "ord_srv_p4"),
+          items: [.init(id: "oi_srv_p4")],
+          idempotentReplay: false
+        )
+        return try TestFixtures.jsonResponse(resp, status: 201)
+      }
+      if req.url.path.hasSuffix("/files") {
+        attachmentUploads.withLock { $0 += 1 }
+        return try TestFixtures.jsonResponse(
+          UploadAttachmentResponse(
+            file: AttachmentDTO(
+              id: "att_srv_p4",
+              spaceID: TestFixtures.sharedSpace.id,
+              filename: "receipt.jpg",
+              mimeType: "image/jpeg",
+              sizeBytes: 4,
+              sha256: "def",
+              uploadedByUserID: "usr_alice",
+              createdAt: "2026-12-30T00:00:00Z"
+            )
+          ),
+          status: 201
+        )
+      }
+      return HTTPResponse(statusCode: 204)
+    }
+
+    let (auth, coordinator, _, outboxStore, _) = makeStack(transport: transport, clock: clock)
+    try await auth.establishAuthenticatedSession(
+      origin: TestFixtures.originA,
+      response: TestFixtures.loginResponse(
+        userID: "usr_alice",
+        displayName: "Alice",
+        token: "ldg_app_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        now: clock.now
+      )
+    )
+    let partition = try XCTUnwrap(auth.activeSession?.partition)
+    let outboxURL = try await outboxStore.outboxFileURL(for: partition)
+    outboxURLBox.withLock { $0 = outboxURL }
+    await coordinator.syncWithActiveSession()
+
+    let receipt = PendingUploadAttachment(filename: "receipt.jpg", mimeType: "image/jpeg", data: Data([0xFF, 0xD8, 0xFF, 0xE0]))
+    let first = try await coordinator.submitNewRecord(
+      space: TestFixtures.sharedSpace,
+      payload: .expense(TestFixtures.samplePurchaseRequest(idempotencyKey: "app_p4_normal_retry", amountCents: 6_200)),
+      attachments: [receipt],
+      idempotencyKey: "app_p4_normal_retry"
+    )
+    guard case .committedLocallyUnpersisted(let committedDraft, _, _) = first else {
+      return XCTFail("Expected committedLocallyUnpersisted, got \(first)")
+    }
+    XCTAssertEqual(stage1Posts.value, 1)
+    XCTAssertTrue(coordinator.hasUnpersistedServerCommit(for: committedDraft.id))
+    XCTAssertEqual(coordinator.unpersistedCommittedDraftsForCurrentPartition.count, 1)
+
+    // Trigger via NORMAL queue retry entry (`submitDraft(id:)`) while disk is still broken -> ZERO second POST!
+    let normalRetryBroken = await coordinator.submitDraft(id: committedDraft.id)
+    if case .committedLocallyUnpersisted = normalRetryBroken {
+      // expected
+    } else {
+      XCTFail("Expected committedLocallyUnpersisted from normal submitDraft retry, got \(normalRetryBroken)")
+    }
+    XCTAssertEqual(stage1Posts.value, 1, "Normal submitDraft retry MUST skip Stage 1 POST when commit cache hits")
+
+    // Repair disk and trigger NORMAL `submitDraft(id:)` again -> persists locally, uploads Stage 2 receipt, clears cache, ZERO second POST!
+    try FileManager.default.removeItem(at: outboxURL)
+    let normalRetryRecovered = await coordinator.submitDraft(id: committedDraft.id)
+    XCTAssertEqual(normalRetryRecovered, .confirmed(resourceID: "pay_srv_p4", replayed: false))
+    XCTAssertEqual(stage1Posts.value, 1, "Normal submitDraft retry MUST NEVER fire a second Stage 1 POST")
+    XCTAssertEqual(attachmentUploads.value, 1, "Stage 2 receipt upload must complete via normal submitDraft recovery")
+    XCTAssertFalse(coordinator.hasUnpersistedServerCommit(for: committedDraft.id), "In-memory commit cache must clear after persistence succeeds")
+    XCTAssertTrue(coordinator.unpersistedCommittedDraftsForCurrentPartition.isEmpty)
+  }
 }

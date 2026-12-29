@@ -38,8 +38,22 @@ public final class OutboxCoordinator {
   public private(set) var storageErrorMessage: String?
   public var onRecordConfirmed: (() async -> Void)?
 
+  private struct UnpersistedCommitKey: Hashable {
+    let partition: SubjectPartition
+    let draftID: UUID
+  }
+
+  private struct UnpersistedCommitEntry {
+    var draft: OutboxDraft
+    let partitionEpoch: UInt64
+  }
+
   private var activeSubmissionTasks: [UUID: Task<QuickRecordSubmitOutcome, Never>] = [:]
   private var cancellationHookID: UUID?
+  /// Final polish #4: Partition-scoped in-memory cache of Stage 1 server-confirmed drafts whose local
+  /// Outbox write failed. Ensures BOTH `retryLocalPersistenceAndAttachments` AND normal `submitDraft`
+  /// bypass Stage 1 POST and only retry local persistence + Stage 2 attachments until persisted.
+  private var unpersistedConfirmedDrafts: [UnpersistedCommitKey: UnpersistedCommitEntry] = [:]
 
   public init(
     authStore: AuthSessionStore,
@@ -68,6 +82,22 @@ public final class OutboxCoordinator {
   public var hasStoppedAttentionDrafts: Bool {
     unfinishedDrafts.contains { $0.status == .unknownAfter7d || $0.status == .needsAttention }
       || storageErrorMessage != nil
+      || !unpersistedCommittedDraftsForCurrentPartition.isEmpty
+  }
+
+  /// Final polish #4: Partition-isolated view of server-confirmed drafts awaiting local persistence recovery.
+  public var unpersistedCommittedDraftsForCurrentPartition: [OutboxDraft] {
+    guard let partition = activePartition ?? authStore.activeSession?.partition else { return [] }
+    return unpersistedConfirmedDrafts
+      .values
+      .filter { $0.draft.origin == partition.origin && $0.draft.userID == partition.userID }
+      .map(\.draft)
+      .sorted { $0.updatedAt > $1.updatedAt }
+  }
+
+  public func hasUnpersistedServerCommit(for draftID: UUID) -> Bool {
+    guard let partition = activePartition ?? authStore.activeSession?.partition else { return false }
+    return unpersistedConfirmedDrafts[UnpersistedCommitKey(partition: partition, draftID: draftID)] != nil
   }
 
   /// P1-3: Cancels every in-flight Outbox submission / receipt upload immediately on logout, switch, or 401.
@@ -125,7 +155,9 @@ public final class OutboxCoordinator {
     attachments: [PendingUploadAttachment] = [],
     idempotencyKey: String? = nil
   ) async throws -> QuickRecordSubmitOutcome {
-    guard let session = authStore.activeSession else {
+    guard let session = authStore.activeSession,
+          session.activeSpace?.id == space.id
+    else {
       return .sessionInvalidated
     }
 
@@ -143,7 +175,9 @@ public final class OutboxCoordinator {
       throw error
     }
 
-    guard authStore.isCurrentScope(frozenScope) else {
+    guard authStore.isCurrentScope(frozenScope),
+          authStore.activeSession?.activeSpace?.id == space.id
+    else {
       return .sessionInvalidated
     }
 
@@ -176,6 +210,8 @@ public final class OutboxCoordinator {
 
   /// Explicitly triggered by user tap to retry a specific Outbox draft using its ORIGINAL `idempotency_key`.
   /// Tracked in `activeSubmissionTasks` and guarded by `frozenScope` + `partitionEpoch` (P1-1 + P1-3).
+  /// Final polish #4: If `(partition, draftID)` already has an in-memory server-confirmed commit awaiting
+  /// local persistence, automatically routes to `retryLocalPersistenceAndAttachments` (ZERO duplicate Stage 1 POST).
   public func submitDraft(id: UUID) async -> QuickRecordSubmitOutcome {
     guard let session = authStore.activeSession else {
       return .sessionInvalidated
@@ -183,6 +219,15 @@ public final class OutboxCoordinator {
     let frozenScope = session.scope
     let partition = session.partition
     let partitionEpoch = await outboxStore.currentEpoch(for: partition)
+
+    let cacheKey = UnpersistedCommitKey(partition: partition, draftID: id)
+    if let cached = unpersistedConfirmedDrafts[cacheKey] {
+      if cached.partitionEpoch == partitionEpoch {
+        return await retryLocalPersistenceAndAttachments(for: cached.draft)
+      }
+      // Partition was actively destroyed -> drop stale in-memory cache entry!
+      unpersistedConfirmedDrafts.removeValue(forKey: cacheKey)
+    }
 
     let taskID = UUID()
     let task = Task<QuickRecordSubmitOutcome, Never> { @MainActor [weak self] in
@@ -236,13 +281,20 @@ public final class OutboxCoordinator {
       var draft = committedDraft
       self.submittingDraftID = draft.id
       draft.updatedAt = self.clock()
+      let cacheKey = UnpersistedCommitKey(partition: partition, draftID: draft.id)
 
       do {
         try await self.outboxStore.upsertDraft(draft, for: partition, expectedEpoch: partitionEpoch)
+        self.unpersistedConfirmedDrafts.removeValue(forKey: cacheKey)
         self.storageErrorMessage = nil
       } catch let error as OutboxStoreError where error == .partitionInvalidated {
+        self.unpersistedConfirmedDrafts.removeValue(forKey: cacheKey)
         return .sessionInvalidated
       } catch {
+        self.unpersistedConfirmedDrafts[cacheKey] = UnpersistedCommitEntry(
+          draft: draft,
+          partitionEpoch: partitionEpoch
+        )
         self.storageErrorMessage = error.localizedDescription
         return .committedLocallyUnpersisted(
           draft: draft,
@@ -341,14 +393,22 @@ public final class OutboxCoordinator {
         }
 
         replayed = confirmed.replayed
+        let cacheKey = UnpersistedCommitKey(partition: partition, draftID: draft.id)
+        // Final polish #4: Cache server-confirmed commit BEFORE local persistence so ANY retry entry skips Stage 1!
+        unpersistedConfirmedDrafts[cacheKey] = UnpersistedCommitEntry(
+          draft: draft,
+          partitionEpoch: partitionEpoch
+        )
         do {
           try await outboxStore.upsertDraft(draft, for: partition, expectedEpoch: partitionEpoch)
+          unpersistedConfirmedDrafts.removeValue(forKey: cacheKey)
           storageErrorMessage = nil
         } catch let error as OutboxStoreError where error == .partitionInvalidated {
+          unpersistedConfirmedDrafts.removeValue(forKey: cacheKey)
           return .sessionInvalidated
         } catch {
-          // R2 P1-5: Server ALREADY committed Stage 1! Return `.committedLocallyUnpersisted` carrying the
-          // confirmed record link & original idempotencyKey so the UI freezes form fields and NEVER re-POSTs.
+          // R2 P1-5 + Final polish #4: Server ALREADY committed Stage 1! Keep in-memory commit cache and
+          // return `.committedLocallyUnpersisted` so neither quick-record nor normal queue retry re-POSTs Stage 1.
           storageErrorMessage = error.localizedDescription
           if authStore.isCurrentScope(frozenScope), let onRecordConfirmed {
             await onRecordConfirmed()
@@ -485,11 +545,18 @@ public final class OutboxCoordinator {
         draft.lastErrorCode = "attachment_upload_partial"
         draft.lastErrorMessage = "账单已正式入账，但有 \(failedCount) 张小票上传失败（\(firstError ?? "请重试")）。重试仅补传小票，不会重复记账。"
         draft.updatedAt = clock()
+        let cacheKey = UnpersistedCommitKey(partition: partition, draftID: draft.id)
         do {
           try await outboxStore.upsertDraft(draft, for: partition, expectedEpoch: partitionEpoch)
+          unpersistedConfirmedDrafts.removeValue(forKey: cacheKey)
         } catch let error as OutboxStoreError where error == .partitionInvalidated {
+          unpersistedConfirmedDrafts.removeValue(forKey: cacheKey)
           return .sessionInvalidated
         } catch {
+          unpersistedConfirmedDrafts[cacheKey] = UnpersistedCommitEntry(
+            draft: draft,
+            partitionEpoch: partitionEpoch
+          )
           storageErrorMessage = error.localizedDescription
           if authStore.isCurrentScope(frozenScope), let onRecordConfirmed {
             await onRecordConfirmed()
@@ -543,6 +610,7 @@ public final class OutboxCoordinator {
 
   public func discardDraft(id: UUID) async {
     guard let partition = authStore.activeSession?.partition else { return }
+    unpersistedConfirmedDrafts.removeValue(forKey: UnpersistedCommitKey(partition: partition, draftID: id))
     let epoch = await outboxStore.currentEpoch(for: partition)
     do {
       try await outboxStore.removeDraft(id: id, for: partition, expectedEpoch: epoch)

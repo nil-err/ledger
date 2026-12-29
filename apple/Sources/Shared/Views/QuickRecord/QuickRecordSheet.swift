@@ -73,12 +73,28 @@ public struct QuickRecordSheet: View {
     }
   }
 
+  // Final polish #3: Bind opening spaceID + SessionScope so a cross-space switch can NEVER stage/submit into Space B.
+  private let boundSpaceID: String?
+  private let boundScope: SessionScope?
+
   public init(appModel: LedgerAppModel, initialKind: QuickRecordKind = .expense) {
     self.appModel = appModel
     _kind = State(initialValue: initialKind)
+    self.boundSpaceID = appModel.authStore.activeSession?.activeSpace?.id
+    self.boundScope = appModel.authStore.currentScope
   }
 
   private var space: SpaceDTO? { appModel.authStore.activeSession?.activeSpace }
+  private var isBoundSpaceStillActive: Bool {
+    guard let boundSpaceID,
+          let boundScope,
+          appModel.authStore.isCurrentScope(boundScope),
+          let activeSpaceID = appModel.authStore.activeSession?.activeSpace?.id
+    else {
+      return false
+    }
+    return activeSpaceID == boundSpaceID
+  }
   private var dicts: SpaceDictionariesSnapshot { appModel.overviewStore.dictionaries }
   private var baseCurrency: String { space?.baseCurrency ?? "CNY" }
   private var spaceTimezoneID: String { space?.timezone ?? "Asia/Shanghai" }
@@ -171,6 +187,17 @@ public struct QuickRecordSheet: View {
         if obscured {
           isCameraPresented = false
           isFileImporterPresented = false
+        }
+      }
+      .onChange(of: appModel.authStore.activeSession?.activeSpaceID) { _, _ in
+        // Final polish #3: Immediately dismiss open record form when active space changes!
+        if !isBoundSpaceStillActive && !isFormFrozenAfterServerCommit {
+          dismiss()
+        }
+      }
+      .onChange(of: appModel.authStore.sessionGen) { _, _ in
+        if !isBoundSpaceStillActive && !isFormFrozenAfterServerCommit {
+          dismiss()
         }
       }
     }
@@ -782,8 +809,9 @@ public struct QuickRecordSheet: View {
   private func submit() async {
     // R2 P1-5 hard guard: once Stage 1 committed on server, form & key are frozen — NEVER trigger another POST!
     guard !isFormFrozenAfterServerCommit else { return }
-    guard let space else {
-      validationError = "未找到活跃空间，请先刷新或重新登录。"
+    // Final polish #3 hard guard: boundSpaceID MUST match activeSpaceID before staging/submitting!
+    guard isBoundSpaceStillActive, let space, space.id == boundSpaceID else {
+      dismiss()
       return
     }
     validationError = nil
@@ -945,6 +973,12 @@ public struct QuickRecordSheet: View {
       payload = .refund(req)
     }
 
+    // Final polish #3: Re-verify bound space right before staging/submitting into OutboxCoordinator!
+    guard isBoundSpaceStillActive, space.id == boundSpaceID else {
+      dismiss()
+      return
+    }
+
     isSubmitting = true
     defer { isSubmitting = false }
 
@@ -987,6 +1021,11 @@ public struct QuickRecordSheet: View {
   }
 
   private func appendAttachment(_ attachment: PendingUploadAttachment) {
+    // Final polish #3: Never stage receipts into a mismatched space after a space switch!
+    guard isBoundSpaceStillActive else {
+      dismiss()
+      return
+    }
     guard pendingAttachments.count < 5 else {
       validationError = "单笔最多附带 5 个小票文件。"
       return

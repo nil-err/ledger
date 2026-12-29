@@ -59,6 +59,8 @@ public final class LedgerAppModel {
 
   private var toastTask: Task<Void, Never>?
   private var sessionSyncTask: Task<Void, Never>?
+  private var spaceChangedHookID: UUID?
+  private var lastSyncedSpaceID: String?
 
   public init(
     authStore: AuthSessionStore = AuthSessionStore()
@@ -67,10 +69,20 @@ public final class LedgerAppModel {
     self.outboxCoordinator = OutboxCoordinator(authStore: authStore)
     self.overviewStore = OverviewStore(authStore: authStore)
 
+    // Final polish #3: Synchronously close open QuickRecordSheet & wipe old Overview display BEFORE any `await`
+    // whenever `activeSpaceID` changes (A -> B or A -> nil), independent of `overviewStore.activeLoadedSpaceID`.
+    self.spaceChangedHookID = self.authStore.registerActiveSpaceChangedHook { [weak self] newSpaceID in
+      guard let self else { return }
+      self.isQuickRecordPresented = false
+      self.overviewStore.resetInMemoryState(resetFilters: true)
+      self.lastSyncedSpaceID = newSpaceID
+    }
+
     self.authStore.onSessionChanged = { [weak self] session in
       guard let self else { return }
       self.sessionSyncTask?.cancel()
       if session == nil {
+        self.lastSyncedSpaceID = nil
         self.overviewStore.resetInMemoryState(resetFilters: true)
         self.isQuickRecordPresented = false
         self.isOutboxSheetPresented = false
@@ -78,12 +90,14 @@ public final class LedgerAppModel {
           await self?.outboxCoordinator.syncWithActiveSession()
         }
       } else {
-        // R2 P1-2: If active space changed (or became nil after `/me` membership removal), wipe old display immediately.
-        let previousSpaceID = self.overviewStore.activeLoadedSpaceID
-        if session?.activeSpace == nil || (previousSpaceID != nil && previousSpaceID != session?.activeSpaceID) {
+        // R2 P1-2 + Final polish #3: Track `lastSyncedSpaceID` independently so switching A -> B (or A -> nil)
+        // always closes any open QuickRecordSheet and clears stale display before reloading.
+        let nextSpaceID = session?.activeSpaceID
+        if session?.activeSpace == nil || (self.lastSyncedSpaceID != nil && self.lastSyncedSpaceID != nextSpaceID) {
           self.overviewStore.resetInMemoryState(resetFilters: true)
           self.isQuickRecordPresented = false
         }
+        self.lastSyncedSpaceID = nextSpaceID
         self.sessionSyncTask = Task { @MainActor [weak self] in
           guard let self, !Task.isCancelled else { return }
           await self.outboxCoordinator.syncWithActiveSession()

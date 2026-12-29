@@ -835,10 +835,12 @@ public final class AuthSessionStore {
       try? credentialStore.save(current.toStored())
 
       if spaceDidChange {
+        // Final polish #3: Notify space-change hooks (wiping Overview display & closing open QuickRecordSheet)
+        // AND clear QuickLook files SYNCHRONOUSLY BEFORE crossing the first `await`!
         QuickLookTempStore.clearAllSynchronously(baseDirectory: quickLookStore.baseDirectory)
+        notifyActiveSpaceChanged(current.activeSpaceID)
         await quickLookStore.clearSession(sessionGen: current.sessionGen)
         guard isCurrentScope(frozenScope) else { return }
-        notifyActiveSpaceChanged(current.activeSpaceID)
         onSessionChanged?(current)
       }
     } catch let error as LedgerAPIError {
@@ -863,10 +865,11 @@ public final class AuthSessionStore {
     current.activeSpaceID = spaceID
     activeSession = current
     try? credentialStore.save(current.toStored())
+    // Final polish #3: Clear QuickLook & notify space-change hooks SYNCHRONOUSLY BEFORE the first `await`!
     QuickLookTempStore.clearAllSynchronously(baseDirectory: quickLookStore.baseDirectory)
+    notifyActiveSpaceChanged(spaceID)
     await quickLookStore.clearSession(sessionGen: current.sessionGen)
     guard isCurrentScope(frozenScope) else { return }
-    notifyActiveSpaceChanged(spaceID)
     onSessionChanged?(current)
 
     // Best-effort persist default space on server; keep exact `sentCredentials` for 401 tokenVersion matching (R2 P1-1).
@@ -907,15 +910,21 @@ public final class AuthSessionStore {
   }
 
   /// Processes passive 401 ONLY if BOTH `(origin, userID, sessionGen)` AND `tokenVersion` match the active session.
-  /// R2 P1-1: A non-refresh request's 401 arriving while a same-generation silent token rotation is in flight
-  /// NEVER cancels the rotation; it waits for the rotation to settle and re-checks `tokenVersion` so a newly
-  /// rotated token is never evicted by a revoked-old-token 401!
+  /// R2 P1-1 + Final polish #1:
+  /// - A non-refresh request's 401 arriving while a same-generation silent token rotation is in flight
+  ///   NEVER cancels the rotation; it waits for the rotation to settle and re-checks `tokenVersion`.
+  /// - If the waiting task is cancelled (e.g. superseded by a newer refresh) OR the same-generation
+  ///   rotation is still in flight when waking up, immediately returns `false` without evicting the session
+  ///   or cancelling the in-flight rotation.
   @discardableResult
   public func handlePassiveSessionInvalidation(
     for credentials: LedgerAPIClient.RequestCredentials,
     error: LedgerAPIError? = nil,
     isFromRefreshRequest: Bool = false
   ) async -> Bool {
+    if !isFromRefreshRequest, Task.isCancelled {
+      return false
+    }
     guard isCurrentCredentials(credentials) else {
       return false
     }
@@ -923,6 +932,14 @@ public final class AuthSessionStore {
        activeRefreshTask != nil,
        activeRefreshScope == credentials.scope {
       await waitForInFlightRotation()
+      guard !Task.isCancelled,
+            !(activeRefreshTask != nil && activeRefreshScope == credentials.scope)
+      else {
+        return false
+      }
+    }
+    if !isFromRefreshRequest, Task.isCancelled {
+      return false
     }
     guard isCurrentCredentials(credentials) else {
       return false
@@ -1087,26 +1104,47 @@ public final class AuthSessionStore {
     let partition = session.partition
 
     if isRevokeAll {
-      do {
-        _ = try await executeWithReauth(
-          frozenScope: frozenScope,
-          reason: "退出全部设备需要先验证当前密码"
-        ) { activeCreds in
-          try await self.api.revokeAllSessions(credentials: activeCreds)
-        }
-      } catch let error as LedgerAPIError {
-        if error.isSessionInvalidated {
-          // Server already revoked session; proceed to local teardown only if frozenScope is still active.
-        } else {
+      // Final polish #2: NEVER treat a 401 on `revoke-all` as success! Other devices remain active unless
+      // the server explicitly confirms `revokeAllSessions`. Route 401 through `sentCredentials`-bound
+      // rotation-safe invalidation; if rotation kept the session alive with a fresh token, retry ONCE.
+      var serverConfirmedRevokeAll = false
+      for attempt in 0..<2 {
+        do {
+          _ = try await executeWithReauth(
+            frozenScope: frozenScope,
+            reason: "退出全部设备需要先验证当前密码",
+            handleSessionInvalidatedOn401: true
+          ) { activeCreds in
+            try await self.api.revokeAllSessions(credentials: activeCreds)
+          }
+          serverConfirmedRevokeAll = true
+          break
+        } catch let error as LedgerAPIError {
+          if error.isSessionInvalidated {
+            if attempt == 0, isCurrentScope(frozenScope) {
+              // Stale-token 401 waited for in-flight rotation and session stayed alive with new token -> retry once.
+              continue
+            }
+            // Genuine 401 already triggered passive teardown (without false "已退出全部设备" notice),
+            // or retry still failed -> surface failure and NEVER claim revoke-all succeeded!
+            if isCurrentScope(frozenScope) {
+              sessionsErrorMessage = "全端退出未能确认完成（\(error.localizedDescription)），请重试。"
+            }
+            return
+          } else {
+            if isCurrentScope(frozenScope) {
+              sessionsErrorMessage = error.localizedDescription
+            }
+            return
+          }
+        } catch {
           if isCurrentScope(frozenScope) {
             sessionsErrorMessage = error.localizedDescription
           }
           return
         }
-      } catch {
-        if isCurrentScope(frozenScope) {
-          sessionsErrorMessage = error.localizedDescription
-        }
+      }
+      guard serverConfirmedRevokeAll else {
         return
       }
     } else {

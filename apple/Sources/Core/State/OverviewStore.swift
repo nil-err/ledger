@@ -405,7 +405,7 @@ public final class OverviewStore {
           await self.refreshDictionaries(spaceID: targetSpaceID, credentials: creds, gen: gen)
         }
       } catch let error as LedgerAPIError {
-        guard gen == self.loadGeneration else { return }
+        guard !Task.isCancelled, gen == self.loadGeneration else { return }
         if error.isSessionInvalidated {
           await self.authStore.handlePassiveSessionInvalidation(for: creds, error: error)
         } else if self.authStore.isCurrentScope(frozenScope),
@@ -572,7 +572,7 @@ public final class OverviewStore {
         }
         self.appendPage(page, recordType: currentFilter.recordType)
       } catch let error as LedgerAPIError {
-        guard gen == self.loadGeneration else { return }
+        guard !Task.isCancelled, gen == self.loadGeneration else { return }
         if error.isSessionInvalidated {
           await self.authStore.handlePassiveSessionInvalidation(for: creds, error: error)
         } else {
