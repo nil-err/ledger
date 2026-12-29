@@ -1,3 +1,4 @@
+import { consumableChoice } from "./consumables";
 import { assetChoice } from "./fixed-assets";
 import {
   activeAccountOptions,
@@ -565,12 +566,14 @@ export async function buildReviewPage(params: {
       saveBtn.type = "submit";
 
       const asset = assetChoice(typeSelect);
+      const stock = consumableChoice(typeSelect, deps.api, base, editDetails);
       const editForm = node("form", undefined, "review-inline-form");
       editForm.append(
         labeled("标题", titleInput),
         labeled("分类", categorySelect),
         labeled("消费口径", typeSelect),
         asset.label,
+        stock.box,
         labeled("备注", noteInput),
         saveBtn,
       );
@@ -584,6 +587,7 @@ export async function buildReviewPage(params: {
             title: titleInput.value.trim(),
             category_id: categorySelect.value,
             accounting_type: typeSelect.value,
+            ...stock.value(),
             ...(typeSelect.value === "asset_purchase" ? { create_fixed_asset: asset.checkbox.checked } : {}),
             note: trimmedNote || null,
             expected_payment_version: item.payment_version,

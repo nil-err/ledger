@@ -35,9 +35,9 @@ async function setup() {
     return { id, result: await chunk(status), chunk, commit };
   }
   const household = async () => (await request("/api/spaces", session, { name: "示例家庭" }, 201)).json<{ id: string }>();
-  const classifyAsset = (order_item_id: string) => request(`/api/spaces/${defaultSpaceId}/review-queue/resolve`,
-    session, { action: "resolve_item", order_item_id, accounting_type: "asset_purchase" });
-  return { db: app.db, stage, household, classifyAsset };
+  const classifyItem = (order_item_id: string, options: object = {}) => request(`/api/spaces/${defaultSpaceId}/review-queue/resolve`,
+    session, { action: "resolve_item", order_item_id, accounting_type: "asset_purchase", ...options });
+  return { db: app.db, stage, household, classifyItem };
 }
 
 const pay = (key: string, extra: object = {}) => ({
@@ -154,12 +154,24 @@ it("falls back only after normalized keys miss, even if a literal prefix or unre
 });
 
 it("applies a posted import refund to a reviewed Fixed Asset only on Web commit", async () => {
-  const { db, stage, classifyAsset } = await setup();
+  const { db, stage, classifyItem } = await setup();
   await (await stage([pay("demo-asset")])).commit();
-  await classifyAsset(db.value<string>("SELECT id FROM order_items", "id")!);
+  await classifyItem(db.value<string>("SELECT id FROM order_items", "id")!);
   const batch = await stage([{ ...refund("return", "demo-asset"), amount_cents: 100 }]);
   expect(db.get("SELECT status, refunded_cents FROM fixed_assets")).toEqual({ status: "active", refunded_cents: 0 });
   await batch.commit();
   expect(db.get("SELECT status, refunded_cents, disposed_on FROM fixed_assets"))
     .toEqual({ status: "returned", refunded_cents: 100, disposed_on: "2026-06-10" });
+});
+
+it("deducts reviewed consumable stock only when a matched refund is committed", async () => {
+  const { db, stage, classifyItem } = await setup();
+  await (await stage([pay("demo-stock")])).commit();
+  await classifyItem(db.value<string>("SELECT id FROM order_items", "id")!, {
+    accounting_type: "consumable_purchase", new_consumable_name: "示例耗材", idempotency_key: crypto.randomUUID(),
+  });
+  const batch = await stage([{ ...refund("return", "demo-stock"), amount_cents: 100 }]);
+  expect(db.get("SELECT unopened_stock FROM consumables")).toEqual({ unopened_stock: 1 });
+  await batch.commit();
+  expect(db.get("SELECT unopened_stock FROM consumables")).toEqual({ unopened_stock: 0 });
 });

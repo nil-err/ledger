@@ -1,3 +1,4 @@
+import { consumableChoice } from "./consumables";
 import { assetChoice } from "./fixed-assets";
 import { openCreateAccountModal } from "./account-modal";
 import {
@@ -207,6 +208,7 @@ export function openQuickRecordModal(params: {
     const channelSelect = makeSelect("channel_account_id", [{ value: "", label: "无渠道 / 直连" }, ...channelOpts], "");
     const accountingSelect = makeSelect("accounting_type", ACCOUNTING_TYPE_OPTIONS, "daily_expense");
     const asset = assetChoice(accountingSelect);
+    const stock = consumableChoice(accountingSelect, api, base);
 
     const currencyInput = textInput("currency", resolveAccountCurrency(accounts, defaultFunding, space.base_currency));
     currencyInput.required = true;
@@ -261,6 +263,7 @@ export function openQuickRecordModal(params: {
       field("消费日期（留空为今日）", dateInput),
       field("消费口径", accountingSelect),
       asset.label,
+      stock.box,
     );
 
     const submitBtn = node("button", "保存支出", "primary");
@@ -298,6 +301,7 @@ export function openQuickRecordModal(params: {
           paidOn: dateInput.value,
           note: noteInput.value,
         });
+        Object.assign(payload, stock.value());
         if (accountingSelect.value === "asset_purchase") Object.assign(payload, { create_fixed_asset: asset.checkbox.checked });
         await api(`${base}/purchases`, "POST", payload, keyFor(payload));
         const formatted = formatMoney(payload.amount_cents as number, payload.payment_currency as string);

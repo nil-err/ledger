@@ -1,4 +1,4 @@
-export type ActiveTab = "overview" | "imports" | "review" | "monthly" | "reimbursements" | "assets" | "settings";
+export type ActiveTab = "overview" | "imports" | "review" | "monthly" | "reimbursements" | "assets" | "consumables" | "settings";
 export type SettingsSection = "accounts" | "categories" | "security";
 export type ReviewSection =
   | "all"
@@ -40,7 +40,7 @@ export interface AppRoute {
   readonly overview: OverviewQueryRoute;
 }
 
-const VALID_TABS = new Set<ActiveTab>(["overview", "imports", "review", "monthly", "reimbursements", "assets", "settings"]);
+const VALID_TABS = new Set<ActiveTab>(["overview", "imports", "review", "monthly", "reimbursements", "assets", "consumables", "settings"]);
 const VALID_SETTINGS_SECTIONS = new Set<SettingsSection>(["accounts", "categories", "security"]);
 const VALID_REVIEW_SECTIONS = new Set<ReviewSection>([
   "all",

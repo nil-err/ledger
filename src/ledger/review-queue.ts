@@ -1,3 +1,4 @@
+import { claimInTx, consumableCommand } from "./consumables";
 import { registerAssetInTx } from "./fixed-assets";
 import { AuthError } from "../auth/identity";
 import { assertSpaceWrite } from "../auth/spaces";
@@ -101,6 +102,8 @@ export const resolveReviewItemInputSchema = {
     title: { type: "string" },
     category_id: { type: "string" },
     create_fixed_asset: { type: "boolean" },
+    consumable_id: { type: "string" },
+    new_consumable_name: { type: "string" },
     accounting_type: { type: "string", enum: [...ACCOUNTING_TYPES] },
     note: { type: ["string", "null"] },
     reason: { type: "string" },
@@ -1268,6 +1271,9 @@ function resolveOrderItemReview(ctx: ActorContext, input: Record<string, unknown
     "category_id",
     "accounting_type",
     "create_fixed_asset",
+    "consumable_id",
+    "new_consumable_name",
+    "idempotency_key",
     "note",
     "allocated_order_cents",
     "allocated_payment_cents",
@@ -1541,6 +1547,9 @@ function resolveOrderItemReview(ctx: ActorContext, input: Record<string, unknown
       );
     }
 
+    if (input.consumable_id !== undefined || input.new_consumable_name !== undefined) {
+      claimInTx(db, space.id, [target.item_id], input, nowIso);
+    }
     if (input.create_fixed_asset !== undefined && typeof input.create_fixed_asset !== "boolean") {
       throw new AuthError(400, "invalid_arguments");
     }
@@ -1976,8 +1985,19 @@ export function resolveReviewItem(ctx: ActorContext, input: Record<string, unkno
       if (action === "complete_payment_funding") return completePaymentFunding(ctx, space_id, fields);
       return reviewOrphanRefund(ctx, space_id, action, fields);
     }
-    case "resolve_item":
-      return resolveOrderItemReview(ctx, input);
+    case "resolve_item": {
+      if (input.consumable_id === undefined && input.new_consumable_name === undefined)
+        return resolveOrderItemReview(ctx, input);
+      const space = resolveActiveSpace(ctx.db, ctx.userId, input.space_id);
+      const { result } = consumableCommand(ctx, space.id, input, () => {
+        const review = resolveOrderItemReview(ctx, input);
+        const { note, ...order_item } = review.order_item;
+        return { resourceId: order_item.id, result: { ...review, order_item } };
+      });
+      const note = ctx.db.value<string>("SELECT note FROM order_items WHERE space_id=? AND id=?",
+        "note", space.id, result.order_item.id) ?? null;
+      return { ...result, order_item: { ...result.order_item, note } };
+    }
     case "adjust_frozen_allocation": {
       assertAllowedKeys(input, [
         "action",

@@ -1,3 +1,4 @@
+import { buildConsumables } from "./consumables";
 import { buildAssets } from "./fixed-assets";
 import { ATTACHMENT_ERRORS } from "./attachments";
 import {
@@ -105,6 +106,14 @@ const errors = new Map(
     invalid_disposed_on: "请填写处置日期，且不能早于购入日期。",
     asset_sale_category_required: "请先在设置中启用「闲置变现」或「二手出售」收入分类。",
     asset_already_disposed: "资产已处置，请刷新查看最新记录。",
+    consumable_out_of_stock: "未开封库存为 0，请先补录。",
+    consumable_already_open: "已有在用件，请先标记用完。",
+    consumable_not_open: "暂无在用件。",
+    invalid_consumable_date: "日期不能早于开封日或上次用完日。",
+    invalid_consumable_status: "品目状态已变更，请刷新。",
+    consumable_purchase_unavailable: "明细已入库或不符合认领条件，请刷新。",
+    consumable_not_found: "请确认品目存在且已启用。",
+    invalid_stock: "请输入有效库存数量。",
     fixed_asset_not_found: "当前空间中未找到该资产。",
   }),
 );
@@ -345,6 +354,7 @@ function renderHeaderChrome(view: Me, selected: SettingsSpace | undefined) {
   const secondaryTabs: ReadonlyArray<readonly [ActiveTab, string]> = [
     ["reimbursements", "报销"],
     ["assets", "资产"],
+    ["consumables", "消耗品"],
     ["settings", "设置"],
   ];
 
@@ -719,10 +729,10 @@ async function reload(message?: string) {
         await renderImports(me, selected);
       } else if (route.tab === "review") {
         await renderReview(me, selected);
-      } else if (route.tab === "assets") {
+      } else if (route.tab === "assets" || route.tab === "consumables") {
         renderHeaderChrome(me, selected);
         syncReviewBadge(me, selected?.id ?? null);
-        const page = selected ? await buildAssets(selected, { api, inform }) : node("p", "当前账号暂无可用空间。");
+        const page = selected ? await (route.tab === "assets" ? buildAssets : buildConsumables)(selected, { api, inform }) : node("p", "当前账号暂无可用空间。");
         if (seq === reloadSeq) content.replaceChildren(page);
       } else if (route.tab === "reimbursements") {
         await renderReimbursements(me, selected);

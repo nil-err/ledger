@@ -6,7 +6,7 @@ const ORIGIN = "https://ledger.example.com";
 const BOOTSTRAP = crypto.randomUUID();
 const SCHEMA_BUDGET_BYTES = 1800;
 
-async function setupMcp() {
+async function setupMcp(scopes = ["ledger:read", "ledger:write"]) {
   const seam = await createTestSeam({
     envOverrides: { PUBLIC_ORIGIN: ORIGIN, BOOTSTRAP_SECRET: BOOTSTRAP },
   });
@@ -30,19 +30,19 @@ async function setupMcp() {
   const me = await seam.fetch("/api/web/me", { headers: { Cookie: cookie } });
   expect(me.status).toBe(200);
   const { csrf_token } = await me.json<{ csrf_token: string }>();
-  const created = await post("/api/tokens", { name: "示例 Schema 测试凭证", scopes: ["ledger:read", "ledger:write"] }, {
+  const created = await post("/api/tokens", { name: "示例 Schema 测试凭证", scopes }, {
     Cookie: cookie,
     "X-CSRF-Token": csrf_token,
   });
   expect(created.status).toBe(201);
   const { token } = await created.json<{ token: string }>();
 
-  return async function request(method: string, params?: object) {
+  return async function request(method: string, params?: object, status = 200) {
     const response = await post("/mcp", { jsonrpc: "2.0", id: 1, method, params }, {
       Accept: "application/json",
       Authorization: `Bearer ${token}`,
     });
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(status);
     return response;
   };
 }
@@ -55,7 +55,7 @@ it("keeps every registered MCP inputSchema below 1800 UTF-8 bytes", async () => 
       tools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
     };
   }>();
-  expect(tools).toHaveLength(14);
+  expect(tools).toHaveLength(15);
   expect(tools.map(({ name }) => name)).toEqual(expect.arrayContaining([
     "list_spaces",
     "set_default_space",
@@ -68,6 +68,7 @@ it("keeps every registered MCP inputSchema below 1800 UTF-8 bytes", async () => 
     "get_spending_summary",
     "manage_reimbursement",
     "manage_fixed_asset",
+    "manage_consumable",
     "request_attachment_upload",
     "resolve_review_item",
     "manage_import_batch",
@@ -154,4 +155,17 @@ it("rejects invalid nested fields, boundaries and combinations after schema comp
       structuredContent: { error },
     });
   }
+});
+
+it("requires write scope for Consumable events and isolates spaces", async () => {
+  const read = await setupMcp(["ledger:read"]);
+  const name = "manage_consumable";
+  const list = { name, arguments: { action: "list" } };
+  expect(await (await read("tools/call", list)).json()).toMatchObject({ result: { isError: false } });
+  const create = { name, arguments: { action: "create", name: "示例耗材", idempotency_key: crypto.randomUUID() } };
+  await read("tools/call", create, 403);
+  const write = await setupMcp();
+  expect(await (await write("tools/call", create)).json()).toMatchObject({ result: { isError: false } });
+  const foreign = { name, arguments: { ...create.arguments, space_id: "space_demo_other" } };
+  expect(await (await write("tools/call", foreign)).json()).toMatchObject({ result: { isError: true } });
 });

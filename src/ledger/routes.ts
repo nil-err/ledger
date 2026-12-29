@@ -1,3 +1,4 @@
+import { manageConsumable } from "./consumables";
 import { manageFixedAsset } from "./fixed-assets";
 import type { Context, Hono } from "hono";
 import { assertLiveWebSession, AuthError } from "../auth/identity";
@@ -469,6 +470,16 @@ export function registerLedgerRoutes(app: Hono<WebEnv>, { clock }: AppDeps): voi
         : {}),
     };
     return c.json(getSpendingSummary(actorOf(c), payload));
+  });
+
+  app.get("/api/spaces/:spaceId/consumables", (c) =>
+    c.json(manageConsumable(actorOf(c), { action: "list", space_id: c.req.param("spaceId"), status: c.req.query("status") })),
+  );
+  app.post("/api/spaces/:spaceId/consumables", async (c) => {
+    const body = await parseJsonObject(c);
+    const spaceId = c.req.param("spaceId");
+    if (body.space_id !== undefined && body.space_id !== spaceId) throw new AuthError(400, "invalid_space_id");
+    return c.json(manageConsumable(actorOf(c), { ...body, space_id: spaceId }));
   });
 
   app.get("/api/spaces/:spaceId/fixed-assets", (c) =>

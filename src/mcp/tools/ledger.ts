@@ -31,6 +31,7 @@ import {
   spendingSummaryInputSchema,
 } from "../../ledger/queries";
 import { recordRefund, refundInputSchema } from "../../ledger/refunds";
+import { manageConsumable, consumableSchema } from "../../ledger/consumables";
 import { manageFixedAsset, fixedAssetSchema } from "../../ledger/fixed-assets";
 import { manageReimbursement, manageReimbursementInputSchema } from "../../ledger/reimbursements";
 import { executeReviewQueueCommand, resolveReviewItemInputSchema } from "../../ledger/review-queue";
@@ -444,7 +445,7 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
     description:
       "Record a Payment, Order and Order Items. Matching external_payment_no in the same Space and Payment Channel reuses the Payment and reallocates unfrozen Order Items. " +
       "Without items, supply category_id and either subtotal_cents or amount_cents to generate one Order Item. " +
-      "Each items object requires gross_order_cents (whole line total) and may include title, category_id, beneficiary_id, accounting_type, create_fixed_asset (defaults true for asset_purchase), quantity, is_estimated and note. " +
+      "For consumable_purchase optionally set consumable_id or new_consumable_name and quantity per line (top level without items). Each items object requires gross_order_cents (whole line total) and may include title, category_id, beneficiary_id, accounting_type, create_fixed_asset (defaults true for asset_purchase), quantity, is_estimated and note. " +
       "A single funding_account_id generates a Payment Leg. Explicit payment_legs objects require leg_type and amount_cents and accept base_amount_cents and label. " +
       "Funding Account legs require funding_account_id. Other leg types are channel_promo, bank_promo, prepaid_benefit and third_party_covered. " +
       "Each Order Item needs a Category. When supplied, subtotal_cents must equal the sum of item gross amounts. " +
@@ -532,6 +533,18 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
     execute: (args, ctx) => manageReimbursement(toActorContext(ctx), args),
   });
   registry.register({
+    name: "manage_consumable",
+    title: "Manage Consumables",
+    description: "List active Consumables and unclaimed purchases (status all includes archived), or get by consumable_id with logs. " +
+      "Writes require idempotency_key. Create with name and optional unopened_stock. Claim order_item_id or order_item_ids " +
+      "with consumable_id or new_consumable_name. Use consumable_id to open/finish (optional occurred_on), restock by quantity, " +
+      "calibrate to counted unopened_stock, archive or restore.",
+    requiredScope: (args) => args.action === "list" || args.action === "get" ? "ledger:read" : "ledger:write",
+    inputSchema: consumableSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    execute: (args, ctx) => manageConsumable(toActorContext(ctx), args),
+  });
+  registry.register({
     name: "manage_fixed_asset",
     title: "Manage Fixed Assets",
     description: "List or get Fixed Assets. Create with name, purchased_on and original_cost_cents (null for unknown). " +
@@ -571,7 +584,7 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
     name: "resolve_review_item",
     title: "Resolve Review Queue Item",
     description:
-      "list reads the review queue with an optional type filter. resolve_item requires order_item_id and can edit Order Item metadata and unfrozen allocations. " +
+      "list reads the review queue with an optional type filter. For consumable_purchase, resolve_item may include consumable_id or new_consumable_name with idempotency_key. resolve_item requires order_item_id and can edit Order Item metadata and unfrozen allocations. " +
       "adjust_frozen_allocation requires order_item_id, reason and at least one allocation amount. " +
       "confirm_payment_reconciled requires payment_id and a reason or note. " +
       "resolve_reimbursement_excess_hint requires reimbursement_id and can replace draft claims via items with order_item_id and claimed_base_cents. " +
