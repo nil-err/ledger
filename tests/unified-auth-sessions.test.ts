@@ -149,7 +149,7 @@ async function authApp(options: { initialized?: boolean; envOverrides?: Record<s
     return sessionFrom(await login(username, { invite_code: code }));
   }
 
-  async function enableTotp(session: WebSess) {
+  async function enableTotp(session: WebSess, field: "code" | "totp_code" = "code") {
     expect((await reauth(session)).status).toBe(200);
     const start = await web("/api/web/totp/start", "POST", { password: PASSWORD }, session);
     expect(start.status, await start.clone().text()).toBe(200);
@@ -163,7 +163,7 @@ async function authApp(options: { initialized?: boolean; envOverrides?: Record<s
       const hmac = createHmac("sha1", key).update(buf).digest();
       return String((hmac.readUInt32BE(hmac[19]! & 15) & 0x7fffffff) % 1000000).padStart(6, "0");
     };
-    const confirm = await web("/api/web/totp/confirm", "POST", { code: otp() }, session);
+    const confirm = await web("/api/web/totp/confirm", "POST", { [field]: otp() }, session);
     const { recovery_codes: recoveryCodes } = await confirm.clone().json<{ recovery_codes: string[] }>();
     const bound = await sessionFrom(confirm);
     seam.clock.advanceBySeconds(31);
@@ -827,6 +827,50 @@ describe("TOTP with multiple one-time recovery codes", () => {
     expect(await (await app.login("demo-owner", { code: legacyRecovery })).json()).toMatchObject({ error: "totp_invalid" });
     expect((await app.login("demo-owner", { code: renewed[0] })).status).toBe(200);
     expect(app.db.value("SELECT last_step IS NOT NULL AS on_ FROM local_credentials", "on_")).toBe(1);
+  }, 30_000);
+});
+
+describe("TOTP disable after losing the authenticator", () => {
+  it("signs in with a recovery code, disables TOTP with another one and rejects consumed codes", async () => {
+    const app = await authApp();
+    const owner = await app.bootstrap();
+    const first = await app.enableTotp(owner);
+    // Authenticator lost: sign in with a recovery code only.
+    const lost = await app.sessionFrom(await app.login("demo-owner", { recovery_code: first.recoveryCodes[0] }));
+    expect((await app.web("/api/web/totp/disable", "POST", { password: PASSWORD, recovery_code: first.recoveryCodes[1] }, lost)).status).toBe(403);
+    expect((await app.reauth(lost)).status).toBe(200);
+    const consumed = await app.web("/api/web/totp/disable", "POST", { password: PASSWORD, recovery_code: first.recoveryCodes[0] }, lost);
+    expect(consumed.status).toBe(401);
+    expect(await consumed.json()).toMatchObject({ error: "totp_invalid" });
+    expect((await app.web("/api/web/totp/disable", "POST", { password: "wrong-password-0006", recovery_code: first.recoveryCodes[1] }, lost)).status).toBe(401);
+    expect(app.db.value("SELECT last_step IS NOT NULL AS on_ FROM local_credentials", "on_")).toBe(1);
+    expect(app.db.value("SELECT count(*) AS n FROM totp_recovery_codes WHERE used_at IS NULL", "n")).toBe(7);
+
+    const disabled = await app.web("/api/web/totp/disable", "POST", { password: PASSWORD, recovery_code: first.recoveryCodes[1] }, lost);
+    expect(disabled.status, await disabled.clone().text()).toBe(200);
+    expect(await disabled.json()).toEqual({ ok: true, recovery_code_used: true });
+    expect(app.db.get("SELECT encrypted_seed, recovery_hash, last_step FROM local_credentials"))
+      .toEqual({ encrypted_seed: null, recovery_hash: null, last_step: null });
+    expect(app.count("totp_recovery_codes")).toBe(0);
+    expect((await app.web("/api/web/me", "GET", undefined, lost)).status).toBe(401);
+    expect(app.audit().filter((row) => row.session_id === lost.sessionId).map((row) => `${row.event}:${row.outcome}`))
+      .toEqual(expect.arrayContaining(["totp_disable:invalid", "totp_disable:ok", "totp_recovery_used:ok"]));
+
+    // The consumed code is dead everywhere: login and a second disable both fail.
+    expect(await (await app.login("demo-owner", { recovery_code: first.recoveryCodes[1] })).json())
+      .toMatchObject({ error: "invalid_credentials" });
+    const plain = await app.sessionFrom(await app.login());
+    expect((await app.reauth(plain)).status).toBe(200);
+    expect((await app.web("/api/web/totp/disable", "POST", { password: PASSWORD, recovery_code: first.recoveryCodes[1] }, plain)).status).toBe(401);
+
+    // Re-bind with `totp_code`, then disable with the legacy single recovery code from `start`.
+    const second = await app.enableTotp(plain, "totp_code");
+    expect(second.recoveryCodes).toHaveLength(8);
+    expect((await app.reauth(second.bound)).status).toBe(200);
+    const legacy = await app.web("/api/web/totp/disable", "POST", { password: PASSWORD, recovery_code: second.legacyRecovery }, second.bound);
+    expect(legacy.status).toBe(200);
+    expect(await legacy.json()).toEqual({ ok: true, recovery_code_used: true });
+    expect(app.db.value("SELECT last_step FROM local_credentials", "last_step")).toBeNull();
   }, 30_000);
 });
 

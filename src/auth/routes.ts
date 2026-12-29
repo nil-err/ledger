@@ -423,6 +423,7 @@ export function registerIdentityRoutes(app: Hono<WebEnv>, { clock, objects }: Ap
       { ...sessionActor(session), event, userAgent: userAgent(c) },
       () => new LocalAuth(c.env, clock).configure(session, action, body),
     );
+    if (result.payload.recovery_code_used === true) recoveryUsedEvent(c, session.user.id, session.id);
     if (action === "disable") writeCookie(c, "session", "", 0);
     if (result.token) writeCookie(c, "session", result.token, WEB_ABSOLUTE_LIFETIME);
     return c.json(result.payload);

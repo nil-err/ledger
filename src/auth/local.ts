@@ -575,7 +575,23 @@ export class LocalAuth {
     }
 
     const now = this.clock.nowMs();
-    const step = await checkCode(this.env, row, body.code, now);
+
+    // Disable accepts a TOTP code (`totp_code` / `code`) or a one-time recovery code (`recovery_code`,
+    // multi-code table or legacy single `recovery_hash`), so a user who lost the authenticator can still
+    // turn TOTP off after signing in with a recovery code. The factor is consumed atomically before disabling.
+    if (action === "disable" && row.last_step !== null) {
+      const factor = await this.secondFactor(row, body);
+      const outcome = this.db.tx(() => {
+        assertLiveWebSession(this.db, this.clock, session.id, id, { failure: invalid() });
+        const consumed = this.applyFactorInTx(row, factor);
+        this.disableTotpInTx(id);
+        this.resetThrottleOnSuccessInTx(row.username);
+        return consumed;
+      });
+      return { payload: { ok: true, ...(outcome.recoveryCodeUsed ? { recovery_code_used: true } : {}) } };
+    }
+
+    const step = await checkCode(this.env, row, factorInput(body.totp_code) ?? factorInput(body.code), now);
 
     if (action === "confirm" && row.last_step === null && row.pending_session === session.id &&
         row.pending_until && row.pending_until > now) {
@@ -605,16 +621,6 @@ export class LocalAuth {
         payload: { ok: true, recovery_codes: token.recoveryCodes, remaining_recovery_codes: token.recoveryCodes.length },
         token: token.token,
       };
-    }
-
-    if (action === "disable" && row.last_step !== null) {
-      this.db.tx(() => {
-        assertLiveWebSession(this.db, this.clock, session.id, id, { failure: invalid() });
-        this.assertRevision(row);
-        this.disableTotpInTx(id);
-        this.resetThrottleOnSuccessInTx(row.username);
-      });
-      return { payload: { ok: true } };
     }
 
     throw invalid();

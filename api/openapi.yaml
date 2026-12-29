@@ -327,15 +327,23 @@ paths:
                   description: Required by `start` and `disable`.
                 code:
                   type: string
-                  description: 6-digit TOTP code (`confirm`, `disable`, `recovery-codes`).
+                  description: |
+                    Legacy single field. 6-digit TOTP code for `confirm`, `disable` and `recovery-codes`;
+                    `disable` also accepts a recovery code here.
                 totp_code:
                   type: string
                   pattern: "^[0-9]{6}$"
+                  description: 6-digit TOTP code (`confirm`, `disable`, `recovery-codes`); alias of `code`.
+                recovery_code:
+                  type: string
+                  description: |
+                    `disable` only - one-time recovery code `XXXX-XXXX-XXXX` (or the legacy 43-character code),
+                    consumed atomically, so TOTP can be turned off after losing the authenticator.
       responses:
         "200":
           description: |
             `start` returns `{ uri, recovery }`; `confirm` returns `{ ok, recovery_codes, remaining_recovery_codes }`;
-            `disable` returns `{ ok }`; `recovery-codes` returns `{ recovery_codes, remaining_recovery_codes }`.
+            `disable` returns `{ ok, recovery_code_used? }`; `recovery-codes` returns `{ recovery_codes, remaining_recovery_codes }`.
             Plaintext recovery codes are returned exactly once.
           content:
             application/json:
@@ -774,6 +782,7 @@ components:
       type: object
       properties:
         ok: { type: boolean }
+        recovery_code_used: { type: boolean, description: "`disable` consumed a recovery code." }
         uri: { type: string }
         recovery: { type: string, description: Legacy single recovery code from `start`. }
         recovery_codes:
