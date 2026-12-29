@@ -535,10 +535,12 @@ export function inspectStatementFile(inputJson: string, onDone: (resultJson: str
       bank_headers: [],
       errors: bill.errors,
       sample_rows: buildWalletSampleRows(bill, 50),
-      // Passwordless intermediate representation so subsequent draft generation never needs passwords again (P1-1).
+      // Passwordless intermediate representation bound to `source_file_sha256` so subsequent draft generation
+      // never needs passwords again AND rejects reuse against any different file (P1-1 + R2 P0).
       prepared_wallet: {
         platform: bill.platform,
         extension: bill.extension,
+        source_file_sha256: bill.hash,
         truncated_footer_lines: bill.truncated_footer_lines,
         records: bill.records,
       },
@@ -565,6 +567,7 @@ export function buildWalletDraftPlan(inputJson: string, onDone: (resultJson: str
       prepared_wallet?: {
         platform: "wechat" | "alipay";
         extension: string;
+        source_file_sha256: string;
         truncated_footer_lines: number;
         records: { line: number; fields: Record<string, string> }[];
       };
@@ -581,6 +584,14 @@ export function buildWalletDraftPlan(inputJson: string, onDone: (resultJson: str
     const validated = validateWalletMapping(args.mapping);
     let billWithExt: ReturnType<typeof mapRecords>;
     if (args.prepared_wallet) {
+      const actualSha = sha(bytes);
+      if (
+        typeof args.prepared_wallet.source_file_sha256 !== "string" ||
+        !args.prepared_wallet.source_file_sha256 ||
+        args.prepared_wallet.source_file_sha256 !== actualSha
+      ) {
+        throw new ImportError("账单文件已变更，缓存的解析结果与当前文件哈希不一致，请重新解析");
+      }
       const mapped = mapRecords(
         args.prepared_wallet.platform,
         bytes,

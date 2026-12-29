@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public enum ImportBatchStatus: String, Codable, Equatable, Sendable {
@@ -341,6 +342,7 @@ public struct IncomingStatementFile: Identifiable, Equatable, Sendable {
   public let filename: String
   public let fileExtension: String
   public let data: Data
+  public let sha256: String
   public let receivedAt: Date
 
   public static let maxSizeBytes = 32 * 1024 * 1024
@@ -351,6 +353,7 @@ public struct IncomingStatementFile: Identifiable, Equatable, Sendable {
     self.filename = filename
     self.fileExtension = URL(fileURLWithPath: filename).pathExtension.lowercased()
     self.data = data
+    self.sha256 = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     self.receivedAt = receivedAt
   }
 
@@ -400,8 +403,8 @@ public struct StatementHeldRowDTO: Codable, Equatable, Identifiable, Sendable {
   }
 }
 
-/// Passwordless intermediate parsed wallet records returned after offline decryption,
-/// allowing `buildWalletDraftPlan` to run without ever keeping plaintext passwords in memory (P1-1).
+/// Passwordless intermediate parsed wallet records bound to `sourceFileSHA256`,
+/// allowing `buildWalletDraftPlan` to run without passwords while rejecting reuse on any other file (P1-1 + R2 P0).
 public struct PreparedWalletStatementDTO: Codable, Equatable, Sendable {
   public struct RecordLineDTO: Codable, Equatable, Sendable {
     public let line: Int
@@ -415,23 +418,27 @@ public struct PreparedWalletStatementDTO: Codable, Equatable, Sendable {
 
   public let platform: String
   public let fileExtension: String
+  public let sourceFileSHA256: String
   public let truncatedFooterLines: Int
   public let records: [RecordLineDTO]
 
   enum CodingKeys: String, CodingKey {
     case platform, records
     case fileExtension = "extension"
+    case sourceFileSHA256 = "source_file_sha256"
     case truncatedFooterLines = "truncated_footer_lines"
   }
 
   public init(
     platform: String,
     fileExtension: String,
+    sourceFileSHA256: String,
     truncatedFooterLines: Int,
     records: [RecordLineDTO]
   ) {
     self.platform = platform
     self.fileExtension = fileExtension
+    self.sourceFileSHA256 = sourceFileSHA256
     self.truncatedFooterLines = truncatedFooterLines
     self.records = records
   }

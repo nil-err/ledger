@@ -578,4 +578,213 @@ final class PR3BCodexR1RegressionTests: XCTestCase {
       XCTAssertEqual(error as? BoundedFileReadError, .fileTooLarge(limitBytes: 300_000))
     }
   }
+
+  // MARK: - R2 P0: Switching incoming statement file rejects stale `prepared_wallet` (zero B-hash + A-rows mix)
+
+  func testR2_P0_PreparedWalletRejectedWhenFileReplacedByNewIncomingFile() async throws {
+    let header = "交易时间,交易分类,交易对方,对方账号,商品说明,收/支,金额,收/付款方式,交易状态,交易订单号,商家订单号,备注"
+    let csvA = Data("支付宝合成示例A\r\n\(header)\r\n\"2026-12-01 09:00:00\",\"餐饮美食\",\"咖啡店A\",\"/\",\"拿铁A\",\"支出\",\"38.50\",\"余额宝\",\"交易成功\",\"20261201000000000011\",\"MA01\",\"\"\r\n".utf8)
+    let csvB = Data("支付宝合成示例B\r\n\(header)\r\n\"2026-12-02 10:00:00\",\"日用百货\",\"超市B\",\"/\",\"日用品B\",\"支出\",\"99.00\",\"余额宝\",\"交易成功\",\"20261202000000000022\",\"MB02\",\"\"\r\n".utf8)
+
+    let env = try await makeEnv { _ in try TestFixtures.problemResponse(status: 404, code: "not_found") }
+    let importStore = ImportStore(authStore: env.auth, api: env.api)
+    let ctx = try XCTUnwrap(importStore.makeCurrentImportContext())
+
+    // 1. Accept & inspect File A (3850 cents)
+    let fileA = IncomingStatementFile(filename: "file_a.csv", data: csvA)
+    XCTAssertTrue(importStore.acceptIncomingFile(fileA, context: ctx))
+    let genAfterA = importStore.incomingFileGeneration
+
+    let inspectA = try await importStore.engine.inspectFile(filename: fileA.filename, data: fileA.data, kind: .wallet)
+    let preparedA = try XCTUnwrap(inspectA.preparedWallet)
+    XCTAssertEqual(preparedA.sourceFileSHA256, fileA.sha256)
+    XCTAssertEqual(inspectA.sampleRows.first?.amountCents, 3850)
+
+    // 2. Replace incoming file via `onOpenURL` / second pick with File B (9900 cents)
+    let fileB = IncomingStatementFile(filename: "file_b.csv", data: csvB)
+    XCTAssertNotEqual(fileA.sha256, fileB.sha256)
+    XCTAssertTrue(importStore.acceptIncomingFile(fileB, context: ctx))
+    XCTAssertGreaterThan(importStore.incomingFileGeneration, genAfterA)
+    XCTAssertEqual(importStore.pendingIncomingFile?.id, fileB.id)
+
+    // 3. Reusing File A's `prepared_wallet` against File B bytes MUST fail (never pair B hash with A rows!)
+    let mapping = WalletMappingInput(
+      sourceAccountID: "alipay_demo",
+      channelAccountID: "ch_alipay",
+      accounts: ["余额宝": "acct_demo_01"]
+    )
+    do {
+      _ = try await importStore.engine.buildWalletDraftPlan(
+        filename: fileB.filename,
+        data: fileB.data,
+        origin: TestFixtures.originA,
+        spaceID: Self.spaceA.id,
+        mapping: mapping,
+        preparedWallet: preparedA
+      )
+      XCTFail("Expected hash mismatch error when reusing File A prepared_wallet with File B bytes")
+    } catch let error as StatementEngineError {
+      switch error {
+      case .parseError(let msg):
+        XCTAssertTrue(msg.contains("哈希不一致"))
+      default:
+        XCTFail("Expected parseError for mismatched SHA-256, got \(error)")
+      }
+    }
+
+    // 4. Re-inspecting File B produces File B's own prepared_wallet and builds File B's 9900-cent draft cleanly
+    let inspectB = try await importStore.engine.inspectFile(filename: fileB.filename, data: fileB.data, kind: .wallet)
+    let preparedB = try XCTUnwrap(inspectB.preparedWallet)
+    XCTAssertEqual(preparedB.sourceFileSHA256, fileB.sha256)
+    let builtB = try await importStore.engine.buildWalletDraftPlan(
+      filename: fileB.filename,
+      data: fileB.data,
+      origin: TestFixtures.originA,
+      spaceID: Self.spaceA.id,
+      mapping: mapping,
+      preparedWallet: preparedB
+    )
+    XCTAssertEqual(builtB.fileSha256, fileB.sha256)
+    XCTAssertEqual(builtB.sampleRows.first?.amountCents, 9900)
+    XCTAssertEqual(builtB.plan?.rowCount, 1)
+  }
+
+  // MARK: - R2 P1-1: Same-month refresh changing previewHash invalidates frozen confirm snapshot (never bypasses 409)
+
+  func testR2_P1_1_MonthlyConfirmSnapshotRejectedWhenSameMonthRefreshChangesHash() async throws {
+    let previewCall = LockedBox<Int>(0)
+    let makePreview: @Sendable (String, Int64) -> MonthlyPreviewResponse = { hash, expense in
+      MonthlyPreviewResponse(
+        before: nil,
+        after: MonthlyReportDTO(
+          spaceID: "spc_household_01",
+          month: "2026-12",
+          baseCurrency: "CNY",
+          totalNetExpenseBaseCents: expense,
+          totalIncomeBaseCents: 1_000_000,
+          walletCovered: true,
+          pending: false,
+          bankBalanced: true
+        ),
+        previewHash: hash,
+        expenseDeltaBaseCents: nil
+      )
+    }
+
+    let env = try await makeEnv { request in
+      let path = request.url.path
+      if path == "/api/spaces/spc_household_01/monthly/2026-12/evidence-draft" {
+        return try TestFixtures.jsonResponse(MonthlyEvidenceDraftResponse(spaceID: "spc_household_01", month: "2026-12", draft: nil))
+      }
+      if path == "/api/spaces/spc_household_01/monthly/2026-12/preview" {
+        let idx = previewCall.withLock { n -> Int in
+          n += 1
+          return n
+        }
+        return try TestFixtures.jsonResponse(
+          idx == 1 ? makePreview("hash_v1_reviewed", 120_000) : makePreview("hash_v2_refreshed", 199_900)
+        )
+      }
+      if path == "/api/spaces/spc_household_01/monthly/2026-12" {
+        return try TestFixtures.jsonResponse(MonthlyHistoryResponse(versions: []))
+      }
+      return try TestFixtures.problemResponse(status: 404, code: "not_found")
+    }
+
+    let store = MonthlyStore(authStore: env.auth, api: env.api, clock: env.clock.provider())
+    store.selectedMonth = "2026-12"
+    await store.loadCurrentMonth()
+    XCTAssertEqual(store.boundPreview?.previewHash, "hash_v1_reviewed")
+
+    // User checks review toggle & opens confirm dialog -> freezes `hash_v1_reviewed`
+    store.userConfirmedReview = true
+    let scope = try XCTUnwrap(env.auth.currentScope)
+    let frozenSnapshot = MonthlyConfirmSnapshot(
+      scope: scope,
+      spaceID: Self.spaceA.id,
+      month: "2026-12",
+      previewHash: "hash_v1_reviewed"
+    )
+
+    // Same-month refresh arrives with a different hash (`hash_v2_refreshed`)
+    let refreshed = await store.refreshPreviewWithCurrentEvidence(boundScope: scope, boundSpaceID: Self.spaceA.id)
+    XCTAssertTrue(refreshed)
+    XCTAssertEqual(store.boundPreview?.previewHash, "hash_v2_refreshed")
+    XCTAssertFalse(store.userConfirmedReview, "Same-month refresh must clear userConfirmedReview")
+
+    // Submitting frozen snapshot MUST be rejected (even if checkbox toggled back on) — NEVER substitutes hash_v2!
+    let result1 = await store.confirmSnapshot(frozenSnapshot)
+    XCTAssertNil(result1)
+    store.userConfirmedReview = true
+    let result2 = await store.confirmSnapshot(frozenSnapshot)
+    XCTAssertNil(result2, "Frozen hash_v1 snapshot must NEVER silently submit hash_v2!")
+    XCTAssertFalse(env.transport.recordedRequests.contains(where: { $0.url.path.hasSuffix("/confirm") }))
+  }
+
+  // MARK: - R2 P1-2: Missing `draft` key in MonthlyEvidenceDraftResponse fails decode and blocks save (zero POST)
+
+  func testR2_P1_2_MissingDraftKeyFailsDecodingAndBlocksSaveWithZeroPosts() async throws {
+    // 1. Direct DTO decoding: missing `draft` key MUST throw DecodingError.keyNotFound
+    let missingKeyData = Data("{\"space_id\":\"spc_household_01\",\"month\":\"2026-12\"}".utf8)
+    XCTAssertThrowsError(try JSONDecoder().decode(MonthlyEvidenceDraftResponse.self, from: missingKeyData)) { error in
+      guard case DecodingError.keyNotFound(let key, _) = error else {
+        XCTFail("Expected DecodingError.keyNotFound for missing 'draft', got \(error)")
+        return
+      }
+      XCTAssertEqual(key.stringValue, "draft")
+    }
+
+    // 2. Direct DTO decoding: explicit `"draft": null` succeeds as `nil`
+    let explicitNullData = Data("{\"space_id\":\"spc_household_01\",\"month\":\"2026-12\",\"draft\":null}".utf8)
+    let decodedNull = try JSONDecoder().decode(MonthlyEvidenceDraftResponse.self, from: explicitNullData)
+    XCTAssertNil(decodedNull.draft)
+
+    // 3. Direct DTO decoding: non-null draft whose space_id/month mismatches envelope throws dataCorrupted
+    let mismatchedDraftData = Data("""
+    {
+      "space_id": "spc_household_01",
+      "month": "2026-12",
+      "draft": {
+        "space_id": "spc_personal_02",
+        "month": "2026-12",
+        "sources": [],
+        "statements": [],
+        "updated_by_user_id": "usr_alice",
+        "created_at": "2026-12-30T00:00:00Z",
+        "updated_at": "2026-12-30T00:00:00Z"
+      }
+    }
+    """.utf8)
+    XCTAssertThrowsError(try JSONDecoder().decode(MonthlyEvidenceDraftResponse.self, from: mismatchedDraftData))
+
+    // 4. End-to-end store: GET returning 200 without `draft` key MUST enter `.failed` and block save (zero POST!)
+    let env = try await makeEnv { request in
+      if request.url.path == "/api/spaces/spc_household_01/monthly/2026-12/evidence-draft" && request.method == "GET" {
+        return HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: missingKeyData)
+      }
+      return try TestFixtures.problemResponse(status: 404, code: "not_found")
+    }
+
+    let store = MonthlyStore(authStore: env.auth, api: env.api, clock: env.clock.provider())
+    store.selectedMonth = "2026-12"
+    await store.loadCurrentMonth()
+
+    XCTAssertFalse(store.evidenceDraftLoadState.isLoaded)
+    XCTAssertNotNil(store.evidenceDraftLoadState.failureReason)
+    XCTAssertNil(store.boundPreview)
+
+    let scope = try XCTUnwrap(env.auth.currentScope)
+    let saved = await store.saveEvidenceDraft(
+      sources: [],
+      statements: [],
+      boundScope: scope,
+      boundSpaceID: Self.spaceA.id,
+      expectedMonth: "2026-12"
+    )
+    XCTAssertFalse(saved)
+    XCTAssertFalse(
+      env.transport.recordedRequests.contains(where: { $0.method == "POST" && $0.url.path.hasSuffix("/evidence-draft") }),
+      "Missing `draft` key in GET response must NEVER allow saving empty draft over existing server data!"
+    )
+  }
 }

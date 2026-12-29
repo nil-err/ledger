@@ -36,6 +36,22 @@ public struct BoundMonthlyPreview: Equatable, Sendable {
   }
 }
 
+/// Frozen confirmation snapshot captured at the moment the user opens the confirm dialog (R2 P1-1).
+/// Ensures a concurrent same-month refresh can NEVER silently substitute a newer `previewHash` and bypass server 409!
+public struct MonthlyConfirmSnapshot: Equatable, Sendable {
+  public let scope: SessionScope
+  public let spaceID: String
+  public let month: String
+  public let previewHash: String
+
+  public init(scope: SessionScope, spaceID: String, month: String, previewHash: String) {
+    self.scope = scope
+    self.spaceID = spaceID
+    self.month = month
+    self.previewHash = previewHash
+  }
+}
+
 /// Manages Monthly Reconciliation per Space timezone (`GET /monthly/:month`,
 /// `GET/POST /evidence-draft`, `POST /preview`, `POST /confirm`) with exact
 /// `409 monthly_preview_changed` refresh-and-reconfirm protection (never blindly retries confirm!),
@@ -497,7 +513,9 @@ public final class MonthlyStore {
       guard !Task.isCancelled,
             authStore.isCurrentScope(boundScope),
             authStore.activeSession?.activeSpaceID == boundSpaceID,
-            selectedMonth == month
+            selectedMonth == month,
+            saved.spaceID == boundSpaceID,
+            saved.month == month
       else {
         return false
       }
@@ -526,20 +544,34 @@ public final class MonthlyStore {
     }
   }
 
+  /// Confirms using an explicitly frozen `MonthlyConfirmSnapshot` captured when opening the confirm dialog (R2 P1-1).
+  @discardableResult
+  public func confirmSnapshot(_ snapshot: MonthlyConfirmSnapshot) async -> MonthlyConfirmResponse? {
+    await confirmCurrentPreview(
+      boundScope: snapshot.scope,
+      boundSpaceID: snapshot.spaceID,
+      expectedMonth: snapshot.month,
+      expectedPreviewHash: snapshot.previewHash
+    )
+  }
+
   /// Confirms and saves the monthly report snapshot.
   /// CRITICAL:
-  /// - P0-2: Enforces `boundPreview.month == selectedMonth == expectedMonth == report.month` and non-empty hash.
+  /// - P0-2 + R2 P1-1: Enforces `userConfirmedReview == true`, `boundPreview.month == selectedMonth == expectedMonth == report.month`,
+  ///   and exact `expectedPreviewHash == boundPreview.previewHash` (never substitutes a newer hash on same-month refresh!).
   /// - On `409 monthly_preview_changed`, resets `userConfirmedReview = false`, displays an explicit
   ///   diff-changed notice, and automatically refreshes the latest preview — NEVER blindly resubmits `confirm`!
   @discardableResult
   public func confirmCurrentPreview(
     boundScope: SessionScope,
     boundSpaceID: String,
-    expectedMonth: String? = nil
+    expectedMonth: String? = nil,
+    expectedPreviewHash: String? = nil
   ) async -> MonthlyConfirmResponse? {
     guard authStore.isCurrentScope(boundScope),
           authStore.activeSession?.activeSpaceID == boundSpaceID,
           evidenceDraftLoadState.isLoaded,
+          userConfirmedReview,
           !hasUnpreviewedEdits,
           let bp = boundPreview,
           !bp.previewHash.isEmpty,
@@ -547,7 +579,8 @@ public final class MonthlyStore {
           bp.response.after.spaceID == boundSpaceID,
           bp.month == selectedMonth,
           bp.response.after.month == selectedMonth,
-          (expectedMonth == nil || expectedMonth == bp.month)
+          (expectedMonth == nil || expectedMonth == bp.month),
+          (expectedPreviewHash == nil || (!expectedPreviewHash!.isEmpty && expectedPreviewHash == bp.previewHash))
     else {
       return nil
     }

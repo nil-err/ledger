@@ -120,6 +120,57 @@ public struct MonthlyEvidenceDraftResponse: Codable, Equatable, Sendable {
     case spaceID = "space_id"
     case month, draft
   }
+
+  public init(spaceID: String, month: String, draft: MonthlyEvidenceDraftDTO?) {
+    self.spaceID = spaceID
+    self.month = month
+    self.draft = draft
+  }
+
+  /// R2 P1-2: Strictly require the `draft` key to exist on wire (`keyNotFound` if omitted!).
+  /// Only explicit `"draft": null` decodes as `nil`; non-null drafts must match envelope `space_id` and `month`.
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    let spaceID = try container.decode(String.self, forKey: .spaceID)
+    let month = try container.decode(String.self, forKey: .month)
+    guard container.contains(.draft) else {
+      throw DecodingError.keyNotFound(
+        CodingKeys.draft,
+        DecodingError.Context(
+          codingPath: container.codingPath,
+          debugDescription: "Missing required 'draft' key in MonthlyEvidenceDraftResponse"
+        )
+      )
+    }
+    let decodedDraft: MonthlyEvidenceDraftDTO?
+    if try container.decodeNil(forKey: .draft) {
+      decodedDraft = nil
+    } else {
+      let parsed = try container.decode(MonthlyEvidenceDraftDTO.self, forKey: .draft)
+      guard parsed.spaceID == spaceID, parsed.month == month else {
+        throw DecodingError.dataCorruptedError(
+          forKey: .draft,
+          in: container,
+          debugDescription: "Draft space_id/month (\(parsed.spaceID)/\(parsed.month)) mismatches response envelope (\(spaceID)/\(month))"
+        )
+      }
+      decodedDraft = parsed
+    }
+    self.spaceID = spaceID
+    self.month = month
+    self.draft = decodedDraft
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(spaceID, forKey: .spaceID)
+    try container.encode(month, forKey: .month)
+    if let draft {
+      try container.encode(draft, forKey: .draft)
+    } else {
+      try container.encodeNil(forKey: .draft)
+    }
+  }
 }
 
 public struct MonthlySourceControlSummaryDTO: Codable, Equatable, Hashable, Sendable {

@@ -65,6 +65,8 @@ public final class ImportStore {
   /// Always paired with explicit `BoundStatementImportContext` and cleared on space/session change or privacy mask.
   public private(set) var pendingIncomingFile: IncomingStatementFile?
   public private(set) var pendingIncomingContext: BoundStatementImportContext?
+  /// Monotonically incremented whenever `pendingIncomingFile` changes or clears so open sheets wipe stale parsed caches (R2 P0).
+  public private(set) var incomingFileGeneration: UInt64 = 0
 
   public var onDataMutated: (() async -> Void)?
 
@@ -143,6 +145,7 @@ public final class ImportStore {
   }
 
   public func clearPendingIncomingFile() {
+    incomingFileGeneration &+= 1
     pendingIncomingFile = nil
     pendingIncomingContext = nil
   }
@@ -174,6 +177,7 @@ public final class ImportStore {
       return false
     }
     errorMessage = nil
+    incomingFileGeneration &+= 1
     pendingIncomingFile = file
     pendingIncomingContext = context
     return true

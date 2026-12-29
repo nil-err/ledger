@@ -1,4 +1,5 @@
 import CoreFoundation
+import CryptoKit
 import Foundation
 @preconcurrency import JavaScriptCore
 
@@ -154,7 +155,8 @@ public actor StatementEngineBridge {
   }
 
   /// Builds a server-compatible wallet import draft plan (metadata + SHA-256 + chunk bodies + idempotency key) offline.
-  /// When `preparedWallet` from `inspectFile` is supplied, reuses the passwordless parsed records without needing passwords again (P1-1).
+  /// When `preparedWallet` from `inspectFile` is supplied, strictly verifies `preparedWallet.sourceFileSHA256 == sha256(data)`
+  /// on BOTH Swift and JS sides before reusing the passwordless parsed records (P1-1 + R2 P0).
   public func buildWalletDraftPlan(
     filename: String,
     data: Data,
@@ -166,6 +168,15 @@ public actor StatementEngineBridge {
     xlsxPassword: String? = nil
   ) throws -> StatementDraftBuildResult {
     try Self.validateIncomingFile(filename: filename, byteCount: data.count)
+
+    if let preparedWallet {
+      let actualSHA = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+      guard !preparedWallet.sourceFileSHA256.isEmpty,
+            preparedWallet.sourceFileSHA256 == actualSHA
+      else {
+        throw StatementEngineError.parseError("账单文件已变更，缓存的解析结果与当前文件哈希不一致，请重新解析。")
+      }
+    }
 
     let mappingData = try JSONEncoder().encode(mapping)
     guard let mappingObj = try JSONSerialization.jsonObject(with: mappingData) as? [String: Any] else {

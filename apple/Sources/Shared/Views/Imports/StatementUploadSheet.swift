@@ -19,7 +19,11 @@ public struct StatementUploadSheet: View {
   @State private var isParsing = false
   @State private var parseError: String?
   @State private var inspectResult: StatementInspectResult?
+  @State private var inspectBoundFileID: UUID?
+  @State private var inspectBoundFileSHA256: String?
   @State private var builtDraft: StatementDraftBuildResult?
+  @State private var builtDraftBoundFileID: UUID?
+  @State private var builtDraftBoundFileSHA256: String?
   @State private var uploadedBatch: ImportBatchDTO?
 
   // Wallet mapping form fields
@@ -91,32 +95,33 @@ public struct StatementUploadSheet: View {
           await runOfflineInspect()
         }
       }
+      .onChange(of: store.pendingIncomingFile?.id) { _, _ in
+        handleIncomingFileReplaced()
+      }
+      .onChange(of: store.incomingFileGeneration) { _, _ in
+        if store.pendingIncomingFile?.id != inspectBoundFileID
+            || store.pendingIncomingFile?.sha256 != inspectBoundFileSHA256 {
+          handleIncomingFileReplaced()
+        }
+      }
       .onChange(of: scenePhase) { _, phase in
         // Hard bottom line: wipe in-memory passwords immediately when entering `.background`!
         if phase == .background {
-          wipePasswords()
-          inspectResult = nil
-          builtDraft = nil
+          resetTransientParsedState()
         }
       }
       .onChange(of: appModel.authStore.shouldObscureContent) { _, obscured in
         if obscured {
-          wipePasswords()
-          inspectResult = nil
-          builtDraft = nil
+          resetTransientParsedState()
           dismiss()
         }
       }
       .onChange(of: appModel.modalResetGeneration) { _, _ in
-        wipePasswords()
-        inspectResult = nil
-        builtDraft = nil
+        resetTransientParsedState()
         dismiss()
       }
       .onDisappear {
-        wipePasswords()
-        inspectResult = nil
-        builtDraft = nil
+        resetTransientParsedState()
         store.clearPendingIncomingFile()
       }
     }
@@ -130,6 +135,35 @@ public struct StatementUploadSheet: View {
 
   private func wipePasswords() {
     passwords.wipe()
+  }
+
+  /// Synchronously wipes passwords, parsed preview, `prepared_wallet`, built draft, and error state (R2 P0).
+  private func resetTransientParsedState() {
+    wipePasswords()
+    inspectResult = nil
+    inspectBoundFileID = nil
+    inspectBoundFileSHA256 = nil
+    builtDraft = nil
+    builtDraftBoundFileID = nil
+    builtDraftBoundFileSHA256 = nil
+    parseError = nil
+    showZipPasswordField = false
+    showXlsxPasswordField = false
+  }
+
+  private func handleIncomingFileReplaced() {
+    resetTransientParsedState()
+    uploadedBatch = nil
+    methodAccountMap = [:]
+    beneficiaryMap = [:]
+    heldDecisions = [:]
+    guard let file = store.pendingIncomingFile, isBoundStillValid else { return }
+    if file.fileExtension == "csv" && file.filename.lowercased().contains("bank") {
+      inputKind = .bank
+    } else {
+      inputKind = .wallet
+    }
+    Task { await runOfflineInspect() }
   }
 
   private var wizardScrollBody: some View {
@@ -557,9 +591,13 @@ public struct StatementUploadSheet: View {
       wipePasswords()
       return
     }
+    let targetFileID = file.id
+    let targetFileSHA256 = file.sha256
     isParsing = true
     parseError = nil
     builtDraft = nil
+    builtDraftBoundFileID = nil
+    builtDraftBoundFileSHA256 = nil
     let zipPass = passwords.zipPassword
     let xlsxPass = passwords.xlsxPassword
     // Clear UI `@State` passwords immediately before entering async engine so plaintext never lingers in memory.
@@ -577,17 +615,22 @@ public struct StatementUploadSheet: View {
         zipPassword: zipPass.isEmpty ? nil : zipPass,
         xlsxPassword: xlsxPass.isEmpty ? nil : xlsxPass
       )
-      guard isBoundStillValid else {
-        inspectResult = nil
+      guard isBoundStillValid,
+            store.pendingIncomingFile?.id == targetFileID,
+            store.pendingIncomingFile?.sha256 == targetFileSHA256
+      else {
         return
       }
       inspectResult = result
+      inspectBoundFileID = targetFileID
+      inspectBoundFileSHA256 = targetFileSHA256
       showZipPasswordField = false
       showXlsxPasswordField = false
       if result.kind == "wallet" {
         seedWalletDefaults(for: result)
       }
     } catch let err as StatementEngineError {
+      guard store.pendingIncomingFile?.id == targetFileID else { return }
       if err.requiresZipPassword {
         showZipPasswordField = true
       }
@@ -599,6 +642,7 @@ public struct StatementUploadSheet: View {
       }
       parseError = err.localizedDescription
     } catch {
+      guard store.pendingIncomingFile?.id == targetFileID else { return }
       parseError = error.localizedDescription
     }
   }
@@ -662,6 +706,19 @@ public struct StatementUploadSheet: View {
       dismiss()
       return
     }
+    // R2 P0: Strictly verify inspect result & `preparedWallet` match `(file.id, file.sha256)` BEFORE reusing!
+    guard inspectBoundFileID == file.id,
+          inspectBoundFileSHA256 == file.sha256,
+          let prepared = inspectResult?.preparedWallet,
+          prepared.sourceFileSHA256 == file.sha256
+    else {
+      resetTransientParsedState()
+      parseError = "账单文件已变更，请重新解析当前文件后再生成草稿。"
+      return
+    }
+
+    let targetFileID = file.id
+    let targetFileSHA256 = file.sha256
     let cleanAlias = sourceAccountAlias.trimmingCharacters(in: .whitespacesAndNewlines)
     let cleanAccounts = methodAccountMap.filter { !$0.value.isEmpty }
     let cleanBens = beneficiaryMap.filter { !$0.value.isEmpty }
@@ -676,7 +733,7 @@ public struct StatementUploadSheet: View {
 
     isParsing = true
     parseError = nil
-    // P1-1: Never retains or reads passwords during draft generation — reuses passwordless `preparedWallet` from inspect!
+    // P1-1: Never retains or reads passwords during draft generation — reuses verified passwordless `preparedWallet`!
     wipePasswords()
     defer { isParsing = false }
 
@@ -687,15 +744,25 @@ public struct StatementUploadSheet: View {
         origin: boundOrigin,
         spaceID: boundSpaceID,
         mapping: mappingInput,
-        preparedWallet: inspectResult?.preparedWallet
+        preparedWallet: prepared
       )
-      guard isBoundStillValid else { return }
+      guard isBoundStillValid,
+            store.pendingIncomingFile?.id == targetFileID,
+            store.pendingIncomingFile?.sha256 == targetFileSHA256,
+            result.fileSha256 == targetFileSHA256
+      else {
+        return
+      }
       builtDraft = result
+      builtDraftBoundFileID = targetFileID
+      builtDraftBoundFileSHA256 = targetFileSHA256
     } catch let err as StatementEngineError {
+      guard store.pendingIncomingFile?.id == targetFileID else { return }
       if err.requiresZipPassword { showZipPasswordField = true }
       if err.requiresXlsxPassword { showXlsxPasswordField = true }
       parseError = err.localizedDescription
     } catch {
+      guard store.pendingIncomingFile?.id == targetFileID else { return }
       parseError = error.localizedDescription
     }
   }
@@ -709,6 +776,8 @@ public struct StatementUploadSheet: View {
       dismiss()
       return
     }
+    let targetFileID = file.id
+    let targetFileSHA256 = file.sha256
     isParsing = true
     parseError = nil
     wipePasswords()
@@ -721,13 +790,23 @@ public struct StatementUploadSheet: View {
         origin: boundOrigin,
         mappingJSON: profile.rawMappingJSON
       )
-      guard isBoundStillValid else { return }
+      guard isBoundStillValid,
+            store.pendingIncomingFile?.id == targetFileID,
+            store.pendingIncomingFile?.sha256 == targetFileSHA256,
+            result.fileSha256 == targetFileSHA256
+      else {
+        return
+      }
       builtDraft = result
+      builtDraftBoundFileID = targetFileID
+      builtDraftBoundFileSHA256 = targetFileSHA256
     } catch let err as StatementEngineError {
+      guard store.pendingIncomingFile?.id == targetFileID else { return }
       if err.requiresZipPassword { showZipPasswordField = true }
       if err.requiresXlsxPassword { showXlsxPasswordField = true }
       parseError = err.localizedDescription
     } catch {
+      guard store.pendingIncomingFile?.id == targetFileID else { return }
       parseError = error.localizedDescription
     }
   }
@@ -740,6 +819,15 @@ public struct StatementUploadSheet: View {
     else {
       wipePasswords()
       dismiss()
+      return
+    }
+    // R2 P0: Strictly verify draft plan & file bytes share identical `(fileID, sha256)` right before upload!
+    guard builtDraftBoundFileID == file.id,
+          builtDraftBoundFileSHA256 == file.sha256,
+          builtDraft?.fileSha256 == file.sha256
+    else {
+      resetTransientParsedState()
+      parseError = "账单文件已变更，草稿与当前文件哈希不一致，请重新解析后再上传。"
       return
     }
     wipePasswords()

@@ -5,7 +5,7 @@ public struct MonthlyReconciliationView: View {
 
   @State private var isEvidenceSheetPresented = false
   @State private var isSnapshotSheetPresented = false
-  @State private var confirmTargetMonth: String?
+  @State private var pendingConfirmSnapshot: MonthlyConfirmSnapshot?
   @State private var showUnassigned = false
   @State private var showRefunds = false
   @State private var showSourceChanges = false
@@ -140,14 +140,24 @@ public struct MonthlyReconciliationView: View {
     .onChange(of: appModel.modalResetGeneration) { _, _ in
       isEvidenceSheetPresented = false
       isSnapshotSheetPresented = false
-      confirmTargetMonth = nil
+      pendingConfirmSnapshot = nil
     }
     .onChange(of: appModel.authStore.shouldObscureContent) { _, obscured in
       if obscured {
         isEvidenceSheetPresented = false
         isSnapshotSheetPresented = false
-        confirmTargetMonth = nil
+        pendingConfirmSnapshot = nil
       }
+    }
+    .onChange(of: store.boundPreview?.previewHash) { _, newHash in
+      // R2 P1-1: Any same-month preview refresh invalidates an open confirmation dialog & clears checkbox!
+      if let snap = pendingConfirmSnapshot, snap.previewHash != newHash {
+        pendingConfirmSnapshot = nil
+        store.userConfirmedReview = false
+      }
+    }
+    .onChange(of: store.selectedMonth) { _, _ in
+      pendingConfirmSnapshot = nil
     }
     .sheet(isPresented: $isEvidenceSheetPresented) {
       if store.evidenceDraftLoadState.isLoaded,
@@ -169,41 +179,42 @@ public struct MonthlyReconciliationView: View {
       }
     }
     .confirmationDialog(
-      "确认保存 \(confirmTargetMonth ?? store.selectedMonth) 月度对账快照？",
+      "确认保存 \(pendingConfirmSnapshot?.month ?? store.selectedMonth) 月度对账快照？",
       isPresented: Binding(
-        get: { confirmTargetMonth != nil },
-        set: { if !$0 { confirmTargetMonth = nil } }
+        get: { pendingConfirmSnapshot != nil },
+        set: { if !$0 { pendingConfirmSnapshot = nil } }
       ),
       titleVisibility: .visible
     ) {
-      if let targetMonth = confirmTargetMonth,
+      if let snap = pendingConfirmSnapshot,
          store.isConfirmableForCurrentMonth,
-         store.boundPreview?.month == targetMonth {
+         store.userConfirmedReview,
+         store.boundPreview?.month == snap.month,
+         store.boundPreview?.previewHash == snap.previewHash,
+         appModel.authStore.isCurrentScope(snap.scope),
+         appModel.authStore.activeSession?.activeSpaceID == snap.spaceID {
         Button("确认并保存版本 v\(nextVersionNumber)") {
-          guard let scope = appModel.authStore.currentScope,
-                let spaceID = appModel.authStore.activeSession?.activeSpaceID
-          else { return }
+          pendingConfirmSnapshot = nil
           Task {
-            if let confirmed = await store.confirmCurrentPreview(
-              boundScope: scope,
-              boundSpaceID: spaceID,
-              expectedMonth: targetMonth
-            ) {
+            if let confirmed = await store.confirmSnapshot(snap) {
               appModel.showToast(
                 "已确认月度对账 v\(confirmed.version)",
-                forScope: scope,
-                spaceID: spaceID
+                forScope: snap.scope,
+                spaceID: snap.spaceID
               )
             }
           }
         }
       }
       Button("取消", role: .cancel) {
-        confirmTargetMonth = nil
+        pendingConfirmSnapshot = nil
       }
     } message: {
-      if let preview = store.preview, preview.after.month == (confirmTargetMonth ?? store.selectedMonth) {
-        Text("净支出 \(MoneyFormatter.format(preview.after.totalNetExpenseBaseCents, currency: preview.after.baseCurrency))，净收入 \(MoneyFormatter.format(preview.after.totalIncomeBaseCents, currency: preview.after.baseCurrency))。若确认期间账本有变动，系统将拒绝旧快照并自动刷新供你重新核对。")
+      if let snap = pendingConfirmSnapshot,
+         let preview = store.preview,
+         preview.after.month == snap.month,
+         preview.previewHash == snap.previewHash {
+        Text("净支出 \(MoneyFormatter.format(preview.after.totalNetExpenseBaseCents, currency: preview.after.baseCurrency))，净收入 \(MoneyFormatter.format(preview.after.totalIncomeBaseCents, currency: preview.after.baseCurrency))（摘要 \(String(snap.previewHash.prefix(12)))）。若确认期间账本有变动，系统将拒绝旧快照并自动刷新供你重新核对。")
       }
     }
   }
@@ -668,11 +679,21 @@ public struct MonthlyReconciliationView: View {
           Spacer()
 
           Button {
-            guard store.isConfirmableForCurrentMonth,
+            guard store.userConfirmedReview,
+                  store.isConfirmableForCurrentMonth,
                   let bp = store.boundPreview,
-                  bp.month == store.selectedMonth
+                  bp.month == store.selectedMonth,
+                  !bp.previewHash.isEmpty,
+                  let scope = appModel.authStore.currentScope,
+                  let spaceID = appModel.authStore.activeSession?.activeSpaceID,
+                  bp.spaceID == spaceID
             else { return }
-            confirmTargetMonth = bp.month
+            pendingConfirmSnapshot = MonthlyConfirmSnapshot(
+              scope: scope,
+              spaceID: spaceID,
+              month: bp.month,
+              previewHash: bp.previewHash
+            )
           } label: {
             if store.isSubmitting {
               ProgressView().controlSize(.small)
