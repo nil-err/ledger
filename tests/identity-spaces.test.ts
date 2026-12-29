@@ -124,7 +124,7 @@ describe("T2 admin bootstrap and local login", () => {
 
   it("applies the baseline schema with foreign keys and atomically bootstraps exactly one admin", async () => {
     const app = await testApp();
-    expect(app.migrationResult?.applied).toEqual(["0001_init.sql"]);
+    expect(app.migrationResult?.applied).toEqual(app.migrations.map((file) => file.name));
     expect(app.db.value<number>("PRAGMA foreign_keys", "foreign_keys")).toBe(1);
     const [first, second] = await Promise.all([
       app.start("admin-first", { bootstrap: true }),

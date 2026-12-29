@@ -15,9 +15,10 @@ const refund = (key: string, amount: number, extra: object = {}) => ({
   ...pay(key, amount), direction: "refund", occurred_on: "2026-06-10", ...extra,
 });
 
-async function setup() {
+async function setup(fileBacked = false) {
   const initialTime = "2026-06-15T16:30:00.000Z";
   const app = await createTestSeam({
+    fileBacked,
     initialTime,
     envOverrides: { PUBLIC_ORIGIN: origin, BOOTSTRAP_SECRET: "synthetic-bootstrap-for-local-testing" },
   });
@@ -1016,3 +1017,54 @@ async ({ mode, count, debit, reason }) => {
     if (reason) expect.soft(snapshot()).toEqual(original);
   }
 });
+
+it("keeps payments on distinct payer platforms when the merchant order number collides", async () => {
+  const a = await setup();
+  const common = { funding_account_id: a.fund, merchant_order_no: "demo-shared" };
+  const first = pay("demo-ali", 120, common);
+  const next = pay("demo-wx", 340, { ...common, occurred_on: "2026-06-02", occurred_at: "2026-06-02T10:00:00Z" });
+  await a.ingest("alipay", [first]);
+  await a.ingest("wechat", [next]);
+  expect(await a.chunk(await a.create("wechat"), [next])).toMatchObject({ deduped_count: 1 });
+  expect(a.raw("SELECT external_payment_no, amount_cents FROM payments ORDER BY amount_cents"))
+    .toEqual([["demo-ali", 120], ["demo-wx", 340]]);
+  await a.ingest("demo-shop", [pay("demo-detail", 120, common)], "ecommerce");
+  expect(a.raw("SELECT disposition_reason FROM source_records WHERE source_layer = 'ecommerce'"))
+    .toEqual([["ambiguous_payment_match"]]);
+});
+
+it("reviews closures only against posted events in the same platform and account", async () => {
+  const a = await setup();
+  const paid = pay("demo-paid", 120, { raw_status: "支付成功", funding_account_id: a.fund, source_account_id: "demo-a" });
+  const closed = { ...paid, direction: "neutral", raw_status: "交易关闭" };
+  await a.ingest("alipay", [paid]);
+  await a.ingest("wechat", [closed]);
+  await a.ingest("alipay", [{ ...closed, source_account_id: "demo-b" }, { ...closed, external_trade_no: "demo-new" }]);
+  expect(a.raw("SELECT count(*) FROM source_records WHERE disposition = 'ignored'")).toEqual([[3]]);
+  const payments = a.db.all("SELECT * FROM payments");
+  const rows = ["交易关闭", "已关闭", "已取消", "已撤销"].map(raw_status => ({ ...closed, raw_status }));
+  await a.ingest("alipay", rows);
+  expect(a.raw(`SELECT disposition_reason, json_extract(revision_json, '$.before.raw_status')
+    FROM source_records WHERE disposition = 'conflict'`)).toEqual(rows.map(() => ["source_status_changed", "支付成功"]));
+  expect(await a.chunk(await a.create("alipay"), rows)).toMatchObject({ deduped_count: 4 });
+  expect(a.db.all("SELECT * FROM payments")).toEqual(payments);
+});
+
+it("imports 2400 new payments in bounded chunks after 3000 committed payments", async () => {
+  const a = await setup(true);
+  for (const count of [3000, 2400]) {
+    const id = await a.create("wechat");
+    for (let i = 0; i < count; i += 50) {
+      const rows = Array.from({ length: 50 }, (_, j) => pay(`demo-${count}-${i + j}`, 100 + j, {
+        funding_account_id: a.fund, merchant_order_no: `order-${count}-${i + j}`,
+      }));
+      const start = performance.now();
+      expect(await a.chunk(id, rows, i / 50)).toMatchObject({ accepted_count: 50 });
+      expect(performance.now() - start).toBeLessThan(5000);
+    }
+    for (let i = 0; i <= count / 50; i++) if ((await a.step(id)).status === "committed") break;
+    expect(a.raw("SELECT status, conflict_count FROM import_batches WHERE id = ?", id)).toEqual([["committed", 0]]);
+    expect(a.raw("SELECT count(*) FROM payments WHERE import_batch_id = ? AND reconcile_status != 'draft_import'", id))
+      .toEqual([[count]]);
+  }
+}, 90000);

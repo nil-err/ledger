@@ -1,3 +1,4 @@
+import { excelWallTime, isClosedStatus } from "./transaction-fields.ts";
 import { archive } from "./archive.ts";
 import { ImportError, readStatementWithMeta, type Platform, type RecordLine } from "./formats.ts";
 import { sha } from "./hash.ts";
@@ -76,11 +77,7 @@ function cents(text: string) {
 }
 
 function timestamp(text: string, platform: Platform) {
-  // Excel 1900 system. The exports use Beijing wall time, with second precision.
-  if (platform === "wechat" && /^\d{5}(\.\d+)?$/.test(text)) {
-    const seconds = Math.round((Number(text) - 25569) * 86400);
-    text = new Date(seconds * 1000).toISOString().slice(0, 19);
-  }
+  if (platform === "wechat") text = excelWallTime(text) ?? text;
   const local = text.replace(" ", "T");
   if (
     !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$/.test(local) ||
@@ -105,7 +102,7 @@ function transferType(kind: string, title: string, status: string): Transfer | u
 
 function classify(kind: string, title: string, status: string, flow: string, amount: number) {
   if (
-    /^(交易关闭|已关闭|已取消|已撤销|芝麻免押下单|解冻|解冻成功|冻结成功)$/.test(status) ||
+    isClosedStatus(status) || /^(芝麻免押下单|解冻|解冻成功|冻结成功)$/.test(status) ||
     /^(芝麻免押下单|冻结|解冻)$/.test(kind)
   ) {
     return "neutral";

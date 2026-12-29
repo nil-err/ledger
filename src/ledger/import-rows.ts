@@ -1,3 +1,4 @@
+import { isClosedStatus } from "../../statements/transaction-fields";
 import { AuthError } from "../auth/identity";
 import { formatDateInTimeZone } from "../platform/clock";
 import type { LedgerDb, SqlParam } from "../platform/sqlite";
@@ -123,7 +124,8 @@ export function normalizeRow(
     !heldForReview &&
     (data.direction === "neutral" ||
       data.is_noise === true ||
-      ["交易关闭", "已关闭", "芝麻免押下单", "解冻", "已取消"].includes(rawStatus ?? ""));
+      isClosedStatus(rawStatus) ||
+      ["芝麻免押下单", "解冻"].includes(rawStatus ?? ""));
   const direction = (heldForReview && data.direction === "neutral") || noise ? "neutral" : data.direction;
   if (
     direction !== "expense" &&

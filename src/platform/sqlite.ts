@@ -164,6 +164,8 @@ export class LedgerDb {
   private savepointSeq = 0;
 
   constructor(readonly raw: DatabaseSync, options: { readOnly?: boolean } = {}) {
+    // Both normal queries and read-only verification can need temporary tables.
+    this.raw.exec("PRAGMA temp_store = MEMORY;");
     if (!options.readOnly) {
       this.configurePragmas();
     } else {

@@ -131,7 +131,7 @@ function expectPurchaseCounts(db: LedgerDb, count: number) {
 describe("T6 single purchase on real SQLite", () => {
   it("writes the first purchase through MCP after baseline migration and locks the Base Currency", async () => {
     const app = await setup();
-    expect(app.migrationResult?.applied).toEqual(["0001_init.sql"]);
+    expect(app.migrationResult?.applied).toEqual(app.migrations.map((file) => file.name));
     expect(app.db.value<number>("PRAGMA foreign_keys", "foreign_keys")).toBe(1);
     const response = await app.mcpCall(app.input);
     expect(response.status).toBe(200);

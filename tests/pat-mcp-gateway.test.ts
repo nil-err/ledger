@@ -179,7 +179,7 @@ async function setupApp(envOverrides: Record<string, string> = {}) {
 describe("T3 migration prefix and PAT lifecycle", () => {
   it("applies the baseline schema cleanly with FK/STRICT constraints and real writes", async () => {
     const app = await setupApp();
-    expect(app.migrationResult?.applied).toEqual(["0001_init.sql"]);
+    expect(app.migrationResult?.applied).toEqual(app.migrations.map((file) => file.name));
     expect(app.db.value<number>("PRAGMA foreign_keys", "foreign_keys")).toBe(1);
 
     const admin = await app.login("admin", { bootstrap: true });

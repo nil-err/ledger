@@ -146,7 +146,7 @@ async function expectError(response: Response, status: number, error: string) {
 describe("T7 combined payments, frozen allocation adjustments, and item-level refunds on real SQLite", () => {
   it("applies the baseline schema cleanly with foreign keys ON, no redundant refunds.payment_id, and exposes record_refund on MCP", async () => {
     const app = await setup();
-    expect(app.migrationResult?.applied).toEqual(["0001_init.sql"]);
+    expect(app.migrationResult?.applied).toEqual(app.migrations.map((file) => file.name));
     expect(app.db.value<number>("PRAGMA foreign_keys", "foreign_keys")).toBe(1);
 
     const refundColumns = app.db.all<{ name: string }>("PRAGMA table_info(refunds)");

@@ -61,7 +61,7 @@ type Item = {
 type Leg = { id: string; funding_account_id: string; amount_cents: number; base_amount_cents: number };
 
 const FROZEN_ITEMS = `EXISTS (
-  SELECT 1 FROM order_items i JOIN orders o ON o.space_id = i.space_id AND o.id = i.order_id
+  SELECT 1 FROM orders o CROSS JOIN order_items i ON i.space_id = o.space_id AND i.order_id = o.id
   WHERE o.space_id = p.space_id AND o.payment_id = p.id AND i.allocation_frozen = 1
 )`;
 
@@ -69,7 +69,7 @@ const LOCK_REASON = `CASE WHEN ${FROZEN_ITEMS} THEN 'allocation_frozen'
   WHEN p.manually_edited_at IS NOT NULL OR EXISTS (
     SELECT 1 FROM orders o WHERE o.space_id = p.space_id AND o.payment_id = p.id AND o.manually_edited_at IS NOT NULL
   ) OR EXISTS (
-    SELECT 1 FROM order_items i JOIN orders o ON o.space_id = i.space_id AND o.id = i.order_id
+    SELECT 1 FROM orders o CROSS JOIN order_items i ON i.space_id = o.space_id AND i.order_id = o.id
     WHERE o.space_id = p.space_id AND o.payment_id = p.id AND i.manually_edited_at IS NOT NULL
   ) THEN 'manually_edited' END`;
 
@@ -102,21 +102,36 @@ export type PaymentCandidate = Payment & { exact_match: number | null; split_mer
 
 function paymentCandidatesQuery(space: string, source: SourceRow, data: Record<string, unknown>, eventKey: string | null) {
   const funding = source.source_layer === "bank_statement" ? bankFunding(source, data) : null;
-  const sql = `SELECT ${PAYMENT_COLUMNS},
+  // Resolve identifiers before evaluating locks, authority and legs. Only bank
+  // statements can also match by date and funding without an exact identifier.
+  const sql = `WITH matching_sources(id) AS (
+    SELECT id FROM source_records WHERE space_id = ?4 AND external_trade_no IN (?1, ?2)
+    UNION ALL SELECT id FROM source_records WHERE space_id = ?4 AND merchant_order_no IN (?1, ?2)
+    UNION ALL SELECT id FROM source_records WHERE space_id = ?4 AND bank_ref_no = ?3
+  ), hits(id, exact) AS (
+    SELECT id, 1 FROM payments WHERE space_id = ?4 AND external_payment_no IN (?1, ?2, ?3)
+    UNION ALL SELECT payment_id, 1 FROM orders WHERE space_id = ?4 AND external_order_no IN (?1, ?2)
+    UNION ALL SELECT l.payment_id, 1 FROM matching_sources s CROSS JOIN source_record_links l
+      WHERE l.space_id = ?4 AND l.source_record_id = s.id AND l.payment_id IS NOT NULL
+        AND l.link_role IN ('primary','enrichment','settlement_calibration')
+    UNION ALL SELECT id, 0 FROM payments WHERE (?5 IS NOT NULL OR ?10 IS NOT NULL)
+      AND space_id = ?4 AND paid_on = ?6 AND currency = ?7
+  ), candidates AS (SELECT id, MAX(exact) AS exact_match FROM hits GROUP BY id)
+  SELECT ${PAYMENT_COLUMNS}, c.exact_match,
     CASE WHEN ?10 IS NOT NULL THEN (SELECT json_group_array(o.merchant_name) FROM orders o
-      WHERE o.space_id = p.space_id AND o.payment_id = p.id) END AS split_merchants, (
-    p.external_payment_no IN (?1, ?2, ?3) OR EXISTS (
-      SELECT 1 FROM orders o WHERE o.space_id = p.space_id AND o.payment_id = p.id AND o.external_order_no IN (?1, ?2)
-    ) OR EXISTS (
-      SELECT 1 FROM source_record_links l JOIN source_records s ON s.space_id = l.space_id AND s.id = l.source_record_id
-      WHERE l.space_id = p.space_id AND l.payment_id = p.id AND l.link_role IN ('primary','enrichment','settlement_calibration')
-      AND (s.bank_ref_no = ?3 OR s.external_trade_no IN (?1, ?2) OR s.merchant_order_no IN (?1, ?2))
-    )
-  ) AS exact_match FROM payments p WHERE p.space_id = ?4 AND p.reconcile_status != 'draft_import'
+      WHERE o.space_id = p.space_id AND o.payment_id = p.id) END AS split_merchants
+  FROM candidates c CROSS JOIN payments p
+  WHERE p.space_id = ?4 AND p.id = c.id AND p.reconcile_status != 'draft_import'
     AND (?11 != 'payer_channel' OR NOT EXISTS (
-      SELECT 1 FROM source_record_links l JOIN source_records s ON s.space_id = l.space_id AND s.id = l.source_record_id
+      SELECT 1 FROM source_record_links l CROSS JOIN source_records s ON s.space_id = l.space_id AND s.id = l.source_record_id
       WHERE l.space_id = p.space_id AND l.payment_id = p.id AND l.link_role IN ('primary','enrichment')
-        AND s.source_layer = ?11 AND s.source_platform = ?12 AND s.source_event_key IS NOT ?13
+        AND s.source_layer = ?11 AND (
+          (s.source_platform = ?12 AND s.source_event_key IS NOT ?13)
+          -- A merchant number can also be copied to orders. Check the payer
+          -- behind every hit, including hits reached through that order.
+          OR (s.source_platform != ?12 AND (?1 IS NULL OR s.external_trade_no IS NOT ?1)
+            AND (?3 IS NULL OR s.bank_ref_no IS NOT ?3))
+        )
     ))
     ${data.bank_csv ? `AND (exact_match OR NOT EXISTS (
       SELECT 1 FROM source_record_links l JOIN source_records s ON s.space_id=l.space_id AND s.id=l.source_record_id
