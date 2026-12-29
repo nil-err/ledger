@@ -4,6 +4,7 @@ RUN npm install --global pnpm@12.26.0
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile --ignore-scripts
 COPY tsconfig.json vite.config.ts ./
+COPY design-tokens/generated/tokens.css design-tokens/generated/tokens.css
 COPY src src
 COPY selfhost selfhost
 COPY statements statements

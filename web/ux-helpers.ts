@@ -589,3 +589,95 @@ export async function loadReimbursements<T>(
   }
   return rows;
 }
+
+export interface ShortcutTargetLike {
+  readonly tagName?: string;
+  readonly isContentEditable?: boolean;
+  closest?(selector: string): unknown;
+}
+
+export interface ShortcutEventLike {
+  readonly defaultPrevented?: boolean;
+  readonly isComposing?: boolean;
+  readonly metaKey?: boolean;
+  readonly ctrlKey?: boolean;
+  readonly altKey?: boolean;
+  readonly target?: ShortcutTargetLike | null;
+}
+
+const EDITABLE_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT"]);
+
+function isEditableElement(el: ShortcutTargetLike | null | undefined): boolean {
+  if (!el) return false;
+  if (el.tagName && EDITABLE_TAGS.has(el.tagName.toUpperCase())) return true;
+  if (el.isContentEditable) return true;
+  if (typeof el.closest === "function") {
+    return Boolean(el.closest("input, textarea, select, [contenteditable='true'], [contenteditable='']"));
+  }
+  return false;
+}
+
+export function shouldIgnoreShortcut(
+  event: ShortcutEventLike,
+  activeElement?: ShortcutTargetLike | null,
+  hasOpenDialog = false,
+): boolean {
+  if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) {
+    return true;
+  }
+  if (hasOpenDialog) return true;
+  return isEditableElement(event.target) || isEditableElement(activeElement);
+}
+
+export type ThemeMode = "system" | "light" | "dark";
+
+export const THEME_STORAGE_KEY = "ds_theme_mode";
+
+const VALID_THEME_MODES = new Set<ThemeMode>(["system", "light", "dark"]);
+
+export interface ThemeStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+export interface ThemeRootLike {
+  readonly dataset: Record<string, string | undefined>;
+}
+
+export function parseThemeMode(raw: unknown): ThemeMode {
+  return typeof raw === "string" && VALID_THEME_MODES.has(raw as ThemeMode) ? (raw as ThemeMode) : "system";
+}
+
+export function readThemeMode(storage: Pick<ThemeStorageLike, "getItem"> | null | undefined): ThemeMode {
+  try {
+    return parseThemeMode(storage?.getItem(THEME_STORAGE_KEY));
+  } catch {
+    return "system";
+  }
+}
+
+export function applyThemeMode(mode: ThemeMode, root: ThemeRootLike | null | undefined): void {
+  if (!root) return;
+  if (mode === "light" || mode === "dark") {
+    root.dataset.theme = mode;
+  } else {
+    delete root.dataset.theme;
+  }
+}
+
+export function persistThemeMode(
+  mode: ThemeMode,
+  opts: {
+    root?: ThemeRootLike | null;
+    storage?: Pick<ThemeStorageLike, "setItem"> | null;
+  },
+): ThemeMode {
+  const normalized = parseThemeMode(mode);
+  try {
+    opts.storage?.setItem(THEME_STORAGE_KEY, normalized);
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+  applyThemeMode(normalized, opts.root);
+  return normalized;
+}

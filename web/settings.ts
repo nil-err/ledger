@@ -13,6 +13,7 @@ import {
 } from "./dictionaries";
 import { formatDateTime } from "./format";
 import type { SettingsSection } from "./router";
+import { createThemeSwitcher } from "./theme";
 import { field, node, textInput } from "./ui";
 
 export type SpaceRole = "owner" | "member";
@@ -114,12 +115,26 @@ function passwordInput(name: string, autocomplete: "current-password" | "new-pas
 
 function totpCodeInput(required = true) {
   const input = textInput("code", "", "password");
+  input.className = "ds-num";
   input.autocomplete = "one-time-code";
   input.required = required;
   input.inputMode = "numeric";
   if (required) input.pattern = "[0-9]{6}";
   input.placeholder = "6 位动态验证码";
   return input;
+}
+
+function appearancePanel() {
+  const panel = section("显示与外观");
+  const row = node("div", undefined, "appearance-row");
+  const info = node("div");
+  info.append(
+    node("strong", "主题模式"),
+    node("p", "支持跟随系统、浅色与柔和炭黑深色模式；设置仅保存在当前浏览器。", "muted detail"),
+  );
+  row.append(info, createThemeSwitcher({ compact: false, ariaLabel: "选择主题模式" }));
+  panel.append(row);
+  return panel;
 }
 
 async function runButton(button: HTMLButtonElement, inform: SettingsUiDeps["inform"], task: () => Promise<void>) {
@@ -998,7 +1013,7 @@ export async function buildSettingsPage(params: {
           : [null, null];
         if (seq !== renderSeq) return;
 
-        const panels: HTMLElement[] = [];
+        const panels: HTMLElement[] = [appearancePanel()];
         if (selectedSpace) {
           const spacePanel = section("当前空间信息");
           const metaRow = node("div", undefined, "space-meta");

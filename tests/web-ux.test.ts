@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { centsToYuanInput, formatMoney, parseOptionalYuanToCents, parseYuanToCents } from "../web/format";
 import { formatRouteUrl, parseRoute } from "../web/router";
 import {
+  applyThemeMode,
   buildQuickExpensePayload,
   buildQuickIncomePayload,
   buildQuickRefundPayload,
@@ -16,12 +17,17 @@ import {
   loadReimbursements,
   mergePersistedMapping,
   parseDecimalRatio,
+  parseThemeMode,
+  persistThemeMode,
   pickLatestProfile,
+  readThemeMode,
   resolveAccountCurrency,
   resolveBankFormFx,
   resolveWalletProfileSelection,
   saveMergedImportMapping,
   selectHighSignalRowBadges,
+  shouldIgnoreShortcut,
+  THEME_STORAGE_KEY,
 } from "../web/ux-helpers";
 import { createTestSeam } from "./helpers/seam";
 
@@ -713,5 +719,48 @@ describe("Tier-2 UI/UX invariants — no integer cents, no raw UUIDs, capped row
     expect(mainTs).toContain("PAT 与 LifeLog 对账令牌不受影响");
     expect(stylesCss).toContain(".ledger-card");
     expect(stylesCss).toContain(".badge-muted");
+    expect(stylesCss).toContain('../design-tokens/generated/tokens.css');
+    expect(stylesCss).toContain("--ds-warning-badge-bg");
+    expect(stylesCss).toContain("--ds-warning-badge-fg");
+    expect(stylesCss).not.toMatch(/#0f1722|#162231|#1b4d89|#e09b3e|Georgia/i);
+    expect(indexHtml).toContain("ds_theme_mode");
+    expect(indexHtml).toContain("%23204D88");
+    expect(indexHtml).not.toContain("%230f766e");
+  });
+
+  it("persists 3-state theme mode and isolates single-key shortcuts from editable controls and modals", () => {
+    expect(parseThemeMode("dark")).toBe("dark");
+    expect(parseThemeMode("light")).toBe("light");
+    expect(parseThemeMode("system")).toBe("system");
+    expect(parseThemeMode("invalid")).toBe("system");
+
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+    };
+    const root = { dataset: {} as Record<string, string | undefined> };
+    expect(readThemeMode(storage)).toBe("system");
+    persistThemeMode("dark", { storage, root });
+    expect(store.get(THEME_STORAGE_KEY)).toBe("dark");
+    expect(root.dataset.theme).toBe("dark");
+    persistThemeMode("light", { storage, root });
+    expect(root.dataset.theme).toBe("light");
+    persistThemeMode("system", { storage, root });
+    expect(root.dataset.theme).toBeUndefined();
+    applyThemeMode("dark", root);
+    expect(root.dataset.theme).toBe("dark");
+
+    expect(shouldIgnoreShortcut({ target: { tagName: "BODY" } }, { tagName: "BODY" }, false)).toBe(false);
+    expect(shouldIgnoreShortcut({ target: { tagName: "INPUT" } }, null, false)).toBe(true);
+    expect(shouldIgnoreShortcut({ target: { tagName: "TEXTAREA" } }, null, false)).toBe(true);
+    expect(shouldIgnoreShortcut({ target: { tagName: "SELECT" } }, null, false)).toBe(true);
+    expect(shouldIgnoreShortcut({ target: { tagName: "DIV", isContentEditable: true } }, null, false)).toBe(true);
+    expect(shouldIgnoreShortcut({ target: { tagName: "BODY" } }, { tagName: "INPUT" }, false)).toBe(true);
+    expect(shouldIgnoreShortcut({ target: { tagName: "BODY" } }, null, true)).toBe(true);
+    expect(shouldIgnoreShortcut({ metaKey: true, target: { tagName: "BODY" } }, null, false)).toBe(true);
+    expect(shouldIgnoreShortcut({ isComposing: true, target: { tagName: "BODY" } }, null, false)).toBe(true);
   });
 });
