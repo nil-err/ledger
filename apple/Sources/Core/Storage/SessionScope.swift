@@ -17,6 +17,8 @@ public struct SubjectPartition: Codable, Equatable, Hashable, Sendable {
 
 /// Captures `(origin, userId, sessionGen)` for every authenticated network request & snapshot write.
 /// Enforces Red-Team C1 isolation so stale 401s or late responses can never pollute or log out a newer session.
+/// Note: `sessionGen` identifies the logical login session and remains stable across silent 7-day token rotations;
+/// `tokenVersion` on `RequestCredentials` / `ActiveSession` isolates stale-token 401s during rotation (P1-1).
 public struct SessionScope: Equatable, Hashable, Sendable {
   public let partition: SubjectPartition
   public let sessionGen: UInt64

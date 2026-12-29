@@ -35,29 +35,35 @@ struct LedgerIOSApp: App {
             .padding(.horizontal, DesignTokens.Spacing.lg)
             .transition(.move(edge: .bottom).combined(with: .opacity))
         }
-
-        if appModel.authStore.showPrivacyMask || appModel.authStore.isLockedByBiometrics {
-          PrivacyLockOverlay(isBiometricLock: appModel.authStore.isLockedByBiometrics) {
-            Task { _ = await appModel.authStore.unlockWithBiometrics() }
-          }
-        }
       }
+      .ledgerPrivacyProtected(authStore: appModel.authStore)
       .animation(.easeInOut(duration: 0.2), value: appModel.toastMessage)
       .preferredColorScheme(appearanceMode.colorScheme)
       .task {
-        await appModel.bootstrap()
+        // P1-5: Cold-start passes `biometricLockEnabled` so restored sessions lock BEFORE displaying data.
+        await appModel.bootstrap(biometricLockEnabled: biometricLockEnabled)
       }
       .sheet(isPresented: $appModel.isQuickRecordPresented) {
         QuickRecordSheet(appModel: appModel, initialKind: appModel.quickRecordInitialKind)
+          .ledgerPrivacyProtected(authStore: appModel.authStore)
+          .preferredColorScheme(appearanceMode.colorScheme)
       }
       .sheet(isPresented: $appModel.isOutboxSheetPresented) {
         OutboxQueueView(appModel: appModel)
+          .ledgerPrivacyProtected(authStore: appModel.authStore)
+          .preferredColorScheme(appearanceMode.colorScheme)
       }
       .sheet(item: Binding(
         get: { appModel.authStore.reauthPrompt },
-        set: { if $0 == nil { appModel.authStore.cancelReauthPrompt() } }
-      )) { _ in
-        ReauthSheet(authStore: appModel.authStore)
+        set: { next in
+          if next == nil, let currentID = appModel.authStore.reauthPrompt?.id {
+            appModel.authStore.cancelReauthPrompt(promptID: currentID)
+          }
+        }
+      )) { prompt in
+        ReauthSheet(authStore: appModel.authStore, promptID: prompt.id)
+          .ledgerPrivacyProtected(authStore: appModel.authStore)
+          .preferredColorScheme(appearanceMode.colorScheme)
       }
       .onChange(of: scenePhase) { _, newPhase in
         let mapped: AppLifecyclePhase = {
@@ -68,6 +74,7 @@ struct LedgerIOSApp: App {
           @unknown default: return .inactive
           }
         }()
+        // Hard rule: iOS privacy mask ONLY activates on `.background`, NEVER `.inactive`.
         appModel.authStore.handleIOSScenePhase(
           mapped,
           privacyMaskEnabled: privacyMaskEnabled,

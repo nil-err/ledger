@@ -7,20 +7,19 @@ public enum QuickRecordSubmitOutcome: Equatable, Sendable {
   case recordConfirmedAttachmentsPartial(draft: OutboxDraft, failedCount: Int)
   case stoppedUnknownAfter7d(draft: OutboxDraft)
   case needsAttention(draft: OutboxDraft, message: String)
+  case storageError(message: String)
   case sessionInvalidated
 }
 
 /// Orchestrates 2-phase idempotent quick record commits (Stage 1: record -> Stage 2: receipts)
 /// and the persistent per-(originHash, userId) Offline Outbox queue.
 ///
-/// Key invariants (aligned with item:893 & Red-Team C1):
-/// - Drafts are strictly partitioned by `(originHash, userId)`. Switching to Account B makes Account A's
-///   drafts 100% invisible and unreadable.
-/// - Re-logging in as Account A reloads pending drafts for explicit MANUAL retry (never blindly auto-submitting).
-/// - Unconfirmed drafts are NEVER included in official Overview totals.
-/// - Past 7-day idempotency TTL (`createdAt + 7d`) with uncertain result transitions to `.unknownAfter7d`
-///   and STOPS the queue for human reconciliation — NEVER rotating `idempotency_key` to blindly re-post.
-/// - Stage 2 attachment failure keeps `confirmedRecord` so retry ONLY uploads missing receipts (never double-posts Stage 1).
+/// Hardened invariants (item:893 + C1 + P1-1 + P1-3 + P1-4):
+/// - Drafts are strictly partitioned by `(originHash, userId)` in `Application Support`.
+/// - Active submission tasks are tracked & cancelled on logout/401/session-switch (P1-3).
+/// - Every disk write passes `expectedEpoch` so a late network response can NEVER resurrect an actively destroyed partition (P1-3).
+/// - Corrupt/unreadable/newer-schema `outbox.json` surfaces `storageErrorMessage` and hard-blocks overwrite (P1-4).
+/// - Freezes `SessionScope` before awaiting any token rotation and passes `tokenVersion`-aware credentials on 401 (P1-1).
 @MainActor
 @Observable
 public final class OutboxCoordinator {
@@ -32,7 +31,11 @@ public final class OutboxCoordinator {
   public private(set) var drafts: [OutboxDraft] = []
   public private(set) var submittingDraftID: UUID?
   public private(set) var activePartition: SubjectPartition?
+  public private(set) var storageErrorMessage: String?
   public var onRecordConfirmed: (() async -> Void)?
+
+  private var activeSubmissionTasks: [UUID: Task<QuickRecordSubmitOutcome, Never>] = [:]
+  private var cancellationHookID: UUID?
 
   public init(
     authStore: AuthSessionStore,
@@ -44,6 +47,10 @@ public final class OutboxCoordinator {
     self.outboxStore = outboxStore ?? authStore.outboxStore
     self.api = api ?? authStore.api
     self.clock = clock ?? authStore.clock
+
+    self.cancellationHookID = authStore.registerSessionCancellationHook { [weak self] in
+      self?.cancelAllSubmissions()
+    }
   }
 
   public var unfinishedDrafts: [OutboxDraft] {
@@ -56,30 +63,54 @@ public final class OutboxCoordinator {
 
   public var hasStoppedAttentionDrafts: Bool {
     unfinishedDrafts.contains { $0.status == .unknownAfter7d || $0.status == .needsAttention }
+      || storageErrorMessage != nil
+  }
+
+  /// P1-3: Cancels every in-flight Outbox submission / receipt upload immediately on logout, switch, or 401.
+  public func cancelAllSubmissions() {
+    for task in activeSubmissionTasks.values {
+      task.cancel()
+    }
+    activeSubmissionTasks.removeAll()
+    submittingDraftID = nil
   }
 
   /// Synchronizes visible in-memory drafts strictly with the authenticated `(originHash, userId)` partition.
-  /// When signed out, clears memory ONLY (never deletes disk drafts!).
+  /// When signed out, cancels active submissions and clears memory ONLY (never deletes disk drafts!).
   public func syncWithActiveSession() async {
+    cancelAllSubmissions()
     guard let partition = authStore.activeSession?.partition else {
       activePartition = nil
       drafts = []
-      submittingDraftID = nil
+      storageErrorMessage = nil
       return
     }
     activePartition = partition
-    drafts = await outboxStore.loadDrafts(for: partition, now: clock())
+    await loadPartitionIntoMemory(partition)
   }
 
-  /// Refreshes drafts and re-evaluates 7-day idempotency TTLs against current clock.
   public func reloadCurrentPartition() async {
     guard let partition = authStore.activeSession?.partition else {
       activePartition = nil
       drafts = []
+      storageErrorMessage = nil
       return
     }
     activePartition = partition
-    drafts = await outboxStore.loadDrafts(for: partition, now: clock())
+    await loadPartitionIntoMemory(partition)
+  }
+
+  private func loadPartitionIntoMemory(_ partition: SubjectPartition) async {
+    do {
+      drafts = try await outboxStore.loadDraftsThrowing(for: partition, now: clock())
+      storageErrorMessage = nil
+    } catch let error as OutboxStoreError {
+      drafts = []
+      storageErrorMessage = error.localizedDescription
+    } catch {
+      drafts = []
+      storageErrorMessage = error.localizedDescription
+    }
   }
 
   // MARK: - New Quick Record Submission (Stage 1 + Stage 2 + Offline Outbox Fallback)
@@ -94,10 +125,23 @@ public final class OutboxCoordinator {
       return .sessionInvalidated
     }
 
-    let now = clock()
+    let frozenScope = session.scope
     let partition = session.partition
+    let partitionEpoch = await outboxStore.currentEpoch(for: partition)
+    let now = clock()
     let key = idempotencyKey ?? Self.extractIdempotencyKey(from: payload)
-    let staged = try await outboxStore.stageAttachments(attachments, for: partition)
+
+    let staged: [StagedOutboxAttachment]
+    do {
+      staged = try await outboxStore.stageAttachments(attachments, for: partition, expectedEpoch: partitionEpoch)
+    } catch let error as OutboxStoreError {
+      storageErrorMessage = error.localizedDescription
+      throw error
+    }
+
+    guard authStore.isCurrentScope(frozenScope) else {
+      return .sessionInvalidated
+    }
 
     let draft = OutboxDraft(
       origin: session.origin,
@@ -115,37 +159,86 @@ public final class OutboxCoordinator {
       status: .pending
     )
 
-    try await outboxStore.upsertDraft(draft, for: partition)
+    do {
+      try await outboxStore.upsertDraft(draft, for: partition, expectedEpoch: partitionEpoch)
+    } catch let error as OutboxStoreError {
+      storageErrorMessage = error.localizedDescription
+      throw error
+    }
+
     await reloadCurrentPartition()
     return await submitDraft(id: draft.id)
   }
 
   /// Explicitly triggered by user tap to retry a specific Outbox draft using its ORIGINAL `idempotency_key`.
-  /// Strictly refuses blind retry if past 7-day server TTL (`unknown_after_7d`).
+  /// Tracked in `activeSubmissionTasks` and guarded by `frozenScope` + `partitionEpoch` (P1-1 + P1-3).
   public func submitDraft(id: UUID) async -> QuickRecordSubmitOutcome {
     guard let session = authStore.activeSession else {
       return .sessionInvalidated
     }
-    let creds = session.credentials
+    let frozenScope = session.scope
     let partition = session.partition
+    let partitionEpoch = await outboxStore.currentEpoch(for: partition)
 
+    let taskID = UUID()
+    let task = Task<QuickRecordSubmitOutcome, Never> { @MainActor [weak self] in
+      guard let self else { return .sessionInvalidated }
+      defer {
+        self.activeSubmissionTasks.removeValue(forKey: taskID)
+        if self.submittingDraftID == id {
+          self.submittingDraftID = nil
+        }
+      }
+      return await self.runTrackedSubmission(
+        id: id,
+        frozenScope: frozenScope,
+        partition: partition,
+        partitionEpoch: partitionEpoch
+      )
+    }
+    activeSubmissionTasks[taskID] = task
+    return await task.value
+  }
+
+  private func runTrackedSubmission(
+    id: UUID,
+    frozenScope: SessionScope,
+    partition: SubjectPartition,
+    partitionEpoch: UInt64
+  ) async -> QuickRecordSubmitOutcome {
     await reloadCurrentPartition()
-    guard var draft = drafts.first(where: { $0.id == id && $0.origin == partition.origin && $0.userID == partition.userID }) else {
+    if let storageErrorMessage {
+      return .storageError(message: storageErrorMessage)
+    }
+    guard !Task.isCancelled,
+          authStore.isCurrentScope(frozenScope),
+          var draft = drafts.first(where: { $0.id == id && $0.origin == partition.origin && $0.userID == partition.userID })
+    else {
       return .sessionInvalidated
     }
 
     let now = clock()
 
     // HARD GUARD (item:893): Past 7d TTL with unconfirmed Stage 1 -> transition to unknown_after_7d and STOP!
-    // NEVER generate a new idempotency_key to blindly re-post!
     if draft.confirmedRecord == nil && (draft.status == .unknownAfter7d || draft.isPastIdempotencyTTL(now: now)) {
       draft.status = .unknownAfter7d
       draft.lastErrorCode = "idempotency_ttl_expired"
       draft.lastErrorMessage = "已超过服务端 7 天幂等保留窗口，无法自动确认此前是否已入账。请人工核对后再决定重新记账或丢弃，系统绝不换键重投。"
       draft.updatedAt = now
-      try? await outboxStore.upsertDraft(draft, for: partition)
+      try? await outboxStore.upsertDraft(draft, for: partition, expectedEpoch: partitionEpoch)
       await reloadCurrentPartition()
       return .stoppedUnknownAfter7d(draft: draft)
+    }
+
+    // P1-1: Freeze scope BEFORE awaiting any in-flight token rotation!
+    let creds: LedgerAPIClient.RequestCredentials
+    do {
+      creds = try await authStore.resolveActiveCredentials(forFrozenScope: frozenScope)
+    } catch {
+      return .sessionInvalidated
+    }
+    guard !Task.isCancelled, authStore.isCurrentScope(frozenScope) else {
+      return .sessionInvalidated
     }
 
     submittingDraftID = draft.id
@@ -153,41 +246,65 @@ public final class OutboxCoordinator {
     draft.attemptCount += 1
     draft.lastAttemptAt = now
     draft.updatedAt = now
-    try? await outboxStore.upsertDraft(draft, for: partition)
-    await reloadCurrentPartition()
-
-    defer {
-      if submittingDraftID == draft.id {
-        submittingDraftID = nil
-      }
+    do {
+      try await outboxStore.upsertDraft(draft, for: partition, expectedEpoch: partitionEpoch)
+    } catch let error as OutboxStoreError {
+      if error == .partitionInvalidated { return .sessionInvalidated }
+      storageErrorMessage = error.localizedDescription
+      return .storageError(message: error.localizedDescription)
+    } catch {
+      return .storageError(message: error.localizedDescription)
     }
+    await reloadCurrentPartition()
 
     // MARK: Stage 1 — Idempotent Record Commit (skipped if already confirmed!)
     var replayed = false
     if draft.confirmedRecord == nil {
       do {
         let confirmed = try await executeStageOne(draft: draft, credentials: creds)
-        // Re-check scope after network await (C1)
-        guard authStore.isCurrentScope(creds.scope) else {
-          // Record actually succeeded on server; persist confirmedRecord safely under original partition so it's never double-posted!
-          draft.confirmedRecord = confirmed.link
-          draft.status = draft.pendingAttachmentCount == 0 ? .confirmed : .pending
-          draft.updatedAt = clock()
-          try? await outboxStore.upsertDraft(draft, for: partition)
-          return .sessionInvalidated
-        }
-        replayed = confirmed.replayed
+        // P1-3: Always check `expectedEpoch` when persisting so an actively destroyed partition is NEVER recreated!
         draft.confirmedRecord = confirmed.link
         draft.lastErrorCode = nil
         draft.lastErrorMessage = nil
         draft.updatedAt = clock()
-        try? await outboxStore.upsertDraft(draft, for: partition)
+
+        guard !Task.isCancelled, authStore.isCurrentScope(frozenScope) else {
+          // If partition was NOT actively destroyed (e.g. passive switch/logout keeping drafts), record confirmedRecord;
+          // if partition WAS actively destroyed, `expectedEpoch` rejects the write cleanly!
+          draft.status = draft.pendingAttachmentCount == 0 ? .confirmed : .pending
+          try? await outboxStore.upsertDraft(draft, for: partition, expectedEpoch: partitionEpoch)
+          return .sessionInvalidated
+        }
+
+        replayed = confirmed.replayed
+        do {
+          try await outboxStore.upsertDraft(draft, for: partition, expectedEpoch: partitionEpoch)
+        } catch let error as OutboxStoreError where error == .partitionInvalidated {
+          return .sessionInvalidated
+        } catch {
+          storageErrorMessage = error.localizedDescription
+          return .storageError(message: error.localizedDescription)
+        }
         await reloadCurrentPartition()
       } catch let error as LedgerAPIError {
-        return await handleStageOneError(error, draft: draft, partition: partition, scope: creds.scope)
+        return await handleStageOneError(
+          error,
+          draft: draft,
+          partition: partition,
+          partitionEpoch: partitionEpoch,
+          credentials: creds
+        )
+      } catch is CancellationError {
+        return .sessionInvalidated
       } catch {
         let apiErr = LedgerAPIError.networkError(message: error.localizedDescription, isOffline: true)
-        return await handleStageOneError(apiErr, draft: draft, partition: partition, scope: creds.scope)
+        return await handleStageOneError(
+          apiErr,
+          draft: draft,
+          partition: partition,
+          partitionEpoch: partitionEpoch,
+          credentials: creds
+        )
       }
     }
 
@@ -197,9 +314,26 @@ public final class OutboxCoordinator {
       var firstError: String?
 
       for idx in draft.stagedAttachments.indices where draft.stagedAttachments[idx].uploadStatus != .uploaded {
+        guard !Task.isCancelled, authStore.isCurrentScope(frozenScope) else {
+          return .sessionInvalidated
+        }
+        let stage2Creds: LedgerAPIClient.RequestCredentials
+        do {
+          stage2Creds = try await authStore.resolveActiveCredentials(forFrozenScope: frozenScope)
+        } catch {
+          return .sessionInvalidated
+        }
+        guard !Task.isCancelled, authStore.isCurrentScope(frozenScope) else {
+          return .sessionInvalidated
+        }
+
         let stagedItem = draft.stagedAttachments[idx]
         do {
-          let fileData = try await outboxStore.readStagedAttachmentData(stagedItem, for: partition)
+          let fileData = try await outboxStore.readStagedAttachmentData(
+            stagedItem,
+            for: partition,
+            expectedEpoch: partitionEpoch
+          )
           let uploaded = try await api.uploadAttachment(
             spaceID: draft.spaceID,
             targetType: .payment,
@@ -207,11 +341,16 @@ public final class OutboxCoordinator {
             filename: stagedItem.filename,
             mimeType: stagedItem.mimeType,
             data: fileData,
-            credentials: creds
+            credentials: stage2Creds
           )
+          guard !Task.isCancelled, authStore.isCurrentScope(frozenScope) else {
+            return .sessionInvalidated
+          }
           draft.stagedAttachments[idx].uploadStatus = .uploaded
           draft.stagedAttachments[idx].uploadedFileID = uploaded.id
           draft.stagedAttachments[idx].lastError = nil
+        } catch let error as OutboxStoreError where error == .partitionInvalidated {
+          return .sessionInvalidated
         } catch let error as LedgerAPIError {
           if error.isSessionInvalidated {
             draft.stagedAttachments[idx].uploadStatus = .failed
@@ -220,8 +359,8 @@ public final class OutboxCoordinator {
             draft.lastErrorCode = error.serverCode
             draft.lastErrorMessage = "账单已入账，但小票上传因会话失效中断；重登录后可仅补传小票。"
             draft.updatedAt = clock()
-            try? await outboxStore.upsertDraft(draft, for: partition)
-            await authStore.handlePassiveSessionInvalidation(for: creds.scope, error: error)
+            try? await outboxStore.upsertDraft(draft, for: partition, expectedEpoch: partitionEpoch)
+            await authStore.handlePassiveSessionInvalidation(for: stage2Creds, error: error)
             await syncWithActiveSession()
             return .sessionInvalidated
           }
@@ -229,6 +368,8 @@ public final class OutboxCoordinator {
           draft.stagedAttachments[idx].uploadStatus = .failed
           draft.stagedAttachments[idx].lastError = error.localizedDescription
           if firstError == nil { firstError = error.localizedDescription }
+        } catch is CancellationError {
+          return .sessionInvalidated
         } catch {
           failedCount += 1
           draft.stagedAttachments[idx].uploadStatus = .failed
@@ -242,9 +383,11 @@ public final class OutboxCoordinator {
         draft.lastErrorCode = "attachment_upload_partial"
         draft.lastErrorMessage = "账单已正式入账，但有 \(failedCount) 张小票上传失败（\(firstError ?? "请重试")）。重试仅补传小票，不会重复记账。"
         draft.updatedAt = clock()
-        try? await outboxStore.upsertDraft(draft, for: partition)
+        try? await outboxStore.upsertDraft(draft, for: partition, expectedEpoch: partitionEpoch)
         await reloadCurrentPartition()
-        if let onRecordConfirmed { await onRecordConfirmed() }
+        if authStore.isCurrentScope(frozenScope), let onRecordConfirmed {
+          await onRecordConfirmed()
+        }
         return .recordConfirmedAttachmentsPartial(draft: draft, failedCount: failedCount)
       }
     }
@@ -254,15 +397,14 @@ public final class OutboxCoordinator {
     draft.status = .confirmed
     draft.updatedAt = clock()
     await outboxStore.removeStagedFiles(for: draft.stagedAttachments, partition: partition)
-    try? await outboxStore.removeDraft(id: draft.id, for: partition)
+    try? await outboxStore.removeDraft(id: draft.id, for: partition, expectedEpoch: partitionEpoch)
     await reloadCurrentPartition()
-    if let onRecordConfirmed { await onRecordConfirmed() }
+    if authStore.isCurrentScope(frozenScope), let onRecordConfirmed {
+      await onRecordConfirmed()
+    }
     return .confirmed(resourceID: resourceID, replayed: replayed)
   }
 
-  /// Updates an unconfirmed draft's payload (preserving its original `idempotencyKey` if unmodified or creating a clean edit).
-  /// Note: Editing an unconfirmed `.needsAttention` draft resets it to `.pending` with a fresh `idempotencyKey` ONLY when
-  /// the user explicitly edits fields to fix a server rejection (e.g. `409 idempotency_conflict` / invalid field).
   public func updateNeedsAttentionDraft(
     id: UUID,
     updatedPayload: OutboxRecordPayload
@@ -273,19 +415,26 @@ public final class OutboxCoordinator {
     else {
       return
     }
+    let epoch = await outboxStore.currentEpoch(for: partition)
     draft.payload = updatedPayload
     draft.status = .pending
     draft.lastErrorCode = nil
     draft.lastErrorMessage = nil
     draft.updatedAt = clock()
-    try await outboxStore.upsertDraft(draft, for: partition)
+    try await outboxStore.upsertDraft(draft, for: partition, expectedEpoch: epoch)
     await reloadCurrentPartition()
   }
 
-  /// Discards a draft (and deletes any staged receipt files) from the current user's partition.
   public func discardDraft(id: UUID) async {
     guard let partition = authStore.activeSession?.partition else { return }
-    try? await outboxStore.removeDraft(id: id, for: partition)
+    let epoch = await outboxStore.currentEpoch(for: partition)
+    do {
+      try await outboxStore.removeDraft(id: id, for: partition, expectedEpoch: epoch)
+    } catch let error as OutboxStoreError {
+      storageErrorMessage = error.localizedDescription
+    } catch {
+      storageErrorMessage = error.localizedDescription
+    }
     await reloadCurrentPartition()
   }
 
@@ -333,20 +482,30 @@ public final class OutboxCoordinator {
     _ error: LedgerAPIError,
     draft initialDraft: OutboxDraft,
     partition: SubjectPartition,
-    scope: SessionScope
+    partitionEpoch: UInt64,
+    credentials: LedgerAPIClient.RequestCredentials
   ) async -> QuickRecordSubmitOutcome {
     var draft = initialDraft
     let now = clock()
 
     if error.isSessionInvalidated {
-      // Passive 401: preserve draft as `.pending` in original partition, then evict session!
+      // P1-1: Check both sessionGen AND tokenVersion! If old tokenVersion returned 401 during rotation, do NOT evict!
       draft.status = draft.isPastIdempotencyTTL(now: now) ? .unknownAfter7d : .pending
       draft.lastErrorCode = error.serverCode
       draft.lastErrorMessage = "会话已失效，草稿已保留；重新登录后请手动重试提交。"
       draft.updatedAt = now
-      try? await outboxStore.upsertDraft(draft, for: partition)
-      await authStore.handlePassiveSessionInvalidation(for: scope, error: error)
-      await syncWithActiveSession()
+      try? await outboxStore.upsertDraft(draft, for: partition, expectedEpoch: partitionEpoch)
+      let evicted = await authStore.handlePassiveSessionInvalidation(for: credentials, error: error)
+      if evicted {
+        await syncWithActiveSession()
+        return .sessionInvalidated
+      }
+      await reloadCurrentPartition()
+      return .savedOffline(draft: draft)
+    }
+
+    // If cancelled or partition was actively destroyed while in flight, do NOT write back!
+    guard !Task.isCancelled else {
       return .sessionInvalidated
     }
 
@@ -355,17 +514,24 @@ public final class OutboxCoordinator {
       draft.lastErrorCode = error.serverCode
       draft.lastErrorMessage = error.localizedDescription
       draft.updatedAt = now
-      try? await outboxStore.upsertDraft(draft, for: partition)
+      do {
+        try await outboxStore.upsertDraft(draft, for: partition, expectedEpoch: partitionEpoch)
+      } catch let storeError as OutboxStoreError where storeError == .partitionInvalidated {
+        return .sessionInvalidated
+      } catch {}
       await reloadCurrentPartition()
       return .needsAttention(draft: draft, message: error.localizedDescription)
     }
 
-    // Transient network / offline / 5xx error: keep as explicit pending draft.
     draft.status = draft.isPastIdempotencyTTL(now: now) ? .unknownAfter7d : .pending
     draft.lastErrorCode = error.serverCode ?? "network_offline"
     draft.lastErrorMessage = error.localizedDescription
     draft.updatedAt = now
-    try? await outboxStore.upsertDraft(draft, for: partition)
+    do {
+      try await outboxStore.upsertDraft(draft, for: partition, expectedEpoch: partitionEpoch)
+    } catch let storeError as OutboxStoreError where storeError == .partitionInvalidated {
+      return .sessionInvalidated
+    } catch {}
     await reloadCurrentPartition()
 
     if draft.status == .unknownAfter7d {

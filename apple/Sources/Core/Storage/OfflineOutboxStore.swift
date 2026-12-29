@@ -24,6 +24,32 @@ public enum OutboxAttachmentUploadStatus: String, Codable, Equatable, Sendable {
   case failed
 }
 
+public enum OutboxStoreError: Error, LocalizedError, Equatable, Sendable {
+  case applicationSupportUnavailable
+  case corruptedStoreFile(detail: String)
+  case unsupportedSchemaVersion(found: Int, supported: Int)
+  case partitionMetadataMismatch
+  case ioFailure(detail: String)
+  case partitionInvalidated
+
+  public var errorDescription: String? {
+    switch self {
+    case .applicationSupportUnavailable:
+      return "系统 Application Support 目录不可用，已拒绝回退至临时目录，离线草稿写入已中止。"
+    case .corruptedStoreFile:
+      return "本地离线草稿文件无法解码，已完整保留原文件并禁止覆盖写入，请人工排查恢复。"
+    case .unsupportedSchemaVersion(let found, let supported):
+      return "本地离线草稿版本（v\(found)）与当前客户端（v\(supported)）不兼容，已保留原文件并禁止覆盖写入。"
+    case .partitionMetadataMismatch:
+      return "本地离线草稿分区元数据不一致，已保留原文件并禁止覆盖写入。"
+    case .ioFailure(let detail):
+      return "读取或写入离线草稿失败（\(detail)），已禁止覆盖原文件。"
+    case .partitionInvalidated:
+      return "该账号的离线草稿分区已被主动销毁，已拒绝晚到任务重建草稿。"
+    }
+  }
+}
+
 public struct StagedOutboxAttachment: Codable, Equatable, Identifiable, Sendable {
   public let id: UUID
   public let filename: String
@@ -201,12 +227,13 @@ public struct OutboxDraft: Codable, Equatable, Identifiable, Sendable {
   }
 }
 
-/// Persistent Ledger Offline Outbox (aligned with item:893 final decision):
-/// 1. Stored strictly under `Application Support/LedgerOutbox/<originHash>/<userHash>/` (NEVER `Caches`).
+/// Persistent Ledger Offline Outbox (aligned with item:893 & P1-3/P1-4 durability hardening):
+/// 1. Stored strictly under `Application Support/LedgerOutbox/<originHash>/<userHash>/` (NEVER `Caches`, NEVER `tmp`).
 /// 2. Partitioned strictly by `(originHash, userId)` — Account B can NEVER see or read Account A's drafts.
 /// 3. Files protected with `NSFileProtectionCompleteUnlessOpen` on iOS and `0700`/`0600` POSIX permissions.
-/// 4. Survives passive 401 session revocation; explicitly preserved or destroyed on active logout confirmation.
-/// 5. Enforces the 7-day idempotency TTL boundary (`unknown_after_7d`), never rotating `idempotency_key`.
+/// 4. Only a missing `outbox.json` is treated as empty; decode/IO/schema-version errors preserve the original
+///    file verbatim on disk and block any destructive overwrite write (P1-4).
+/// 5. Per-partition invalidation epoch rejects late writes from in-flight tasks after active destroy (P1-3).
 public actor OfflineOutboxStore {
   public static let schemaVersion = 1
 
@@ -217,37 +244,70 @@ public actor OfflineOutboxStore {
     var drafts: [OutboxDraft]
   }
 
-  public let baseDirectory: URL
+  private let baseDirectoryResult: Result<URL, OutboxStoreError>
+  private var partitionEpochs: [SubjectPartition: UInt64] = [:]
 
-  public static func defaultBaseDirectory() -> URL {
-    let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-      ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+  /// Resolves `Application Support/LedgerOutbox`. NEVER falls back to temporary or Caches directories (P1-4).
+  public static func defaultBaseDirectory(
+    appSupportURLProvider: () -> URL? = {
+      FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+    }
+  ) throws -> URL {
+    guard let appSupport = appSupportURLProvider() else {
+      throw OutboxStoreError.applicationSupportUnavailable
+    }
     return appSupport.appendingPathComponent("LedgerOutbox", isDirectory: true)
   }
 
-  public init(baseDirectory: URL = OfflineOutboxStore.defaultBaseDirectory()) {
-    self.baseDirectory = baseDirectory
+  public init(baseDirectory: URL? = nil) {
+    if let baseDirectory {
+      self.baseDirectoryResult = .success(baseDirectory)
+    } else {
+      do {
+        self.baseDirectoryResult = .success(try Self.defaultBaseDirectory())
+      } catch let error as OutboxStoreError {
+        self.baseDirectoryResult = .failure(error)
+      } catch {
+        self.baseDirectoryResult = .failure(.applicationSupportUnavailable)
+      }
+    }
   }
 
-  public func partitionDirectory(for partition: SubjectPartition) -> URL {
-    baseDirectory
+  /// Initializer for testing missing Application Support behavior without falling back to `tmp`.
+  public init(unavailableReason: OutboxStoreError) {
+    self.baseDirectoryResult = .failure(unavailableReason)
+  }
+
+  public func resolveBaseDirectory() throws -> URL {
+    try baseDirectoryResult.get()
+  }
+
+  public func currentEpoch(for partition: SubjectPartition) -> UInt64 {
+    partitionEpochs[partition] ?? 0
+  }
+
+  public func partitionDirectory(for partition: SubjectPartition) throws -> URL {
+    try resolveBaseDirectory()
       .appendingPathComponent(partition.originHash, isDirectory: true)
       .appendingPathComponent(partition.userHash, isDirectory: true)
   }
 
-  public func attachmentsDirectory(for partition: SubjectPartition) -> URL {
-    partitionDirectory(for: partition).appendingPathComponent("attachments", isDirectory: true)
+  public func attachmentsDirectory(for partition: SubjectPartition) throws -> URL {
+    try partitionDirectory(for: partition).appendingPathComponent("attachments", isDirectory: true)
+  }
+
+  public func outboxFileURL(for partition: SubjectPartition) throws -> URL {
+    try partitionDirectory(for: partition).appendingPathComponent("outbox.json", isDirectory: false)
   }
 
   /// Loads all drafts strictly belonging to `partition`, applying crash recovery & 7-day TTL transitions.
-  public func loadDrafts(for partition: SubjectPartition, now: Date = Date()) -> [OutboxDraft] {
-    var drafts = readRawDrafts(for: partition)
+  /// Throws `OutboxStoreError` (preserving the original file on disk) on any decode/IO/schema error!
+  public func loadDraftsThrowing(for partition: SubjectPartition, now: Date = Date()) throws -> [OutboxDraft] {
+    var drafts = try readRawDraftsThrowing(for: partition)
     var mutated = false
 
     for index in drafts.indices {
       if drafts[index].status == .submitting {
-        // App crashed/restarted while submitting: within 7d window same idempotency_key is safe for manual retry;
-        // past 7d window outcome is unknown and must stop for human reconciliation.
         if drafts[index].isPastIdempotencyTTL(now: now) {
           drafts[index].status = .unknownAfter7d
           drafts[index].lastErrorCode = "idempotency_ttl_expired"
@@ -267,31 +327,52 @@ public actor OfflineOutboxStore {
     }
 
     if mutated {
-      try? writeRawDrafts(drafts, for: partition)
+      try writeRawDrafts(drafts, for: partition)
     }
 
     return drafts.sorted { $0.createdAt > $1.createdAt }
   }
 
+  /// Convenience non-throwing loader for read-only callers that do not mutate disk.
+  public func loadDrafts(for partition: SubjectPartition, now: Date = Date()) -> [OutboxDraft] {
+    (try? loadDraftsThrowing(for: partition, now: now)) ?? []
+  }
+
+  /// Returns unfinished draft count; if an existing `outbox.json` cannot be decoded/read, returns at least 1
+  /// so active logout still triggers a hard confirmation rather than silently losing an unreadable file.
   public func unfinishedDraftCount(for partition: SubjectPartition, now: Date = Date()) -> Int {
-    loadDrafts(for: partition, now: now).filter(\.isUnfinished).count
+    do {
+      return try loadDraftsThrowing(for: partition, now: now).filter(\.isUnfinished).count
+    } catch {
+      if let url = try? outboxFileURL(for: partition),
+         FileManager.default.fileExists(atPath: url.path) {
+        return 1
+      }
+      return 0
+    }
   }
 
   /// Saves pending receipt attachments into Application Support and returns staged metadata.
   public func stageAttachments(
     _ attachments: [PendingUploadAttachment],
-    for partition: SubjectPartition
+    for partition: SubjectPartition,
+    expectedEpoch: UInt64? = nil
   ) throws -> [StagedOutboxAttachment] {
+    try verifyEpoch(expectedEpoch, for: partition)
+    // Verify store is healthy before staging new files (blocks writes against a corrupted outbox).
+    _ = try readRawDraftsThrowing(for: partition)
     guard !attachments.isEmpty else { return [] }
-    let attachDir = attachmentsDirectory(for: partition)
+
+    let attachDir = try attachmentsDirectory(for: partition)
     try ensureProtectedDirectory(attachDir)
 
     var staged: [StagedOutboxAttachment] = []
     for item in attachments {
+      try verifyEpoch(expectedEpoch, for: partition)
       let ext = URL(fileURLWithPath: item.filename).pathExtension
       let safeExt = ext.isEmpty ? "bin" : ext.replacingOccurrences(of: "/", with: "")
       let relative = "attachments/\(item.id.uuidString).\(safeExt)"
-      let targetURL = partitionDirectory(for: partition).appendingPathComponent(relative, isDirectory: false)
+      let targetURL = try partitionDirectory(for: partition).appendingPathComponent(relative, isDirectory: false)
       try writeProtectedAtomic(data: item.data, to: targetURL)
       staged.append(
         StagedOutboxAttachment(
@@ -308,22 +389,31 @@ public actor OfflineOutboxStore {
 
   public func readStagedAttachmentData(
     _ attachment: StagedOutboxAttachment,
-    for partition: SubjectPartition
+    for partition: SubjectPartition,
+    expectedEpoch: UInt64? = nil
   ) throws -> Data {
-    let url = partitionDirectory(for: partition)
+    try verifyEpoch(expectedEpoch, for: partition)
+    let url = try partitionDirectory(for: partition)
       .appendingPathComponent(attachment.localRelativePath, isDirectory: false)
       .standardizedFileURL
-    let expectedPrefix = attachmentsDirectory(for: partition).standardizedFileURL.path
+    let expectedPrefix = try attachmentsDirectory(for: partition).standardizedFileURL.path
     guard url.path.hasPrefix(expectedPrefix) else {
       throw LedgerAPIError.invalidResponse
     }
     return try Data(contentsOf: url)
   }
 
-  public func upsertDraft(_ draft: OutboxDraft, for partition: SubjectPartition) throws {
+  /// Inserts or updates a draft. Hard-blocks overwrite if existing `outbox.json` is unreadable/corrupt/newer-schema,
+  /// and rejects late writes whose `expectedEpoch` was invalidated by `destroyPartition`.
+  public func upsertDraft(
+    _ draft: OutboxDraft,
+    for partition: SubjectPartition,
+    expectedEpoch: UInt64? = nil
+  ) throws {
     precondition(draft.origin == partition.origin && draft.userID == partition.userID,
                  "Outbox draft partition mismatch")
-    var drafts = readRawDrafts(for: partition)
+    try verifyEpoch(expectedEpoch, for: partition)
+    var drafts = try readRawDraftsThrowing(for: partition)
     if let index = drafts.firstIndex(where: { $0.id == draft.id }) {
       drafts[index] = draft
     } else {
@@ -333,8 +423,13 @@ public actor OfflineOutboxStore {
   }
 
   /// Removes a single draft and its staged local attachment files from `partition`.
-  public func removeDraft(id: UUID, for partition: SubjectPartition) throws {
-    var drafts = readRawDrafts(for: partition)
+  public func removeDraft(
+    id: UUID,
+    for partition: SubjectPartition,
+    expectedEpoch: UInt64? = nil
+  ) throws {
+    try verifyEpoch(expectedEpoch, for: partition)
+    var drafts = try readRawDraftsThrowing(for: partition)
     if let existing = drafts.first(where: { $0.id == id }) {
       deleteStagedFiles(existing.stagedAttachments, for: partition)
     }
@@ -342,41 +437,68 @@ public actor OfflineOutboxStore {
     try writeRawDrafts(drafts, for: partition)
   }
 
-  /// Deletes staged files for a confirmed draft while optionally pruning the confirmed entry.
   public func removeStagedFiles(for attachments: [StagedOutboxAttachment], partition: SubjectPartition) {
     deleteStagedFiles(attachments, for: partition)
   }
 
   /// Explicitly destroys all drafts and staged attachments for `partition`
-  /// (ONLY invoked when the user explicitly selects "destroy local drafts" on active logout).
+  /// and bumps the partition's invalidation epoch so any in-flight late write is rejected (P1-3).
   public func destroyPartition(_ partition: SubjectPartition) {
-    let dir = partitionDirectory(for: partition)
-    try? FileManager.default.removeItem(at: dir)
+    partitionEpochs[partition, default: 0] &+= 1
+    if let dir = try? partitionDirectory(for: partition) {
+      try? FileManager.default.removeItem(at: dir)
+    }
   }
 
-  private func outboxFileURL(for partition: SubjectPartition) -> URL {
-    partitionDirectory(for: partition).appendingPathComponent("outbox.json", isDirectory: false)
+  private func verifyEpoch(_ expectedEpoch: UInt64?, for partition: SubjectPartition) throws {
+    if let expectedEpoch, currentEpoch(for: partition) != expectedEpoch {
+      throw OutboxStoreError.partitionInvalidated
+    }
   }
 
-  private func readRawDrafts(for partition: SubjectPartition) -> [OutboxDraft] {
-    let url = outboxFileURL(for: partition)
-    guard let data = try? Data(contentsOf: url) else {
+  /// P1-4 Hard Rule: ONLY a non-existent file returns `[]`.
+  /// Any IO, decode, schemaVersion, or metadata mismatch preserves the file untouched and throws!
+  private func readRawDraftsThrowing(for partition: SubjectPartition) throws -> [OutboxDraft] {
+    let url = try outboxFileURL(for: partition)
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: url.path) else {
       return []
     }
+
+    let data: Data
+    do {
+      data = try Data(contentsOf: url)
+    } catch let nsError as NSError {
+      if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError {
+        return []
+      }
+      if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) {
+        return []
+      }
+      throw OutboxStoreError.ioFailure(detail: nsError.localizedDescription)
+    }
+
     let decoder = JSONDecoder()
     decoder.dateDecodingStrategy = .iso8601
-    guard let file = try? decoder.decode(StoreFile.self, from: data),
-          file.schemaVersion == Self.schemaVersion,
-          file.origin == partition.origin,
-          file.userID == partition.userID
-    else {
-      return []
+    let file: StoreFile
+    do {
+      file = try decoder.decode(StoreFile.self, from: data)
+    } catch {
+      // Preserve original file verbatim on disk!
+      throw OutboxStoreError.corruptedStoreFile(detail: error.localizedDescription)
+    }
+
+    guard file.schemaVersion == Self.schemaVersion else {
+      throw OutboxStoreError.unsupportedSchemaVersion(found: file.schemaVersion, supported: Self.schemaVersion)
+    }
+    guard file.origin == partition.origin && file.userID == partition.userID else {
+      throw OutboxStoreError.partitionMetadataMismatch
     }
     return file.drafts.filter { $0.origin == partition.origin && $0.userID == partition.userID }
   }
 
   private func writeRawDrafts(_ drafts: [OutboxDraft], for partition: SubjectPartition) throws {
-    let dir = partitionDirectory(for: partition)
+    let dir = try partitionDirectory(for: partition)
     try ensureProtectedDirectory(dir)
     let file = StoreFile(
       schemaVersion: Self.schemaVersion,
@@ -388,12 +510,12 @@ public actor OfflineOutboxStore {
     encoder.dateEncodingStrategy = .iso8601
     encoder.outputFormatting = [.sortedKeys]
     let data = try encoder.encode(file)
-    try writeProtectedAtomic(data: data, to: outboxFileURL(for: partition))
+    try writeProtectedAtomic(data: data, to: try outboxFileURL(for: partition))
   }
 
   private func deleteStagedFiles(_ attachments: [StagedOutboxAttachment], for partition: SubjectPartition) {
+    guard let baseDir = try? partitionDirectory(for: partition) else { return }
     let fm = FileManager.default
-    let baseDir = partitionDirectory(for: partition)
     for item in attachments {
       let url = baseDir.appendingPathComponent(item.localRelativePath, isDirectory: false)
       try? fm.removeItem(at: url)

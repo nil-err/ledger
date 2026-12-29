@@ -5,6 +5,7 @@ import Foundation
 public enum LedgerAPIError: Error, LocalizedError, Equatable, Sendable {
   case invalidOrigin(OriginValidationError)
   case crossOriginTokenMismatch(expected: String, actual: String)
+  case sessionScopeChanged
   case networkError(message: String, isOffline: Bool)
   case invalidResponse
   case decodingFailed(String)
@@ -129,6 +130,8 @@ public enum LedgerAPIError: Error, LocalizedError, Equatable, Sendable {
       return err.localizedDescription
     case .crossOriginTokenMismatch:
       return "请求地址与当前登录服务器不一致，已拒绝发送凭据。"
+    case .sessionScopeChanged:
+      return "登录账号或服务器已切换，已取消原会话的在途请求。"
     case .networkError(_, let isOffline):
       return isOffline ? "当前网络不可用，请检查连接后重试。" : "网络连接异常，请稍后重试。"
     case .invalidResponse:

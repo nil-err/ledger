@@ -1,11 +1,16 @@
 import Foundation
 
+public enum QuickLookTempStoreError: Error, Equatable, Sendable {
+  case stalePreviewGeneration
+}
+
 /// Isolated temporary file manager for QuickLook attachment previews.
-/// Path layout: `<tmp>/ledger-quicklook/<sessionGen>/<attachmentID>/<sanitizedFilename>`.
-/// Enforces `0600` permissions, excluded from backup, and immediate cleanup on view disappear,
-/// account/space switch, logout, 401 expiry, and cold start.
+/// Path layout: `<tmp>/ledger-quicklook/gen-<sessionGen>/<attachmentID>/<sanitizedFilename>`.
+/// Enforces `0600` permissions, excluded from backup, preview-generation guard against late download
+/// recreation (P1-7), and immediate cleanup on view disappear, account/space switch, logout, 401, and cold start.
 public actor QuickLookTempStore {
   public let baseDirectory: URL
+  private var currentPreviewGeneration: UInt64 = 0
 
   public static func defaultBaseDirectory() -> URL {
     FileManager.default.temporaryDirectory
@@ -16,13 +21,37 @@ public actor QuickLookTempStore {
     self.baseDirectory = baseDirectory
   }
 
+  /// Advances and returns the active preview generation token for a new preview download.
+  public func beginPreviewGeneration() -> UInt64 {
+    currentPreviewGeneration &+= 1
+    return currentPreviewGeneration
+  }
+
+  public func activePreviewGeneration() -> UInt64 {
+    currentPreviewGeneration
+  }
+
+  /// Advances the preview generation without writing, invalidating any in-flight downloads.
+  @discardableResult
+  public func invalidatePreviewGeneration() -> UInt64 {
+    currentPreviewGeneration &+= 1
+    return currentPreviewGeneration
+  }
+
   /// Writes downloaded attachment bytes to an isolated preview file with `0600` permissions.
+  /// If `previewGeneration` is supplied and no longer matches `currentPreviewGeneration`, throws
+  /// `stalePreviewGeneration` without writing anything to disk (P1-7).
   public func writePreviewFile(
     data: Data,
     attachmentID: String,
     filename: String,
-    sessionGen: UInt64
+    sessionGen: UInt64,
+    previewGeneration: UInt64? = nil
   ) throws -> URL {
+    if let previewGeneration, previewGeneration != currentPreviewGeneration {
+      throw QuickLookTempStoreError.stalePreviewGeneration
+    }
+
     let safeAttachment = Self.sanitizeComponent(attachmentID, fallback: "attachment")
     let safeFilename = Self.sanitizeComponent(filename, fallback: "preview.bin")
     let dir = baseDirectory
@@ -50,14 +79,16 @@ public actor QuickLookTempStore {
     return fileURL
   }
 
-  /// Immediately wipes preview temp files for a specific session generation.
+  /// Invalidates in-flight preview downloads and immediately wipes preview temp files for a session generation.
   public func clearSession(sessionGen: UInt64) {
+    currentPreviewGeneration &+= 1
     let dir = baseDirectory.appendingPathComponent("gen-\(sessionGen)", isDirectory: true)
     try? FileManager.default.removeItem(at: dir)
   }
 
-  /// Immediately wipes all preview temp files (invoked on disappear, logout, 401, and cold start).
+  /// Invalidates in-flight preview downloads and immediately wipes all preview temp files.
   public func clearAll() {
+    currentPreviewGeneration &+= 1
     try? FileManager.default.removeItem(at: baseDirectory)
   }
 

@@ -5,7 +5,6 @@ public struct OverviewView: View {
   public let onOpenReviewQueue: () -> Void
 
   @State private var isFilterSheetPresented = false
-  @State private var searchDebounceTask: Task<Void, Never>?
   @FocusState private var isSearchFocused: Bool
 
   public init(appModel: LedgerAppModel, onOpenReviewQueue: @escaping () -> Void) {
@@ -174,8 +173,7 @@ public struct OverviewView: View {
           TextField("搜索商户、消费内容或备注…", text: Binding(
             get: { overviewStore.filter.search },
             set: { next in
-              overviewStore.filter.search = next
-              scheduleSearchRefresh()
+              overviewStore.scheduleSearch(next)
             }
           ))
           .textFieldStyle(.plain)
@@ -570,15 +568,6 @@ public struct OverviewView: View {
       }
       LedgerSkeletonBlock(height: 180)
       LedgerSkeletonBlock(height: 220)
-    }
-  }
-
-  private func scheduleSearchRefresh() {
-    searchDebounceTask?.cancel()
-    searchDebounceTask = Task { @MainActor in
-      try? await Task.sleep(for: .milliseconds(320))
-      guard !Task.isCancelled else { return }
-      await overviewStore.refresh(includeDictionaries: false)
     }
   }
 }

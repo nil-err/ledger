@@ -1,14 +1,23 @@
 import SwiftUI
 
-/// Background privacy mask & optional biometric app lock overlay.
+/// Background privacy mask & fail-closed biometric app lock overlay.
 /// Strictly activated by `PrivacyMaskPolicy` (iOS `.background` ONLY, macOS `isHidden` ONLY).
 public struct PrivacyLockOverlay: View {
   public let isBiometricLock: Bool
+  public let errorMessage: String?
   public let onUnlock: () -> Void
+  public let onSignOut: (() -> Void)?
 
-  public init(isBiometricLock: Bool, onUnlock: @escaping () -> Void) {
+  public init(
+    isBiometricLock: Bool,
+    errorMessage: String? = nil,
+    onUnlock: @escaping () -> Void,
+    onSignOut: (() -> Void)? = nil
+  ) {
     self.isBiometricLock = isBiometricLock
+    self.errorMessage = errorMessage
     self.onUnlock = onUnlock
+    self.onSignOut = onSignOut
   }
 
   public var body: some View {
@@ -34,16 +43,66 @@ public struct PrivacyLockOverlay: View {
           Text(isBiometricLock ? "请使用面容 ID / 触控 ID 或设备密码解锁" : "财务数据已在后台自动遮罩")
             .font(LedgerFont.secondary)
             .foregroundStyle(DesignTokens.textSecondary)
+            .multilineTextAlignment(.center)
+        }
+
+        if let errorMessage, !errorMessage.isEmpty, isBiometricLock {
+          Text(errorMessage)
+            .font(LedgerFont.meta)
+            .foregroundStyle(DesignTokens.danger)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 340)
         }
 
         if isBiometricLock {
-          Button("解锁 Ledger", action: onUnlock)
-            .buttonStyle(LedgerPrimaryButtonStyle())
-            .padding(.top, DesignTokens.Spacing.xs)
+          VStack(spacing: DesignTokens.Spacing.sm) {
+            Button("解锁 Ledger", action: onUnlock)
+              .buttonStyle(LedgerPrimaryButtonStyle())
+
+            if let onSignOut {
+              Button("退出登录", role: .destructive, action: onSignOut)
+                .font(LedgerFont.meta.weight(.semibold))
+                .foregroundStyle(DesignTokens.textSecondary)
+                .buttonStyle(.plain)
+            }
+          }
+          .padding(.top, DesignTokens.Spacing.xs)
         }
       }
       .padding(DesignTokens.Spacing.xxl)
     }
     .accessibilityAddTraits(.isModal)
+  }
+}
+
+/// P1-5: Covers ALL presentation layers (root windows, Sheets, and macOS Settings window) whenever
+/// `authStore.shouldObscureContent` (`showPrivacyMask || isLockedByBiometrics`) is active.
+public struct LedgerPrivacyProtectedModifier: ViewModifier {
+  @Bindable public var authStore: AuthSessionStore
+
+  public func body(content: Content) -> some View {
+    ZStack {
+      content
+        .allowsHitTesting(!authStore.shouldObscureContent)
+
+      if authStore.shouldObscureContent {
+        PrivacyLockOverlay(
+          isBiometricLock: authStore.isLockedByBiometrics,
+          errorMessage: authStore.biometricUnlockError,
+          onUnlock: {
+            Task { _ = await authStore.unlockWithBiometrics() }
+          },
+          onSignOut: authStore.isLockedByBiometrics ? {
+            Task { await authStore.requestLogout(isRevokeAll: false) }
+          } : nil
+        )
+      }
+    }
+  }
+}
+
+public extension View {
+  func ledgerPrivacyProtected(authStore: AuthSessionStore) -> some View {
+    modifier(LedgerPrivacyProtectedModifier(authStore: authStore))
   }
 }

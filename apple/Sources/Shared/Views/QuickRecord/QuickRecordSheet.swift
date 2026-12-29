@@ -78,6 +78,9 @@ public struct QuickRecordSheet: View {
   private var space: SpaceDTO? { appModel.authStore.activeSession?.activeSpace }
   private var dicts: SpaceDictionariesSnapshot { appModel.overviewStore.dictionaries }
   private var baseCurrency: String { space?.baseCurrency ?? "CNY" }
+  private var spaceTimezoneID: String { space?.timezone ?? "Asia/Shanghai" }
+  private var spaceTimeZone: TimeZone { SpaceDateHelper.timeZone(for: spaceTimezoneID) }
+  private var spaceCalendar: Calendar { SpaceDateHelper.calendar(for: spaceTimezoneID) }
   private var isForeignCurrency: Bool {
     currencyCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() != baseCurrency
   }
@@ -94,6 +97,8 @@ public struct QuickRecordSheet: View {
         }
         .padding(DesignTokens.Spacing.lg)
       }
+      .environment(\.timeZone, spaceTimeZone)
+      .environment(\.calendar, spaceCalendar)
       .ledgerCanvasBackground()
       .navigationTitle("记一笔")
       .inlineNavigationTitleStyle()
@@ -695,6 +700,10 @@ public struct QuickRecordSheet: View {
 
   private func seedDefaults() {
     currencyCode = baseCurrency
+    selectedDate = SpaceDateHelper.defaultPickerDate(
+      now: appModel.authStore.clock(),
+      timezoneIdentifier: spaceTimezoneID
+    )
     if selectedExpenseCategoryID.isEmpty {
       let opts = FlatCategoryOption.flatten(dicts.expenseCategories)
       selectedExpenseCategoryID = opts.first(where: { $0.displayLabel.contains("餐饮") })?.id ?? opts.first?.id ?? ""
@@ -910,6 +919,8 @@ public struct QuickRecordSheet: View {
     case .stoppedUnknownAfter7d(let draft):
       validationError = draft.lastErrorMessage ?? "已超过 7 天幂等窗口，请人工核对。"
     case .needsAttention(_, let message):
+      validationError = message
+    case .storageError(let message):
       validationError = message
     case .sessionInvalidated:
       dismiss()

@@ -50,6 +50,14 @@ public enum SpaceDateHelper: Sendable {
     return String(format: "%04d-%02d-%02d", year, month, day)
   }
 
+  /// Returns a noon anchor `Date` representing "today" in the given Space IANA timezone,
+  /// preventing cross-midnight shifts when paired with a `DatePicker` configured with the Space's
+  /// `Calendar` and `TimeZone` (P1-9).
+  public static func defaultPickerDate(now: Date = Date(), timezoneIdentifier: String) -> Date {
+    let todayYMD = calendarDate(from: now, timezoneIdentifier: timezoneIdentifier)
+    return date(fromCalendarDate: todayYMD, timezoneIdentifier: timezoneIdentifier) ?? now
+  }
+
   /// Parses `YYYY-MM-DD` into noon in the given timezone for safe date arithmetic.
   public static func date(fromCalendarDate ymd: String, timezoneIdentifier: String) -> Date? {
     let parts = ymd.split(separator: "-")

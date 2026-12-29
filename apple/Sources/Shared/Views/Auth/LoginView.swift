@@ -38,6 +38,10 @@ public struct LoginView: View {
                 .textContentType(.URL)
                 .ledgerURLKeyboard()
                 .focused($focusedField, equals: .serverURL)
+                .onChange(of: authStore.serverURLInput) { _, newValue in
+                  // P0-3: Changing server URL immediately clears password & TOTP so secrets never leak across origins.
+                  authStore.handleServerURLInputChanged(newValue)
+                }
                 .ledgerInputFieldStyle()
             }
 

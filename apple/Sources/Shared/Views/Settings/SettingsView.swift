@@ -56,25 +56,26 @@ public struct SettingsView: View {
       "存在未提交的本地记账草稿",
       isPresented: Binding(
         get: { authStore.pendingLogoutConfirmation != nil },
-        set: { if !$0 { authStore.cancelPendingLogout() } }
+        set: { isPresented in
+          if !isPresented {
+            authStore.cancelPendingLogout()
+          }
+        }
       ),
-      titleVisibility: .visible
-    ) {
-      if let confirm = authStore.pendingLogoutConfirmation {
-        Button("保留 \(confirm.pendingCount) 笔草稿（待本人下次重登重试）") {
-          Task { await authStore.confirmLogout(draftDisposition: .keepLocalDrafts) }
-        }
-        Button("连同 \(confirm.pendingCount) 笔本地草稿一并销毁", role: .destructive) {
-          Task { await authStore.confirmLogout(draftDisposition: .destroyLocalDrafts) }
-        }
-        Button("取消", role: .cancel) {
-          authStore.cancelPendingLogout()
-        }
+      presenting: authStore.pendingLogoutConfirmation
+    ) { confirm in
+      // P1-2: Capture immutable `confirm` snapshot (preserving `isRevokeAll` and `scope`) before SwiftUI clears binding!
+      Button("保留 \(confirm.pendingCount) 笔草稿（待本人下次重登重试）") {
+        Task { await authStore.confirmLogout(confirmation: confirm, draftDisposition: .keepLocalDrafts) }
       }
-    } message: {
-      if let confirm = authStore.pendingLogoutConfirmation {
-        Text("当前账号仍有 \(confirm.pendingCount) 笔未提交至服务端的离线草稿。选择保留后，切换其他账号登录时完全不可见；选择销毁将永久删除本机草稿及暂存小票。")
+      Button("连同 \(confirm.pendingCount) 笔本地草稿一并销毁", role: .destructive) {
+        Task { await authStore.confirmLogout(confirmation: confirm, draftDisposition: .destroyLocalDrafts) }
       }
+      Button("取消", role: .cancel) {
+        authStore.cancelPendingLogout(confirmationID: confirm.id)
+      }
+    } message: { confirm in
+      Text("当前账号仍有 \(confirm.pendingCount) 笔未提交至服务端的离线草稿。选择保留后，切换其他账号登录时完全不可见；选择销毁将永久删除本机草稿及暂存小票。")
     }
   }
 

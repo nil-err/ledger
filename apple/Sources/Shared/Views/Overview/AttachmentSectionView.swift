@@ -4,7 +4,11 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Reusable Attachment list + upload + QuickLook preview section (`GET/POST/DELETE /api/web/files`).
-/// Guarantees zero leftover preview temp files: immediately wipes `QuickLookTempStore` on disappear.
+/// Hardened invariants:
+/// - P0-1: Freezes `SessionScope` and target BEFORE opening photo/file/camera pickers or async reading,
+///   cancels tasks on switch/logout/disappear, and re-verifies frozen scope right before network upload.
+/// - P1-7: Advances preview generation and cancels download tasks synchronously on disappear/switch,
+///   preventing late downloads from recreating wiped temporary preview files.
 public struct AttachmentSectionView: View {
   public let authStore: AuthSessionStore
   public let spaceID: String
@@ -23,6 +27,11 @@ public struct AttachmentSectionView: View {
   @State private var isFileImporterPresented = false
   @State private var isCameraPresented = false
   @State private var pendingDeleteAttachment: AttachmentDTO?
+
+  // P0-1 & P1-7: Frozen picker scopes + tracked cancellable tasks
+  @State private var frozenPickerScope: SessionScope?
+  @State private var activeUploadTask: Task<Void, Never>?
+  @State private var activeDownloadTask: Task<Void, Never>?
 
   public init(
     authStore: AuthSessionStore,
@@ -87,7 +96,7 @@ public struct AttachmentSectionView: View {
                   ProgressView().controlSize(.small)
                 } else {
                   Button {
-                    Task { await openQuickLook(for: file) }
+                    startQuickLookDownload(for: file)
                   } label: {
                     Image(systemName: "eye")
                       .font(.subheadline)
@@ -122,14 +131,14 @@ public struct AttachmentSectionView: View {
     .task(id: targetID) {
       await loadAttachments()
     }
+    .onChange(of: targetID) { _, _ in
+      teardownInFlightTasksAndPreviews()
+    }
+    .onChange(of: authStore.sessionGen) { _, _ in
+      teardownInFlightTasksAndPreviews()
+    }
     .onDisappear {
-      previewURL = nil
-      previewURLs = []
-      if let gen = authStore.activeSession?.sessionGen {
-        Task { await authStore.quickLookStore.clearSession(sessionGen: gen) }
-      } else {
-        QuickLookTempStore.clearAllSynchronously()
-      }
+      teardownInFlightTasksAndPreviews()
     }
     .quickLookPreview($previewURL, in: previewURLs)
     .fileImporter(
@@ -137,22 +146,42 @@ public struct AttachmentSectionView: View {
       allowedContentTypes: [.image, .pdf],
       allowsMultipleSelection: false
     ) { result in
-      handleFileImport(result)
+      // P0-1: Use the scope frozen BEFORE the file importer was presented!
+      let capturedScope = frozenPickerScope
+      frozenPickerScope = nil
+      handleFileImport(result, frozenScope: capturedScope)
     }
     .onChange(of: selectedPhotoItem) { _, newItem in
       guard let newItem else { return }
-      Task {
-        await handlePhotoSelection(newItem)
+      // P0-1: Capture frozen scope BEFORE async `loadTransferable` begins!
+      guard let capturedScope = frozenPickerScope ?? authStore.currentScope else {
+        selectedPhotoItem = nil
+        return
+      }
+      frozenPickerScope = nil
+      activeUploadTask?.cancel()
+      let capturedSpace = spaceID
+      let capturedTargetType = targetType
+      let capturedTargetID = targetID
+      activeUploadTask = authStore.trackTask {
+        await handlePhotoSelection(
+          newItem,
+          frozenScope: capturedScope,
+          spaceID: capturedSpace,
+          targetType: capturedTargetType,
+          targetID: capturedTargetID
+        )
         selectedPhotoItem = nil
       }
     }
     #if os(iOS)
     .sheet(isPresented: $isCameraPresented) {
       IOSCameraPicker { captured in
+        let capturedScope = frozenPickerScope
+        frozenPickerScope = nil
         isCameraPresented = false
-        if let captured {
-          Task { await upload(captured) }
-        }
+        guard let captured, let capturedScope else { return }
+        startScopedUpload(captured, frozenScope: capturedScope)
       }
     }
     #endif
@@ -184,6 +213,7 @@ public struct AttachmentSectionView: View {
       #if os(iOS)
       if IOSCameraPicker.isCameraAvailable {
         Button {
+          frozenPickerScope = authStore.currentScope
           isCameraPresented = true
         } label: {
           Label("拍照", systemImage: "camera")
@@ -209,8 +239,12 @@ public struct AttachmentSectionView: View {
           )
       }
       .buttonStyle(.plain)
+      .simultaneousGesture(TapGesture().onEnded {
+        frozenPickerScope = authStore.currentScope
+      })
 
       Button {
+        frozenPickerScope = authStore.currentScope
         isFileImporterPresented = true
       } label: {
         Label("文件", systemImage: "doc.badge.plus")
@@ -220,8 +254,36 @@ public struct AttachmentSectionView: View {
     }
   }
 
+  /// P1-7 & P0-1: Synchronously cancels in-flight downloads/uploads, invalidates preview generation,
+  /// and wipes QuickLook temporary files so late completions can never recreate temp files.
+  private func teardownInFlightTasksAndPreviews() {
+    activeDownloadTask?.cancel()
+    activeDownloadTask = nil
+    activeUploadTask?.cancel()
+    activeUploadTask = nil
+    frozenPickerScope = nil
+    downloadingID = nil
+    previewURL = nil
+    previewURLs = []
+    let currentGen = authStore.activeSession?.sessionGen
+    QuickLookTempStore.clearAllSynchronously(baseDirectory: authStore.quickLookStore.baseDirectory)
+    Task {
+      if let currentGen {
+        await authStore.quickLookStore.clearSession(sessionGen: currentGen)
+      } else {
+        await authStore.quickLookStore.clearAll()
+      }
+    }
+  }
+
   private func loadAttachments() async {
-    guard let creds = authStore.activeSession?.credentials else { return }
+    guard let frozenScope = authStore.currentScope else { return }
+    let creds: LedgerAPIClient.RequestCredentials
+    do {
+      creds = try await authStore.resolveActiveCredentials(forFrozenScope: frozenScope)
+    } catch {
+      return
+    }
     isLoading = true
     errorMessage = nil
     defer { isLoading = false }
@@ -232,48 +294,106 @@ public struct AttachmentSectionView: View {
         targetID: targetID,
         credentials: creds
       )
-      guard authStore.isCurrentScope(creds.scope) else { return }
+      guard authStore.isCurrentScope(frozenScope) else { return }
       attachments = list
     } catch let error as LedgerAPIError {
       if error.isSessionInvalidated {
-        await authStore.handlePassiveSessionInvalidation(for: creds.scope, error: error)
-      } else {
+        await authStore.handlePassiveSessionInvalidation(for: creds, error: error)
+      } else if authStore.isCurrentScope(frozenScope) {
         errorMessage = error.localizedDescription
       }
     } catch {
-      errorMessage = error.localizedDescription
+      if authStore.isCurrentScope(frozenScope) {
+        errorMessage = error.localizedDescription
+      }
     }
   }
 
-  private func openQuickLook(for file: AttachmentDTO) async {
-    guard let creds = authStore.activeSession?.credentials else { return }
+  /// P1-7: Tracks download task and binds a monotonic preview generation token.
+  private func startQuickLookDownload(for file: AttachmentDTO) {
+    guard let frozenScope = authStore.currentScope else { return }
+    activeDownloadTask?.cancel()
+    activeDownloadTask = authStore.trackTask {
+      await openQuickLook(for: file, frozenScope: frozenScope)
+    }
+  }
+
+  private func openQuickLook(for file: AttachmentDTO, frozenScope: SessionScope) async {
     downloadingID = file.id
     errorMessage = nil
-    defer { downloadingID = nil }
+    defer {
+      if downloadingID == file.id {
+        downloadingID = nil
+      }
+    }
+
+    let previewGen = await authStore.quickLookStore.beginPreviewGeneration()
+    let creds: LedgerAPIClient.RequestCredentials
+    do {
+      creds = try await authStore.resolveActiveCredentials(forFrozenScope: frozenScope)
+    } catch {
+      return
+    }
+    guard !Task.isCancelled, authStore.isCurrentScope(frozenScope) else { return }
+
     do {
       let bytes = try await authStore.api.downloadAttachmentContent(fileID: file.id, credentials: creds)
-      guard authStore.isCurrentScope(creds.scope) else { return }
+      guard !Task.isCancelled, authStore.isCurrentScope(frozenScope) else { return }
+      // P1-7: Store rejects write if `previewGen` was invalidated on disappear/switch!
       let tempURL = try await authStore.quickLookStore.writePreviewFile(
         data: bytes,
         attachmentID: file.id,
         filename: file.filename,
-        sessionGen: creds.scope.sessionGen
+        sessionGen: frozenScope.sessionGen,
+        previewGeneration: previewGen
       )
+      guard !Task.isCancelled, authStore.isCurrentScope(frozenScope) else {
+        await authStore.quickLookStore.clearSession(sessionGen: frozenScope.sessionGen)
+        return
+      }
       previewURLs = [tempURL]
       previewURL = tempURL
+    } catch QuickLookTempStoreError.stalePreviewGeneration {
+      return
     } catch let error as LedgerAPIError {
       if error.isSessionInvalidated {
-        await authStore.handlePassiveSessionInvalidation(for: creds.scope, error: error)
-      } else {
+        await authStore.handlePassiveSessionInvalidation(for: creds, error: error)
+      } else if authStore.isCurrentScope(frozenScope) {
         errorMessage = error.localizedDescription
       }
+    } catch is CancellationError {
+      return
     } catch {
-      errorMessage = "预览准备失败：\(error.localizedDescription)"
+      if authStore.isCurrentScope(frozenScope) {
+        errorMessage = "预览准备失败：\(error.localizedDescription)"
+      }
     }
   }
 
-  private func upload(_ item: PendingUploadAttachment) async {
-    guard let creds = authStore.activeSession?.credentials else { return }
+  private func startScopedUpload(_ item: PendingUploadAttachment, frozenScope: SessionScope) {
+    let capturedSpace = spaceID
+    let capturedTargetType = targetType
+    let capturedTargetID = targetID
+    activeUploadTask?.cancel()
+    activeUploadTask = authStore.trackTask {
+      await upload(
+        item,
+        frozenScope: frozenScope,
+        spaceID: capturedSpace,
+        targetType: capturedTargetType,
+        targetID: capturedTargetID
+      )
+    }
+  }
+
+  private func upload(
+    _ item: PendingUploadAttachment,
+    frozenScope: SessionScope,
+    spaceID: String,
+    targetType: AttachmentTargetType,
+    targetID: String
+  ) async {
+    guard !Task.isCancelled, authStore.isCurrentScope(frozenScope) else { return }
     guard item.data.count <= PendingUploadAttachment.maxSizeBytes else {
       errorMessage = "文件超过 20 MiB 上限。"
       return
@@ -282,62 +402,90 @@ public struct AttachmentSectionView: View {
     errorMessage = nil
     defer { isUploading = false }
     do {
-      let uploaded = try await authStore.api.uploadAttachment(
+      let uploaded = try await authStore.uploadAttachmentScoped(
+        frozenScope: frozenScope,
         spaceID: spaceID,
         targetType: targetType,
         targetID: targetID,
-        filename: item.filename,
-        mimeType: item.mimeType,
-        data: item.data,
-        credentials: creds
+        attachment: item
       )
-      guard authStore.isCurrentScope(creds.scope) else { return }
+      guard !Task.isCancelled, authStore.isCurrentScope(frozenScope) else { return }
       attachments.insert(uploaded, at: 0)
+    } catch LedgerAPIError.sessionScopeChanged {
+      return
     } catch let error as LedgerAPIError {
-      if error.isSessionInvalidated {
-        await authStore.handlePassiveSessionInvalidation(for: creds.scope, error: error)
-      } else {
+      if !error.isSessionInvalidated && authStore.isCurrentScope(frozenScope) {
         errorMessage = error.localizedDescription
       }
+    } catch is CancellationError {
+      return
     } catch {
-      errorMessage = error.localizedDescription
+      if authStore.isCurrentScope(frozenScope) {
+        errorMessage = error.localizedDescription
+      }
     }
   }
 
   private func delete(_ file: AttachmentDTO) async {
-    guard let creds = authStore.activeSession?.credentials else { return }
+    guard let frozenScope = authStore.currentScope else { return }
+    let creds: LedgerAPIClient.RequestCredentials
+    do {
+      creds = try await authStore.resolveActiveCredentials(forFrozenScope: frozenScope)
+    } catch {
+      return
+    }
     errorMessage = nil
     do {
       _ = try await authStore.api.deleteAttachment(fileID: file.id, credentials: creds)
-      guard authStore.isCurrentScope(creds.scope) else { return }
+      guard authStore.isCurrentScope(frozenScope) else { return }
       attachments.removeAll { $0.id == file.id }
       pendingDeleteAttachment = nil
     } catch let error as LedgerAPIError {
       if error.isSessionInvalidated {
-        await authStore.handlePassiveSessionInvalidation(for: creds.scope, error: error)
-      } else {
+        await authStore.handlePassiveSessionInvalidation(for: creds, error: error)
+      } else if authStore.isCurrentScope(frozenScope) {
         errorMessage = error.localizedDescription
       }
     } catch {
-      errorMessage = error.localizedDescription
+      if authStore.isCurrentScope(frozenScope) {
+        errorMessage = error.localizedDescription
+      }
     }
   }
 
-  private func handlePhotoSelection(_ item: PhotosPickerItem) async {
+  private func handlePhotoSelection(
+    _ item: PhotosPickerItem,
+    frozenScope: SessionScope,
+    spaceID: String,
+    targetType: AttachmentTargetType,
+    targetID: String
+  ) async {
+    guard !Task.isCancelled, authStore.isCurrentScope(frozenScope) else { return }
     guard let data = try? await item.loadTransferable(type: Data.self) else {
-      errorMessage = "无法读取所选相册图片。"
+      if authStore.isCurrentScope(frozenScope) {
+        errorMessage = "无法读取所选相册图片。"
+      }
       return
     }
+    // P0-1: Re-check frozen scope AFTER async photo read — abort if account/server switched!
+    guard !Task.isCancelled, authStore.isCurrentScope(frozenScope) else { return }
     let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
     let filename = "receipt-\(Int(Date().timeIntervalSince1970)).\(ext)"
     let mime = PendingUploadAttachment.inferMimeType(
       filename: filename,
       declared: item.supportedContentTypes.first?.preferredMIMEType
     ) ?? "image/jpeg"
-    await upload(PendingUploadAttachment(filename: filename, mimeType: mime, data: data))
+    await upload(
+      PendingUploadAttachment(filename: filename, mimeType: mime, data: data),
+      frozenScope: frozenScope,
+      spaceID: spaceID,
+      targetType: targetType,
+      targetID: targetID
+    )
   }
 
-  private func handleFileImport(_ result: Result<[URL], Error>) {
+  private func handleFileImport(_ result: Result<[URL], Error>, frozenScope: SessionScope?) {
+    guard let frozenScope, authStore.isCurrentScope(frozenScope) else { return }
     guard case .success(let urls) = result, let url = urls.first else { return }
     let accessed = url.startAccessingSecurityScopedResource()
     defer { if accessed { url.stopAccessingSecurityScopedResource() } }
@@ -348,9 +496,10 @@ public struct AttachmentSectionView: View {
         errorMessage = "仅支持 JPEG、PNG、WebP、HEIC/HEIF 图片或 PDF 文件。"
         return
       }
-      Task {
-        await upload(PendingUploadAttachment(filename: filename, mimeType: mime, data: data))
-      }
+      startScopedUpload(
+        PendingUploadAttachment(filename: filename, mimeType: mime, data: data),
+        frozenScope: frozenScope
+      )
     } catch {
       errorMessage = "读取文件失败：\(error.localizedDescription)"
     }

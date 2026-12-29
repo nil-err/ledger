@@ -56,11 +56,13 @@ public actor LedgerAPIClient {
     public let origin: String
     public let token: String
     public let scope: SessionScope
+    public let tokenVersion: UInt64
 
-    public init(origin: String, token: String, scope: SessionScope) {
+    public init(origin: String, token: String, scope: SessionScope, tokenVersion: UInt64 = 1) {
       self.origin = origin
       self.token = token
       self.scope = scope
+      self.tokenVersion = tokenVersion
     }
   }
 

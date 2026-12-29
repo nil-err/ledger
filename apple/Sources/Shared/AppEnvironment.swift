@@ -87,8 +87,8 @@ public final class LedgerAppModel {
     }
   }
 
-  public func bootstrap() async {
-    await authStore.restoreSessionOnColdStart()
+  public func bootstrap(biometricLockEnabled: Bool = false) async {
+    await authStore.restoreSessionOnColdStart(biometricLockEnabled: biometricLockEnabled)
     if authStore.isAuthenticated {
       await authStore.refreshSessionIfNeeded()
       await authStore.refreshMe()

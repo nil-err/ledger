@@ -1,20 +1,23 @@
 import SwiftUI
 
 /// 10-minute high-risk operation Reauth Sheet (`POST /api/auth/reauth`).
-/// Never logs the user out or discards underlying screen state; replays the interrupted action once verified.
+/// P1-6: Bound strictly to `prompt.id` so dismissing or closing the host window always resumes the exact
+/// continuation and never interferes with a newer Reauth prompt.
 public struct ReauthSheet: View {
   @Bindable public var authStore: AuthSessionStore
+  public let promptID: UUID
   @State private var password: String = ""
   @FocusState private var isPasswordFocused: Bool
 
-  public init(authStore: AuthSessionStore) {
+  public init(authStore: AuthSessionStore, promptID: UUID) {
     self.authStore = authStore
+    self.promptID = promptID
   }
 
   public var body: some View {
     NavigationStack {
       VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
-        if let prompt = authStore.reauthPrompt {
+        if let prompt = authStore.reauthPrompt, prompt.id == promptID {
           LedgerBanner(
             tone: .info,
             icon: "lock.shield.fill",
@@ -45,7 +48,7 @@ public struct ReauthSheet: View {
 
           HStack(spacing: DesignTokens.Spacing.md) {
             Button("取消") {
-              authStore.cancelReauthPrompt()
+              authStore.cancelReauthPrompt(promptID: promptID)
             }
             .buttonStyle(LedgerSecondaryButtonStyle())
 
@@ -76,6 +79,10 @@ public struct ReauthSheet: View {
       .onAppear {
         isPasswordFocused = true
       }
+      .onDisappear {
+        // P1-6: Guarantee continuation resolves if user closes the sheet/window via Esc or close button.
+        authStore.cancelReauthPrompt(promptID: promptID)
+      }
     }
     #if os(macOS)
     .frame(minWidth: 420, idealWidth: 440, minHeight: 280)
@@ -87,9 +94,10 @@ public struct ReauthSheet: View {
 
   private func submit() {
     let entered = password
+    let id = promptID
     Task {
-      await authStore.submitReauthPassword(entered)
-      if authStore.reauthPrompt == nil {
+      await authStore.submitReauthPassword(entered, promptID: id)
+      if authStore.reauthPrompt?.id != id {
         password = ""
       }
     }

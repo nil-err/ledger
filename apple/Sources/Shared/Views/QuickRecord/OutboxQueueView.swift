@@ -27,6 +27,15 @@ public struct OutboxQueueView: View {
             detail: "所有未提交草稿持久化于 Application Support 并按（服务器, 账号）隔离，确认前绝不计入正式总览。需由本人手动点击重试，使用原幂等键提交。"
           )
 
+          if let storageError = coordinator.storageErrorMessage, !storageError.isEmpty {
+            LedgerBanner(
+              tone: .danger,
+              icon: "externaldrive.badge.exclamationmark",
+              title: "本地草稿文件读取受阻（已保留原件并禁止覆盖）",
+              detail: storageError
+            )
+          }
+
           if let feedbackMessage, !feedbackMessage.isEmpty {
             LedgerBanner(tone: .warning, icon: "info.circle", title: "操作结果", detail: feedbackMessage)
           }
@@ -197,6 +206,8 @@ public struct OutboxQueueView: View {
     case .stoppedUnknownAfter7d(let updated):
       feedbackMessage = updated.lastErrorMessage
     case .needsAttention(_, let message):
+      feedbackMessage = message
+    case .storageError(let message):
       feedbackMessage = message
     case .sessionInvalidated:
       dismiss()

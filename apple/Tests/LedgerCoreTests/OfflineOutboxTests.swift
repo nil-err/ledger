@@ -44,8 +44,8 @@ final class OfflineOutboxTests: XCTestCase {
     return (auth, coordinator, overview, outbox)
   }
 
-  func testDefaultStoragePathIsApplicationSupportNotCaches() {
-    let outboxPath = OfflineOutboxStore.defaultBaseDirectory().standardizedFileURL.path
+  func testDefaultStoragePathIsApplicationSupportNotCaches() throws {
+    let outboxPath = try OfflineOutboxStore.defaultBaseDirectory().standardizedFileURL.path
     let cachesPath = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!.standardizedFileURL.path
     let appSupportPath = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!.standardizedFileURL.path
 
