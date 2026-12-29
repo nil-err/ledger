@@ -7,6 +7,7 @@ import { assertSpaceWrite } from "./spaces";
 
 // Explicit export allowlist in child-before-parent deletion order. Never enumerate auth tables.
 const tables = [
+  "consumable_logs", "consumables",
   "source_record_links", "source_records", "fixed_asset_file_links", "fixed_assets", "file_links", "files",
   "reimbursement_cash_returns", "reimbursement_payouts", "reimbursement_items", "reimbursements",
   "allocation_adjustments", "refunds", "incomes", "transfers", "order_items", "orders",
@@ -66,7 +67,7 @@ export class SpaceData {
     const space = this.owner(true);
     const counts: Record<string, number> = {};
     for (const table of ["payments", "orders", "order_items", "incomes", "refunds", "transfers",
-      "reimbursements", "fixed_assets", "files", "import_batches", "invite_codes", "space_members", "personal_access_tokens"]) {
+      "reimbursements", "consumables", "fixed_assets", "files", "import_batches", "invite_codes", "space_members", "personal_access_tokens"]) {
       const key = table === "personal_access_tokens" ? "bound_space_id" : "space_id";
       counts[table] = this.db.value<number>(`SELECT count(*) AS n FROM ${table} WHERE ${key} = ?`, "n", this.id)!;
     }

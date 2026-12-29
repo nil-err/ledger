@@ -1,3 +1,4 @@
+import { claimInTx } from "./consumables";
 import { registerAssetInTx } from "./fixed-assets";
 import { AuthError } from "../auth/identity";
 import { assertSpaceWrite } from "../auth/spaces";
@@ -36,6 +37,8 @@ const PURCHASE_ITEM_KEYS = [
   "beneficiary_id",
   "accounting_type",
   "create_fixed_asset",
+  "consumable_id",
+  "new_consumable_name",
   "quantity",
   "gross_order_cents",
   "is_estimated",
@@ -62,6 +65,9 @@ export const purchaseInputSchema = {
     title: { type: "string" },
     category_id: { type: "string" },
     create_fixed_asset: { type: "boolean" },
+    consumable_id: { type: "string" },
+    new_consumable_name: { type: "string" },
+    quantity: { type: "integer" },
     accounting_type: { type: "string", enum: [...ACCOUNTING_TYPES] },
     order_currency: { type: "string" },
     payment_currency: { type: "string" },
@@ -268,6 +274,9 @@ function planOrderInput(
   if (!Array.isArray(itemInputs) || itemInputs.length > MAX_ITEMS) {
     throw new AuthError(400, "invalid_items");
   }
+  if (itemInputs.length && (input.quantity !== undefined ||
+      input.consumable_id !== undefined || input.new_consumable_name !== undefined))
+    throw new AuthError(400, "invalid_consumable_claim");
   const items = itemInputs.map((value) => {
     const item = validateFields(value, PURCHASE_ITEM_KEYS);
     return {
@@ -275,6 +284,7 @@ function planOrderInput(
       title: readOptionalText(item.title, "title", 200) ?? title,
       category_id: readText(item.category_id ?? category, "category_id"),
       accounting_type: readAccountingType(item.accounting_type ?? type),
+      claim: { consumable_id: item.consumable_id, new_consumable_name: item.new_consumable_name },
       createAsset: readOptionalBoolean(item.create_fixed_asset, createAsset, "invalid_create_fixed_asset"),
       quantity: Number(readAmount(item.quantity ?? 1, 1, 1_000_000)),
       gross: readAmount(item.gross_order_cents),
@@ -298,7 +308,8 @@ function planOrderInput(
       category_id: readText(category, "category_id"),
       accounting_type: type,
       createAsset,
-      quantity: 1,
+      claim: { consumable_id: input.consumable_id, new_consumable_name: input.new_consumable_name },
+      quantity: Number(readAmount(input.quantity ?? 1, 1, 1_000_000)),
       gross: subtotal,
       is_estimated: defaultEstimated,
       note: null,
@@ -394,6 +405,7 @@ function planOrderInput(
         category_id: item.category_id,
         beneficiary_id: item.beneficiary_id,
         accounting_type: item.accounting_type,
+        claim: item.claim,
         createAsset: item.createAsset,
         quantity: item.quantity,
         gross: item.gross,
@@ -454,6 +466,7 @@ function planOrderInput(
       category_id: item.category_id,
       beneficiary_id: item.beneficiary_id,
       accounting_type: item.accounting_type,
+      claim: item.claim,
       createAsset: item.createAsset,
       quantity: item.quantity,
       gross: item.gross,
@@ -923,6 +936,9 @@ export function recordPurchase(ctx: ActorContext, input: Record<string, unknown>
               nowIso,
               src.beneficiary_id,
             );
+            if (src.claim.consumable_id !== undefined || src.claim.new_consumable_name !== undefined) {
+              claimInTx(db, liveSpace.id, [item.id], src.claim, nowIso);
+            }
             if (src.createAsset && item.accounting_type === "asset_purchase") {
               registerAssetInTx(db, liveSpace.id, item.id, nowIso);
             }
@@ -1152,6 +1168,9 @@ export function recordPurchase(ctx: ActorContext, input: Record<string, unknown>
             nowIso,
             src.beneficiary_id,
           );
+          if (src.claim.consumable_id !== undefined || src.claim.new_consumable_name !== undefined) {
+            claimInTx(db, liveSpace.id, [item.id], src.claim, nowIso);
+          }
           if (src.createAsset && item.accounting_type === "asset_purchase") {
             registerAssetInTx(db, liveSpace.id, item.id, nowIso);
           }

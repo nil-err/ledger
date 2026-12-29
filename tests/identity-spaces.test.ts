@@ -435,6 +435,9 @@ describe("Owner Space data", () => {
       payment_currency: "CNY", amount_cents: 120, merchant_name: "示例", accounting_type: "asset_purchase",
     }, owner);
     expect(purchase.status).toBe(201);
+    expect((await app.request(base + "/consumables", "POST", {
+      action: "create", name: "示例耗材", unopened_stock: 2, idempotency_key: crypto.randomUUID(),
+    }, owner)).status).toBe(200);
     const assetId = app.db.value<string>("SELECT id FROM fixed_assets WHERE space_id=?", "id", id)!;
     app.db.run(`INSERT INTO fixed_asset_upload_tickets (id,token_hash,space_id,user_id,fixed_asset_id,expires_at,created_at)
       VALUES (?,?,?,?,?,?,?)`, crypto.randomUUID(), crypto.randomUUID(), id, owner.userId, assetId,
@@ -484,7 +487,7 @@ describe("Owner Space data", () => {
     const text = await json.text();
     const result = JSON.parse(text);
     expect(result).toMatchObject({ schema_version: 1, space: { id }, exported_at: expect.any(String),
-      counts: { fixed_assets: 1, fixed_asset_file_links: names.length, files: names.length, payments: 1, payment_legs: 1, orders: 1, order_items: 1 } });
+      counts: { consumables: 1, consumable_logs: 1, fixed_assets: 1, fixed_asset_file_links: names.length, files: names.length, payments: 1, payment_legs: 1, orders: 1, order_items: 1 } });
     expect(Object.keys(result.counts).sort()).toEqual(tables);
     const files = unzipSync(new Uint8Array(await zip.arrayBuffer()));
     expect(Object.keys(files).sort()).toEqual([...tables, "spaces"].map(key => key + ".csv").sort());
@@ -608,7 +611,7 @@ describe("Owner Space data", () => {
     expect((await request(base, "PATCH", { name: "late" }, owner)).status).toBe(403);
     expect(db.get("SELECT 1 FROM spaces WHERE id=?", id)).toBeUndefined();
     for (const table of ["invite_codes", "invite_code_redemptions", "personal_access_tokens", "import_draft_grants",
-      "fixed_assets", "fixed_asset_file_links", "fixed_asset_upload_tickets", "payments"]) expect(db.get("SELECT 1 FROM " + table)).toBeUndefined();
+      "consumables", "consumable_logs", "fixed_assets", "fixed_asset_file_links", "fixed_asset_upload_tickets", "payments"]) expect(db.get("SELECT 1 FROM " + table)).toBeUndefined();
     for (const session of [owner, member]) {
       expect(db.get("SELECT default_space_id FROM users WHERE id=?", session.userId))
         .toEqual({ default_space_id: session.personalId });

@@ -38,7 +38,7 @@ flowchart TB
 
     subgraph Runtime["单容器 Node.js 24 (Hono)"]
         Guard["Origin / Sec-Fetch-Site / CSRF / Auth Guard<br/>(Session / OAuth JWT / PAT + 实时 space_members)"]
-        MCP["MCP Gateway (/mcp, v0.3.0)<br/>14 Deep Tools (< 1.8 KiB)"]
+        MCP["MCP Gateway (/mcp, v0.3.0)<br/>15 Deep Tools (< 1.8 KiB)"]
         HTTP["REST / Web / OAuth / Upload API"]
 
         subgraph Core["Deep Domain Modules (BEGIN IMMEDIATE)"]
@@ -127,6 +127,14 @@ flowchart TB
 - `manage_fixed_asset` 的 `list`、`get` 需要 `ledger:read`，`create`、`update`、`dispose` 需要 `ledger:write`。独立补录需提供名称、购入日和原成本（整数分或空值）。写入接口不允许修改原成本。
 - 退款按原单币种判断是否全退，按基准币本金调减成本。在用及闲置资产全退时登记退货，已处置资产保留原处置状态和日期。售出时可在同一事务中记入 `asset_sale_proceeds`。
 - 持有天数含购入日和空间今日（已处置则取处置日），至少一天。净成本扣除售出回款后按天均摊，四舍五入到分。总净投入统计在用和闲置资产，在用日均合计只加总在用资产的日均成本。未知成本单列，所有成本均未知时合计也为未知。
+
+### 4.4 消耗品
+
+`0005_consumables.sql` 仅新增品目、日志和索引。采购日志以空间和订单明细为唯一键，退货与库存不足日志共享另一条唯一约束。两张表参与空间导出和解散清理，导入回滚和明细替换会检查日志引用。
+
+- `record_purchase` 的单笔或各条明细可提供 `quantity` 和 `consumable_id` 或 `new_consumable_name`。采购按日常支出统计，库存操作不产生账务。待核对改回其他口径保留历史入库关联。累计全退时按原采购数量扣未开封库存，不足则保留数量并提示按实物校准。
+- `manage_consumable` 的 `list`、`get` 要求 `ledger:read`。写入要求 `ledger:write` 与 `idempotency_key`。库存命令和待核对认领使用 `log_consumable_event`，记账与退款沿用各自命令事务。认领可传 `order_item_id` 或一组不重复的 `order_item_ids`。
+- 每个品目只允许一件在用。开封、用完默认取空间当日，可用 `occurred_on` 补记。每个完整周期按自然日差计算，最短一天，平均值四舍五入到整天。当前开封日加平均天数得到预计用完日。七天提醒包含已超期品目，未开封数量小于等于阈值时提醒补货。归档品目不参与提醒。
 
 ## 5. 测试与 CI 策略
 

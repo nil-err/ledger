@@ -1,3 +1,4 @@
+import { syncConsumableRefundInTx } from "./consumables";
 import { syncAssetRefundInTx } from "./fixed-assets";
 import { AuthError } from "../auth/identity";
 import { assertSpaceWrite } from "../auth/spaces";
@@ -464,6 +465,7 @@ function applyMatchedRefundInTx(
     target.item_id,
   );
 
+  syncConsumableRefundInTx(db, space.id, target.item_id, nowIso);
   syncAssetRefundInTx(db, space.id, target.item_id, nowIso, refundedOn);
 
   const affectedReimbursements = applyOrderItemReimbursementImpactInTx(db, {
