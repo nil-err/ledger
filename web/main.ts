@@ -1,3 +1,4 @@
+import { buildAssets } from "./fixed-assets";
 import { ATTACHMENT_ERRORS } from "./attachments";
 import {
   DICTIONARY_ERRORS,
@@ -101,6 +102,10 @@ const errors = new Map(
     ...REVIEW_ERRORS,
     ...IMPORT_ERRORS,
     ...MONTHLY_ERRORS,
+    invalid_disposed_on: "请填写处置日期，且不能早于购入日期。",
+    asset_sale_category_required: "请先在设置中启用「闲置变现」或「二手出售」收入分类。",
+    asset_already_disposed: "资产已处置，请刷新查看最新记录。",
+    fixed_asset_not_found: "当前空间中未找到该资产。",
   }),
 );
 
@@ -339,6 +344,7 @@ function renderHeaderChrome(view: Me, selected: SettingsSpace | undefined) {
   ];
   const secondaryTabs: ReadonlyArray<readonly [ActiveTab, string]> = [
     ["reimbursements", "报销"],
+    ["assets", "资产"],
     ["settings", "设置"],
   ];
 
@@ -713,6 +719,11 @@ async function reload(message?: string) {
         await renderImports(me, selected);
       } else if (route.tab === "review") {
         await renderReview(me, selected);
+      } else if (route.tab === "assets") {
+        renderHeaderChrome(me, selected);
+        syncReviewBadge(me, selected?.id ?? null);
+        const page = selected ? await buildAssets(selected, { api, inform }) : node("p", "当前账号暂无可用空间。");
+        if (seq === reloadSeq) content.replaceChildren(page);
       } else if (route.tab === "reimbursements") {
         await renderReimbursements(me, selected);
       } else {

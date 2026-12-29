@@ -29,6 +29,7 @@ export const ATTACHMENT_TARGET_TYPES = [
   "order",
   "order_item",
   "reimbursement",
+  "fixed_asset",
 ] as const;
 export type AttachmentTargetType = (typeof ATTACHMENT_TARGET_TYPES)[number];
 
@@ -92,8 +93,10 @@ export const requestAttachmentUploadInputSchema = {
     space_id: { type: "string" },
     target_type: { type: "string", enum: [...ATTACHMENT_TARGET_TYPES] },
     target_id: { type: "string" },
+    fixed_asset_id: { type: "string" },
   },
-  required: ["target_type", "target_id"],
+  required: ["target_type"],
+  anyOf: [{ required: ["target_id"] }, { required: ["fixed_asset_id"], properties: { target_type: { const: "fixed_asset" } } }],
   additionalProperties: false,
 } as const;
 
@@ -107,7 +110,10 @@ export function parseQuotaOverrideBytes(raw: string | undefined): number | null 
 
 export function parseAttachmentTarget(input: Record<string, unknown>): AttachmentTarget {
   const targetType = input.target_type;
-  const targetId = input.target_id;
+  const targetId = input.target_id ?? (targetType === "fixed_asset" ? input.fixed_asset_id : undefined);
+  if (input.fixed_asset_id !== undefined && (targetType !== "fixed_asset" || targetId !== input.fixed_asset_id)) {
+    throw new AuthError(400, "invalid_attachment_target");
+  }
   if (
     typeof targetType !== "string" ||
     !(ATTACHMENT_TARGET_TYPES as readonly string[]).includes(targetType) ||
@@ -230,6 +236,7 @@ export function isMimeCompatibleWithDetected(
 
 function targetColumn(targetType: AttachmentTargetType): string {
   switch (targetType) {
+    case "fixed_asset": return "fixed_asset_id";
     case "payment": return "payment_id";
     case "order": return "order_id";
     case "order_item": return "order_item_id";
@@ -239,6 +246,11 @@ function targetColumn(targetType: AttachmentTargetType): string {
 
 function resolveTargetLabel(db: LedgerDb, spaceId: string, target: AttachmentTarget): string | null {
   switch (target.targetType) {
+    case "fixed_asset": {
+      const asset = db.get<{ name: string }>("SELECT name FROM fixed_assets WHERE space_id = ? AND id = ?",
+        spaceId, target.targetId);
+      return asset ? "资产 · " + asset.name : null;
+    }
     case "payment": {
       const row = db.get<{ paid_on: string; amount_cents: number; currency: string }>(
         `SELECT p.paid_on, p.amount_cents, p.currency FROM payments p
@@ -288,11 +300,13 @@ function resolveTargetLabel(db: LedgerDb, spaceId: string, target: AttachmentTar
 }
 
 function targetFromTicketRow(row: {
+  fixed_asset_id: string | null;
   payment_id: string | null;
   order_id: string | null;
   order_item_id: string | null;
   reimbursement_id: string | null;
 }): AttachmentTarget {
+  if (row.fixed_asset_id) return { targetType: "fixed_asset", targetId: row.fixed_asset_id };
   if (row.payment_id) return { targetType: "payment", targetId: row.payment_id };
   if (row.order_id) return { targetType: "order", targetId: row.order_id };
   if (row.order_item_id) return { targetType: "order_item", targetId: row.order_item_id };
@@ -341,17 +355,18 @@ export function createUploadTicket(
     const resolved = resolveTargetLabel(ctx.db, space.id, target);
     if (!resolved) throw new AuthError(404, "attachment_target_not_found");
 
+    const tickets = target.targetType === "fixed_asset" ? "fixed_asset_upload_tickets" : "upload_tickets";
     // Prune a small batch of expired unused tickets opportunistically.
     ctx.db.run(
-      `DELETE FROM upload_tickets WHERE id IN (
-         SELECT id FROM upload_tickets WHERE used_at IS NULL AND expires_at <= ? LIMIT 32
+      `DELETE FROM ${tickets} WHERE id IN (
+         SELECT id FROM ${tickets} WHERE used_at IS NULL AND expires_at <= ? LIMIT 32
        )`,
       nowIso,
     );
 
     const col = targetColumn(target.targetType);
     ctx.db.run(
-      `INSERT INTO upload_tickets (id, token_hash, space_id, user_id, ${col}, expires_at, created_at)
+      `INSERT INTO ${tickets} (id, token_hash, space_id, user_id, ${col}, expires_at, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       ticketId,
       tokenHash,
@@ -379,6 +394,7 @@ interface TicketRow {
   id: string;
   space_id: string;
   user_id: string;
+  fixed_asset_id: string | null;
   payment_id: string | null;
   order_id: string | null;
   order_item_id: string | null;
@@ -397,8 +413,11 @@ function loadValidTicket(
     throw new AuthError(400, "invalid_upload_ticket");
   }
   const row = db.get<TicketRow>(
-    `SELECT id, space_id, user_id, payment_id, order_id, order_item_id, reimbursement_id, expires_at, used_at
-     FROM upload_tickets WHERE token_hash = ?`,
+    `SELECT id, space_id, user_id, payment_id, order_id, order_item_id, reimbursement_id, expires_at, used_at, NULL AS fixed_asset_id
+     FROM upload_tickets WHERE token_hash = ?
+     UNION ALL SELECT id, space_id, user_id, NULL, NULL, NULL, NULL, expires_at, used_at, fixed_asset_id
+     FROM fixed_asset_upload_tickets WHERE token_hash = ?`,
+    hashTokenSync(rawTicket),
     hashTokenSync(rawTicket),
   );
   if (!row) throw new AuthError(404, "upload_ticket_not_found");
@@ -496,7 +515,7 @@ export function uploadAttachment(
 
       if (ticketId !== null) {
         const consumed = ctx.db.run(
-          `UPDATE upload_tickets SET used_at = ?
+          `UPDATE ${target.targetType === "fixed_asset" ? "fixed_asset_upload_tickets" : "upload_tickets"} SET used_at = ?
            WHERE id = ? AND user_id = ? AND space_id = ? AND used_at IS NULL AND expires_at > ?`,
           nowIso,
           ticketId,
@@ -531,7 +550,7 @@ export function uploadAttachment(
         nowIso,
       );
       ctx.db.run(
-        `INSERT INTO file_links (id, space_id, file_id, ${col}, created_at)
+        `INSERT INTO ${target.targetType === "fixed_asset" ? "fixed_asset_file_links" : "file_links"} (id, space_id, file_id, ${col}, created_at)
          VALUES (?, ?, ?, ?, ?)`,
         linkId,
         spaceId,
@@ -618,7 +637,7 @@ export function listAttachments(
   }>(
     `SELECT f.id, f.space_id, f.filename, f.mime_type, f.size_bytes, f.sha256, f.uploaded_by_user_id, f.created_at
      FROM files f
-     JOIN file_links fl ON fl.space_id = f.space_id AND fl.file_id = f.id
+     JOIN ${target.targetType === "fixed_asset" ? "fixed_asset_file_links" : "file_links"} fl ON fl.space_id = f.space_id AND fl.file_id = f.id
      WHERE f.space_id = ? AND fl.${col} = ?
      ORDER BY f.created_at DESC, f.id DESC`,
     space.id,

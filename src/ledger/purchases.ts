@@ -1,3 +1,4 @@
+import { registerAssetInTx } from "./fixed-assets";
 import { AuthError } from "../auth/identity";
 import { assertSpaceWrite } from "../auth/spaces";
 import { formatDateInTimeZone, isValidCalendarDate, normalizeUtcTimestamp } from "../platform/clock";
@@ -34,6 +35,7 @@ const PURCHASE_ITEM_KEYS = [
   "category_id",
   "beneficiary_id",
   "accounting_type",
+  "create_fixed_asset",
   "quantity",
   "gross_order_cents",
   "is_estimated",
@@ -59,6 +61,7 @@ export const purchaseInputSchema = {
     merchant_name: { type: "string" },
     title: { type: "string" },
     category_id: { type: "string" },
+    create_fixed_asset: { type: "boolean" },
     accounting_type: { type: "string", enum: [...ACCOUNTING_TYPES] },
     order_currency: { type: "string" },
     payment_currency: { type: "string" },
@@ -170,9 +173,9 @@ function readAmount(value: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): big
   return BigInt(value);
 }
 
-function readOptionalBoolean(value: unknown, defaultValue: boolean): boolean {
+function readOptionalBoolean(value: unknown, defaultValue: boolean, error = "invalid_is_estimated"): boolean {
   if (value === undefined) return defaultValue;
-  if (typeof value !== "boolean") throw new AuthError(400, "invalid_is_estimated");
+  if (typeof value !== "boolean") throw new AuthError(400, error);
   return value;
 }
 
@@ -236,6 +239,7 @@ function planOrderInput(
   const note = readOptionalText(input.note, "note", 500);
   const paidOn = readDate(input.paid_on);
   const orderedOn = readDate(input.ordered_on);
+  const createAsset = readOptionalBoolean(input.create_fixed_asset, true, "invalid_create_fixed_asset");
   const defaultEstimated = readOptionalBoolean(input.is_estimated, false);
 
   const defaultPaymentCurrency = existingPayment ? existingPayment.currency : space.base_currency;
@@ -271,6 +275,7 @@ function planOrderInput(
       title: readOptionalText(item.title, "title", 200) ?? title,
       category_id: readText(item.category_id ?? category, "category_id"),
       accounting_type: readAccountingType(item.accounting_type ?? type),
+      createAsset: readOptionalBoolean(item.create_fixed_asset, createAsset, "invalid_create_fixed_asset"),
       quantity: Number(readAmount(item.quantity ?? 1, 1, 1_000_000)),
       gross: readAmount(item.gross_order_cents),
       is_estimated: readOptionalBoolean(item.is_estimated, defaultEstimated),
@@ -292,6 +297,7 @@ function planOrderInput(
       title,
       category_id: readText(category, "category_id"),
       accounting_type: type,
+      createAsset,
       quantity: 1,
       gross: subtotal,
       is_estimated: defaultEstimated,
@@ -388,6 +394,7 @@ function planOrderInput(
         category_id: item.category_id,
         beneficiary_id: item.beneficiary_id,
         accounting_type: item.accounting_type,
+        createAsset: item.createAsset,
         quantity: item.quantity,
         gross: item.gross,
         allocatedDiscount: discounts[index]!,
@@ -447,6 +454,7 @@ function planOrderInput(
       category_id: item.category_id,
       beneficiary_id: item.beneficiary_id,
       accounting_type: item.accounting_type,
+      createAsset: item.createAsset,
       quantity: item.quantity,
       gross: item.gross,
       allocatedDiscount: discounts[index]!,
@@ -915,6 +923,9 @@ export function recordPurchase(ctx: ActorContext, input: Record<string, unknown>
               nowIso,
               src.beneficiary_id,
             );
+            if (src.createAsset && item.accounting_type === "asset_purchase") {
+              registerAssetInTx(db, liveSpace.id, item.id, nowIso);
+            }
           }
 
           assertPaymentFundingConservedInTx(db, liveSpace.id, paymentId);
@@ -1141,6 +1152,9 @@ export function recordPurchase(ctx: ActorContext, input: Record<string, unknown>
             nowIso,
             src.beneficiary_id,
           );
+          if (src.createAsset && item.accounting_type === "asset_purchase") {
+            registerAssetInTx(db, liveSpace.id, item.id, nowIso);
+          }
         }
 
         for (const existingOrder of existingOrders) {

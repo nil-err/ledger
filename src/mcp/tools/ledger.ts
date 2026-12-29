@@ -31,6 +31,7 @@ import {
   spendingSummaryInputSchema,
 } from "../../ledger/queries";
 import { recordRefund, refundInputSchema } from "../../ledger/refunds";
+import { manageFixedAsset, fixedAssetSchema } from "../../ledger/fixed-assets";
 import { manageReimbursement, manageReimbursementInputSchema } from "../../ledger/reimbursements";
 import { executeReviewQueueCommand, resolveReviewItemInputSchema } from "../../ledger/review-queue";
 import { listTransfers, recordTransfer, TRANSFER_TYPES } from "../../ledger/transfers";
@@ -443,7 +444,7 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
     description:
       "Record a Payment, Order and Order Items. Matching external_payment_no in the same Space and Payment Channel reuses the Payment and reallocates unfrozen Order Items. " +
       "Without items, supply category_id and either subtotal_cents or amount_cents to generate one Order Item. " +
-      "Each items object requires gross_order_cents (whole line total) and may include title, category_id, beneficiary_id, accounting_type, quantity, is_estimated and note. " +
+      "Each items object requires gross_order_cents (whole line total) and may include title, category_id, beneficiary_id, accounting_type, create_fixed_asset (defaults true for asset_purchase), quantity, is_estimated and note. " +
       "A single funding_account_id generates a Payment Leg. Explicit payment_legs objects require leg_type and amount_cents and accept base_amount_cents and label. " +
       "Funding Account legs require funding_account_id. Other leg types are channel_promo, bank_promo, prepaid_benefit and third_party_covered. " +
       "Each Order Item needs a Category. When supplied, subtotal_cents must equal the sum of item gross amounts. " +
@@ -531,10 +532,21 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
     execute: (args, ctx) => manageReimbursement(toActorContext(ctx), args),
   });
   registry.register({
+    name: "manage_fixed_asset",
+    title: "Manage Fixed Assets",
+    description: "List or get Fixed Assets. Create with name, purchased_on and original_cost_cents (null for unknown). " +
+      "Update metadata or active/idle status. Dispose with sold/scrapped/returned and disposed_on. " +
+      "For a sale, record_income with destination_account_id posts disposal_proceeds_cents as asset_sale_proceeds.",
+    requiredScope: (args) => args.action === "list" || args.action === "get" ? "ledger:read" : "ledger:write",
+    inputSchema: fixedAssetSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    execute: (args, ctx) => manageFixedAsset(toActorContext(ctx), args),
+  });
+  registry.register({
     name: "request_attachment_upload",
     title: "Request Attachment Upload",
     description:
-      "Issue a short-lived single-use Web upload link (/upload?ticket=...) for attaching a receipt or invoice to a Payment, Order, Order Item, or Reimbursement in an active Space (action='create_ticket', default), or list active Attachments linked to that target (action='list'). Binary payloads never traverse MCP, and tickets are never cached in idempotency records.",
+      "Issue a short-lived single-use Web upload link (/upload?ticket=...) for attaching a receipt or invoice to a Payment, Order, Order Item, Fixed Asset, or Reimbursement in an active Space (action='create_ticket', default), or list active Attachments linked to that target (action='list'). Binary payloads never traverse MCP, and tickets are never cached in idempotency records.",
     requiredScope: (args) => (args.action === "list" ? "ledger:read" : "ledger:write"),
     inputSchema: requestAttachmentUploadInputSchema,
     annotations: {
@@ -544,7 +556,7 @@ export function registerLedgerTools(registry: McpToolRegistry): void {
       openWorldHint: false,
     },
     execute(args, ctx) {
-      assertNoExtraKeys(args, ["action", "space_id", "target_type", "target_id"]);
+      assertNoExtraKeys(args, ["action", "space_id", "target_type", "target_id", "fixed_asset_id"]);
       const action = args.action ?? "create_ticket";
       if (action === "list") {
         return { ...listAttachments(toActorContext(ctx), args) };

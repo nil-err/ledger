@@ -1,3 +1,5 @@
+import { join } from "node:path";
+import { verifyBackup } from "../selfhost/verify";
 import { writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
@@ -26,8 +28,9 @@ const HTML_BYTES = new TextEncoder().encode("<!doctype html><script>alert(1)</sc
 
 type Session = { cookie: string; csrf: string; userId: string; spaceId: string };
 
-async function setup(envOverrides: Record<string, string> = {}) {
+async function setup(envOverrides: Record<string, string> = {}, fileBacked = false) {
   const seam = await createTestSeam({
+    fileBacked,
     initialTime: "2026-06-15T17:00:00.000Z",
     envOverrides: {
       PUBLIC_ORIGIN: ORIGIN,
@@ -371,4 +374,59 @@ describe("Single-step filesystem Attachments (FileObjectStore + direct upload + 
     expect(app.objects.listDigests()).toEqual([file.sha256]);
     expect(MAX_ATTACHMENT_SIZE_BYTES).toBe(20 * 1024 * 1024);
   });
+});
+
+it("isolates Fixed Asset tools and uses shared storage for direct uploads and single-use tickets", async () => {
+  const app = await setup({}, true);
+  const pat = await app.createPat(app.owner);
+  const reader = await app.createPat(app.owner, ["ledger:read"]);
+  const create = { action: "create", name: "示例设备", original_cost_cents: null, purchased_on: "2026-06-01" };
+  const denied = await app.fetch("/mcp", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + reader, Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "manage_fixed_asset", arguments: create } }),
+  });
+  expect(denied.status).toBe(403);
+  const created = await app.mcpCall<{ asset: { id: string } }>(pat, "manage_fixed_asset", create);
+  const fixed_asset_id = created.result.structuredContent.asset.id;
+  const get = { action: "get", fixed_asset_id };
+  expect((await app.mcpCall(reader, "manage_fixed_asset", get)).result.structuredContent)
+    .toMatchObject({ asset: { name: create.name, daily_cost_cents: null } });
+  expect((await app.mcpCall(reader, "manage_fixed_asset", { ...get, space_id: "other" })).result.isError).toBe(true);
+  const other = await app.send("POST", "/api/spaces", { name: "示例家庭" }, app.owner);
+  const { id: space_id } = await other.json<{ id: string }>();
+  expect(space_id).toBeTruthy();
+  const target = { target_type: "fixed_asset", fixed_asset_id };
+  expect((await app.mcpCall(reader, "manage_fixed_asset", { ...get, space_id })).result.isError).toBe(true);
+  expect((await app.mcpCall(pat, "request_attachment_upload", { ...target, space_id })).result.isError).toBe(true);
+  const issued = await app.mcpCall<{ upload_url: string }>(pat, "request_attachment_upload", target);
+  const ticket = new URL(issued.result.structuredContent.upload_url).searchParams.get("ticket")!;
+  const inspected = await app.send("POST", "/api/web/files/inspect-ticket", { ticket }, app.owner);
+  expect(await inspected.json()).toMatchObject({ target_type: "fixed_asset", target_id: fixed_asset_id });
+
+  async function upload(byTicket: boolean) {
+    const form = new FormData();
+    for (const [k, v] of Object.entries(byTicket ? { ticket } : target)) form.set(k, v);
+    form.set("file", new File([PDF_BYTES], "示例保修.pdf", { type: "application/pdf" }));
+    return app.send("POST", "/api/web/files" + (byTicket ? "/upload-by-ticket" : ""), form, app.owner);
+  }
+  expect((await upload(false)).status).toBe(201);
+  expect((await upload(true)).status).toBe(201);
+  expect((await upload(true)).status).toBe(409);
+  const listed = await app.mcpCall<{ attachments: { id: string }[] }>(reader,
+    "request_attachment_upload", { ...target, action: "list" });
+  const files = listed.result.structuredContent.attachments;
+  expect(files).toHaveLength(2);
+  const verify = () => verifyBackup(join(app.dataDir, "ledger.sqlite"));
+  expect(verify).not.toThrow();
+  const path = app.objects.pathFor(app.objects.listDigests()[0]!);
+  writeFileSync(path, new Uint8Array(PDF_BYTES.length));
+  expect(verify).toThrow(/digest/);
+  writeFileSync(path, PDF_BYTES);
+  for (const file of files) {
+    expect(app.objects.listDigests()).toHaveLength(1);
+    expect((await app.send("DELETE", "/api/web/files/" + file.id, undefined, app.owner)).status).toBe(200);
+  }
+  expect(app.objects.listDigests()).toHaveLength(0);
 });

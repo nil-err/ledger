@@ -55,7 +55,7 @@ it("keeps every registered MCP inputSchema below 1800 UTF-8 bytes", async () => 
       tools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
     };
   }>();
-  expect(tools).toHaveLength(13);
+  expect(tools).toHaveLength(14);
   expect(tools.map(({ name }) => name)).toEqual(expect.arrayContaining([
     "list_spaces",
     "set_default_space",
@@ -67,6 +67,7 @@ it("keeps every registered MCP inputSchema below 1800 UTF-8 bytes", async () => 
     "query_ledger",
     "get_spending_summary",
     "manage_reimbursement",
+    "manage_fixed_asset",
     "request_attachment_upload",
     "resolve_review_item",
     "manage_import_batch",

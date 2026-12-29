@@ -126,7 +126,7 @@ const TOOL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   payout_exceeds_claimed: "Cumulative payout exceeds the Reimbursement Item's claimed_base_cents.",
   return_exceeds_over_reimbursed: "Cash return amount exceeds the Order Item's over-reimbursed balance.",
   reimbursement_write_conflict: "Reimbursement or related record state changed concurrently during write.",
-  invalid_attachment_target: "target_type must be payment, order, order_item, or reimbursement with a valid target_id.",
+  invalid_attachment_target: "target_type must be payment, order, order_item, fixed_asset, or reimbursement with a valid target_id.",
   attachment_target_not_found: "Target Payment, Order, Order Item, or Reimbursement was not found in the Space.",
   invalid_upload_ticket: "Upload ticket format is invalid.",
   upload_ticket_not_found: "Upload ticket was not found.",

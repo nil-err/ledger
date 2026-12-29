@@ -1,3 +1,4 @@
+import { assetChoice } from "./fixed-assets";
 import {
   activeAccountOptions,
   beneficiaryOptions,
@@ -563,11 +564,13 @@ export async function buildReviewPage(params: {
       const saveBtn = node("button", "保存并确认", "primary");
       saveBtn.type = "submit";
 
+      const asset = assetChoice(typeSelect);
       const editForm = node("form", undefined, "review-inline-form");
       editForm.append(
         labeled("标题", titleInput),
         labeled("分类", categorySelect),
         labeled("消费口径", typeSelect),
+        asset.label,
         labeled("备注", noteInput),
         saveBtn,
       );
@@ -581,6 +584,7 @@ export async function buildReviewPage(params: {
             title: titleInput.value.trim(),
             category_id: categorySelect.value,
             accounting_type: typeSelect.value,
+            ...(typeSelect.value === "asset_purchase" ? { create_fixed_asset: asset.checkbox.checked } : {}),
             note: trimmedNote || null,
             expected_payment_version: item.payment_version,
           });
