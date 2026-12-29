@@ -1,5 +1,5 @@
-import { execFileSync } from "node:child_process";
-import { readFileSync, cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { readFileSync, cpSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -209,9 +209,38 @@ it("serves OAuth, MCP, WAL SQLite, filesystem attachments, and /health 503 acros
   const backup = join(backupRoot, "snapshot");
   const drill = () => execFileSync(process.execPath, ["scripts/backup-restore-drill.mjs", root, backup],
     { encoding: "utf8", stdio: "pipe" });
-  expect(drill()).toContain("Corruption detected: object");
+  const drilled = drill();
+  expect(drilled).toContain("Corruption detected: object");
+  expect(JSON.parse(drilled.trim().split("\n").at(-1)!)).toMatchObject({
+    ok: true, integrity_check: "ok", foreign_key_violations: 0, missing: 0, wrong_size: 0, corrupt: 0, orphans: 0,
+    live_sessions_after_revoke: 0,
+  });
+  expect(JSON.parse(drilled.trim().split("\n").at(-1)!).live_sessions_before_revoke).toBeGreaterThanOrEqual(2);
   expect(readFileSync(join(backup, "SHA256SUMS"), "utf8")).toContain(attachment.sha256 + "  objects/" + attachment.sha256);
   expect(() => drill()).toThrow();
+
+  // The offline checker covers every referenced object. Orphans are listed and never deleted.
+  const check = (...extra: string[]) => spawnSync(process.execPath, ["scripts/backup-restore-drill.mjs", "--verify-restored", backup, ...extra],
+    { encoding: "utf8" });
+  expect(check().status).toBe(0);
+  const orphan = join(backup, "objects", "f".repeat(64));
+  writeFileSync(orphan, "synthetic orphan");
+  const orphaned = check();
+  expect(orphaned.status).toBe(0);
+  expect(JSON.parse(orphaned.stdout)).toMatchObject({ orphans: 1, missing: 0 });
+  expect(readFileSync(orphan, "utf8")).toBe("synthetic orphan");
+  rmSync(orphan);
+  const stored = join(backup, "objects", attachment.sha256);
+  renameSync(stored, stored + ".moved");
+  const missing = check();
+  expect(missing.status).toBe(1);
+  expect(JSON.parse(missing.stdout)).toMatchObject({ ok: false, failures: expect.arrayContaining(["missing_objects"]), missing: 1 });
+  renameSync(stored + ".moved", stored);
+  const bytes = readFileSync(stored);
+  writeFileSync(stored, Buffer.alloc(bytes.length));
+  expect(JSON.parse(check().stdout)).toMatchObject({ ok: false, corrupt: 1 });
+  writeFileSync(stored, bytes);
+  expect(check().status).toBe(0);
   verifyBackup(join(backup, "ledger.sqlite"));
   expect(readFileSync(join(root, "objects", attachment.sha256), "utf8")).toBe(pdfBytes);
 

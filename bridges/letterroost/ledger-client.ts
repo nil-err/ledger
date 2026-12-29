@@ -53,8 +53,11 @@ export function ledgerClient({ ledger, token }: Config, signal: () => AbortSigna
         p.source_platform === source_platform && p.source_account_id === source_account_id)?.mapping;
     },
 
-    async stage(event: Envelope, rule: Rule, { original, layer, rows, evidence }: Parsed) {
+    // Resolves to "created" when this call wrote something and "duplicate" when a replay found everything in place.
+    // Evidence-only deliveries are idempotent upserts and always count as created.
+    async stage(event: Envelope, rule: Rule, { original, layer, rows, evidence }: Parsed): Promise<"created" | "duplicate"> {
       const space = rule.target_space_id;
+      let wrote = !original;
       const key = idempotencyKey(event, original?.sha256);
       if (original) {
         const { id, message_id, subject, date } = event.message;
@@ -71,14 +74,17 @@ export function ledgerClient({ ledger, token }: Config, signal: () => AbortSigna
           if (!identifier(batch.id) || batch.space_id !== space || batch.source_file_sha256 !== original.sha256 ||
               batch.filename !== original.filename || batch.source_layer !== layer || batch.source_platform !== rule.source_platform)
             throw Error("Batch receipt mismatch");
-          if (batch.status !== "draft") return;
+          if (batch.status !== "draft") return "duplicate";
           const path = "imports/batches/" + batch.id;
           const query = "?space_id=" + encodeURIComponent(space);
           const manifest = JSON.parse(batch.summary_json);
           if (manifest.expected_chunks !== bodies.length) throw Error("Manifest mismatch");
-          if (!manifest.original_size) await request(path + "/original" + query, original.bytes);
-          else if (manifest.original_size !== original.bytes.length) throw Error("Original size mismatch");
+          if (!manifest.original_size) {
+            await request(path + "/original" + query, original.bytes);
+            wrote = true;
+          } else if (manifest.original_size !== original.bytes.length) throw Error("Original size mismatch");
           if (batch.chunk_count !== bodies.length) {
+            wrote = true;
             for (const [index, body] of bodies.entries()) {
               const ack = await request<{ batch_id: string; chunk_index: number }>(path + "/chunks" + query, body);
               if (ack && (ack.batch_id !== batch.id || ack.chunk_index !== index)) throw Error("Chunk receipt mismatch");
@@ -91,6 +97,7 @@ export function ledgerClient({ ledger, token }: Config, signal: () => AbortSigna
         await request("spaces/" + space + "/monthly/" + month + "/evidence-draft",
           JSON.stringify({ statements: [{ ...statement, reference: key }] }), key);
       }
+      return wrote ? "created" : "duplicate";
     },
   };
 }
