@@ -1,0 +1,183 @@
+/* Generated from W3C DTCG 2025.10 tokens.json (v1.0.0) for Ledger. */
+/* Do not edit by hand. Regenerate via generate-tokens.mjs. */
+
+:root {
+  color-scheme: light;
+
+  /* Colors (Light Mode default) */
+  --ds-bg-canvas: #F6F7F9;
+  --ds-bg-surface: #FFFFFF;
+  --ds-bg-elevated: #FFFFFF;
+  --ds-bg-subtle: #F0F2F5;
+  --ds-bg-scrim: rgba(20, 24, 31, 0.36);
+  --ds-text-primary: #14181F;
+  --ds-text-secondary: #4E5969;
+  --ds-text-tertiary: #606B7C;
+  --ds-text-on-fill: #FFFFFF;
+  --ds-border-subtle: #E5E8EE;
+  --ds-border-strong: #818B9A;
+  --ds-border-focus: #204D88;
+  --ds-success: #146C43;
+  --ds-success-soft: #E9F6EF;
+  --ds-warning: #9A5B0C;
+  --ds-warning-soft: #FEF5E7;
+  --ds-warning-badge-bg: #B45309;
+  --ds-warning-badge-fg: #FFFFFF;
+  --ds-danger: #B42318;
+  --ds-danger-fill: #B42318;
+  --ds-danger-soft: #FDECEC;
+  --ds-info: #1D4ED8;
+  --ds-info-soft: #EBF2FE;
+  --ds-brand: #204D88;
+  --ds-brand-fill: #204D88;
+  --ds-brand-hover: #173A69;
+  --ds-brand-soft: #E8EFF8;
+  --ds-domain-refund: #0E7490;
+  --ds-domain-refund-soft: #E6F6FA;
+  --ds-domain-asset: #204D88;
+  --ds-domain-asset-soft: #E8EFF8;
+  --ds-domain-expense: #14181F;
+
+  /* Corner Radius */
+  --ds-radius-xs: 6px;
+  --ds-radius-sm: 8px;
+  --ds-radius-md: 10px;
+  --ds-radius-lg: 12px;
+  --ds-radius-xl: 14px;
+  --ds-radius-pill: 9999px;
+
+  /* Spacing Scale (4px baseline) */
+  --ds-space-1: 4px;
+  --ds-space-2: 8px;
+  --ds-space-3: 12px;
+  --ds-space-4: 16px;
+  --ds-space-5: 20px;
+  --ds-space-6: 24px;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --ds-bg-canvas: #14161A;
+    --ds-bg-surface: #1C1F25;
+    --ds-bg-elevated: #242830;
+    --ds-bg-subtle: #20242B;
+    --ds-bg-scrim: rgba(0, 0, 0, 0.58);
+    --ds-text-primary: #EDF0F5;
+    --ds-text-secondary: #9CA5B4;
+    --ds-text-tertiary: #8B95A6;
+    --ds-text-on-fill: #FFFFFF;
+    --ds-border-subtle: #2B303A;
+    --ds-border-strong: #6B7483;
+    --ds-border-focus: #74A8F0;
+    --ds-success: #5FD19A;
+    --ds-success-soft: #172E24;
+    --ds-warning: #F0B45A;
+    --ds-warning-soft: #302514;
+    --ds-warning-badge-bg: #F0B45A;
+    --ds-warning-badge-fg: #14161A;
+    --ds-danger: #F5867F;
+    --ds-danger-fill: #C9362C;
+    --ds-danger-soft: #341C1D;
+    --ds-info: #6EA8FE;
+    --ds-info-soft: #1B2942;
+    --ds-brand: #74A8F0;
+    --ds-brand-fill: #295E9E;
+    --ds-brand-hover: #326EB5;
+    --ds-brand-soft: #1A2A40;
+    --ds-domain-refund: #56CFE1;
+    --ds-domain-refund-soft: #142C34;
+    --ds-domain-asset: #74A8F0;
+    --ds-domain-asset-soft: #1A2A40;
+    --ds-domain-expense: #EDF0F5;
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ds-bg-canvas: #14161A;
+  --ds-bg-surface: #1C1F25;
+  --ds-bg-elevated: #242830;
+  --ds-bg-subtle: #20242B;
+  --ds-bg-scrim: rgba(0, 0, 0, 0.58);
+  --ds-text-primary: #EDF0F5;
+  --ds-text-secondary: #9CA5B4;
+  --ds-text-tertiary: #8B95A6;
+  --ds-text-on-fill: #FFFFFF;
+  --ds-border-subtle: #2B303A;
+  --ds-border-strong: #6B7483;
+  --ds-border-focus: #74A8F0;
+  --ds-success: #5FD19A;
+  --ds-success-soft: #172E24;
+  --ds-warning: #F0B45A;
+  --ds-warning-soft: #302514;
+  --ds-warning-badge-bg: #F0B45A;
+  --ds-warning-badge-fg: #14161A;
+  --ds-danger: #F5867F;
+  --ds-danger-fill: #C9362C;
+  --ds-danger-soft: #341C1D;
+  --ds-info: #6EA8FE;
+  --ds-info-soft: #1B2942;
+  --ds-brand: #74A8F0;
+  --ds-brand-fill: #295E9E;
+  --ds-brand-hover: #326EB5;
+  --ds-brand-soft: #1A2A40;
+  --ds-domain-refund: #56CFE1;
+  --ds-domain-refund-soft: #142C34;
+  --ds-domain-asset: #74A8F0;
+  --ds-domain-asset-soft: #1A2A40;
+  --ds-domain-expense: #EDF0F5;
+}
+
+@supports (color: light-dark(white, black)) {
+  :root:not([data-theme="light"]):not([data-theme="dark"]) {
+    color-scheme: light dark;
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+  }
+  :root,
+  :root:not([data-theme="light"]),
+  :root[data-theme="light"],
+  :root[data-theme="dark"] {
+    --ds-bg-canvas: light-dark(#F6F7F9, #14161A);
+    --ds-bg-surface: light-dark(#FFFFFF, #1C1F25);
+    --ds-bg-elevated: light-dark(#FFFFFF, #242830);
+    --ds-bg-subtle: light-dark(#F0F2F5, #20242B);
+    --ds-bg-scrim: light-dark(rgba(20, 24, 31, 0.36), rgba(0, 0, 0, 0.58));
+    --ds-text-primary: light-dark(#14181F, #EDF0F5);
+    --ds-text-secondary: light-dark(#4E5969, #9CA5B4);
+    --ds-text-tertiary: light-dark(#606B7C, #8B95A6);
+    --ds-text-on-fill: light-dark(#FFFFFF, #FFFFFF);
+    --ds-border-subtle: light-dark(#E5E8EE, #2B303A);
+    --ds-border-strong: light-dark(#818B9A, #6B7483);
+    --ds-border-focus: light-dark(#204D88, #74A8F0);
+    --ds-success: light-dark(#146C43, #5FD19A);
+    --ds-success-soft: light-dark(#E9F6EF, #172E24);
+    --ds-warning: light-dark(#9A5B0C, #F0B45A);
+    --ds-warning-soft: light-dark(#FEF5E7, #302514);
+    --ds-warning-badge-bg: light-dark(#B45309, #F0B45A);
+    --ds-warning-badge-fg: light-dark(#FFFFFF, #14161A);
+    --ds-danger: light-dark(#B42318, #F5867F);
+    --ds-danger-fill: light-dark(#B42318, #C9362C);
+    --ds-danger-soft: light-dark(#FDECEC, #341C1D);
+    --ds-info: light-dark(#1D4ED8, #6EA8FE);
+    --ds-info-soft: light-dark(#EBF2FE, #1B2942);
+    --ds-brand: light-dark(#204D88, #74A8F0);
+    --ds-brand-fill: light-dark(#204D88, #295E9E);
+    --ds-brand-hover: light-dark(#173A69, #326EB5);
+    --ds-brand-soft: light-dark(#E8EFF8, #1A2A40);
+    --ds-domain-refund: light-dark(#0E7490, #56CFE1);
+    --ds-domain-refund-soft: light-dark(#E6F6FA, #142C34);
+    --ds-domain-asset: light-dark(#204D88, #74A8F0);
+    --ds-domain-asset-soft: light-dark(#E8EFF8, #1A2A40);
+    --ds-domain-expense: light-dark(#14181F, #EDF0F5);
+  }
+}
