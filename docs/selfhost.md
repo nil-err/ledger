@@ -13,7 +13,7 @@ export LEDGER_IMAGE="ledger:$(git rev-parse --short=12 HEAD)"
 docker buildx build --load -t "$LEDGER_IMAGE" .
 ```
 
-默认按宿主机原生架构构建（`amd64` / `arm64` 均可直接构建与运行；仅跨架构构建时按需传入 `--platform`）。多阶段 `Dockerfile` 在构建阶段编译静态前端与 `dist/server/main.mjs`，运行镜像仅含 Node 24、静态资产、单文件服务端与 `migrations/` 下的 SQL 迁移，并内置每 30 秒检查 `/health` 的 `HEALTHCHECK`。
+默认按宿主机原生架构构建（`amd64` / `arm64` 均可直接构建与运行；仅跨架构构建时按需传入 `--platform`）。多阶段 `Dockerfile` 在构建阶段编译静态前端与 `dist/server/main.mjs`，运行镜像仅含 Node 24、静态资产、单文件服务端、恢复演练脚本与 `migrations/` 下的 SQL 迁移，并内置每 30 秒检查 `/health` 的 `HEALTHCHECK`。
 
 ## 首启与 HTTPS 反代
 
@@ -54,19 +54,17 @@ Ledger 在打开 SQLite 时固定启用：
 - `PRAGMA foreign_keys = ON;`
 - `PRAGMA temp_store = MEMORY;`
 
-可在服务运行时执行一致性在线热备份（不要直接 `cp` 正在写入的 `.sqlite` 单文件）：
+本地先执行 `pnpm build:selfhost`，运行镜像内可直接使用随附的脚本。将备份父目录挂载为可写私有目录，预留两份数据的磁盘空间。目标目录必须尚不存在。
 
 ```sh
-set -eu
-umask 077
-mkdir -m 700 -p "${BACKUP_DIR:?}"
-sqlite3 "${LEDGER_DATA_DIR:?}/ledger.sqlite" ".backup '$BACKUP_DIR/ledger.sqlite'"
-cp -a "$LEDGER_DATA_DIR/objects" "$BACKUP_DIR/objects"
-(cd "$BACKUP_DIR" && sha256sum ledger.sqlite > SHA256SUMS)
-docker run --rm --network none --read-only \
-  --mount "type=bind,src=$BACKUP_DIR,dst=/data,readonly" \
-  "${LEDGER_IMAGE:?}" node dist/server/main.mjs --verify
+node scripts/backup-restore-drill.mjs "${LEDGER_DATA_DIR:?}" "${BACKUP_DIR:?}"
+# 容器内示例，需另挂载 /backup
+# node scripts/backup-restore-drill.mjs /data /backup/snapshot
 ```
+
+脚本使用 Node SQLite 在线备份 API 获取一致快照，复制对象（跳过写入中的 `.tmp`），再恢复到备份目录下的独立临时目录，逐文件比对 SHA-256。它调用 `node dist/server/main.mjs --verify` 只读验证恢复副本，随后仅在临时副本中修改一个活跃对象的字节（无活跃对象时损坏数据库），要求校验失败。临时副本在退出时清理，全部通过才写入 `SHA256SUMS`。若复制期间有附件删除或空间解散导致对象缺失，演练会失败，请在低峰期换新目录重试。不要使用没有清单的失败副本。
+
+完整备份含登录凭据和原件，须限制访问，并另行保管配套密钥。设置页的空间导出只含业务数据和文件元数据，不能用于恢复整个实例。
 
 ## 停机冷备份与升级恢复
 

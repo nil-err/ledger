@@ -73,6 +73,7 @@ interface DayGrantsResponse {
 
 export interface SettingsUiDeps {
   api: LedgerApi;
+  download(path: string): Promise<Blob>;
   inform(text: string, isError?: boolean): void;
   reload(message?: string): Promise<void>;
   onSelectSpace(spaceId: string): Promise<void>;
@@ -156,6 +157,88 @@ function formBlock(
     void runButton(submit, inform, () => run(body));
   });
   return element;
+}
+
+function exportPanel(base: string, deps: SettingsUiDeps) {
+  const panel = section("数据导出");
+  const actions = node("div", undefined, "toolbar");
+  const status = node("p", "", "muted");
+  status.setAttribute("role", "status");
+  const show = (message: string) => { status.textContent = message; };
+  for (const [format, label] of [["json", "导出完整 JSON"], ["zip", "导出分表 CSV 压缩包"]] as const) {
+    actions.append(actionBtn(label, show, async () => {
+      show("正在生成导出文件…");
+      const blob = await deps.download(base + "/export/" + format);
+      const link = node("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = "ledger." + format;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+      show("已发起下载，请在浏览器下载列表中查看 " + link.download + "。");
+    }));
+  }
+  panel.append(node("p", "包含当前空间全部账务数据。附件和账单原件仅导出元数据，请妥善保管下载文件。", "muted"), actions, status);
+  return panel;
+}
+
+const deletionLabels = {
+  payments: "支付", orders: "订单", order_items: "消费明细", incomes: "收入", refunds: "退款",
+  transfers: "转账", reimbursements: "报销单", files: "附件", import_batches: "导入批次",
+  personal_access_tokens: "专属令牌", invite_codes: "邀请码", space_members: "成员关系",
+};
+
+function dissolvePanel(base: string, personalId: string, deps: SettingsUiDeps) {
+  const panel = section("危险区");
+  const path = base + "/dissolve";
+  const open = actionBtn("解散家庭空间", deps.inform, async () => {
+    const { name, counts } = await deps.api<{ name: string; counts: Record<string, number> }>(path);
+    if (!panel.isConnected) return;
+    const dialog = node("dialog", undefined, "modal-dialog");
+    dialog.setAttribute("aria-label", "确认解散家庭空间");
+    const content = node("div", undefined, "modal-form");
+    const summary = node("div", undefined, "modal-grid");
+    for (const [key, label] of Object.entries(deletionLabels)) {
+      summary.append(node("span", label + " · " + counts[key]));
+    }
+    const input = textInput("confirm_name");
+    input.autocomplete = "off";
+    const error = node("p", "", "tone-loss");
+    error.setAttribute("role", "alert");
+    const actions = node("div", undefined, "modal-actions");
+    const cancel = node("button", "取消");
+    cancel.onclick = () => dialog.close();
+    const submit = node("button", "确认永久解散", "danger");
+    submit.disabled = true;
+    input.oninput = () => { submit.disabled = input.value !== name; };
+    dialog.oncancel = event => { if (input.disabled) event.preventDefault(); };
+    dialog.onclose = () => dialog.remove();
+    submit.onclick = async () => {
+      if (input.value !== name) return;
+      input.disabled = cancel.disabled = submit.disabled = true;
+      try {
+        await deps.api(path, "POST", { confirm_name: input.value });
+      } catch (cause) {
+        error.textContent = cause instanceof Error ? cause.message : "解散失败，请稍后重试。";
+        input.disabled = cancel.disabled = submit.disabled = false;
+        return;
+      }
+      dialog.close();
+      try {
+        await deps.onSelectSpace(personalId);
+        deps.inform("家庭空间已解散，已切回个人空间。");
+      } catch {
+        deps.inform("家庭空间已解散，请刷新页面更新空间列表。", true);
+      }
+    };
+    actions.append(cancel, submit);
+    content.append(node("h2", "确认解散家庭空间"), node("p", "以下数据将永久删除，所有成员将失去访问权限。"),
+      summary, field("请输入完整空间名称「" + name + "」", input), error, actions);
+    dialog.append(content);
+    panel.append(dialog);
+    dialog.showModal();
+  }, "danger");
+  panel.append(node("p", "解散后，家庭空间内的账目、附件和导入原件将永久删除。此操作无法撤销。", "muted"), open);
+  return panel;
 }
 
 function spaceSettingsForm(space: SettingsSpace | undefined, deps: SettingsUiDeps) {
@@ -945,6 +1028,7 @@ export async function buildSettingsPage(params: {
           householdTools.append(createDet, joinDet);
           spacePanel.append(householdTools);
           panels.push(spacePanel);
+          if (selectedSpace.role === "owner") panels.push(exportPanel(base, deps));
         }
 
         if (selectedSpace && accountData) {
@@ -952,6 +1036,10 @@ export async function buildSettingsPage(params: {
         }
         if (selectedSpace && accountData && transferData) {
           panels.push(transfersPanel(selectedSpace, accountData.accounts, transferData.transfers, dictDeps));
+        }
+        const personal = spaces.find(space => space.kind === "personal");
+        if (selectedSpace?.kind === "household" && selectedSpace.role === "owner" && personal) {
+          panels.push(dissolvePanel(base, personal.id, deps));
         }
         body.replaceChildren(...panels);
       } else if (activeSection === "categories") {
