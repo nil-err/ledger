@@ -54,6 +54,15 @@ jobs:
       - name: Preflight install check
         run: node scripts/check-install.mjs
 
+      - name: Design tokens drift check
+        run: pnpm tokens:check
+
+      - name: Design tokens WCAG 2.2 contrast gate
+        run: pnpm tokens:wcag
+
+      - name: Design tokens unit tests
+        run: pnpm test:tokens
+
       - name: Typecheck
         run: pnpm typecheck
 

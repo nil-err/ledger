@@ -20,7 +20,11 @@
     "test:selfhost": "vitest run --config selfhost/vitest.config.ts",
     "test:imports": "vitest run --config statements/vitest.config.ts",
     "test:install": "node --test tests/check-install.test.mjs",
-    "test": "pnpm build && pnpm test:unit && pnpm test:selfhost && pnpm test:imports && pnpm test:install",
+    "test:tokens": "node --test design-tokens/scripts/design-tokens.test.mjs",
+    "tokens:generate": "node design-tokens/scripts/generate-tokens.mjs --product ledger --out design-tokens/generated",
+    "tokens:check": "node design-tokens/scripts/generate-tokens.mjs --product ledger --out design-tokens/generated --check",
+    "tokens:wcag": "node design-tokens/scripts/check-wcag.mjs --tokens design-tokens/tokens.json --product all",
+    "test": "pnpm build && pnpm test:unit && pnpm test:selfhost && pnpm test:imports && pnpm test:install && pnpm test:tokens && pnpm tokens:check && pnpm tokens:wcag",
     "check": "pnpm typecheck && pnpm test"
   },
   "dependencies": {
