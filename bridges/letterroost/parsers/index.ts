@@ -1,5 +1,5 @@
 import { preview, type Mapping as Bank } from "../../../statements/bank/statement";
-import { mapping, prepare } from "../../../statements/statement";
+import { mapping, prepareFile } from "../../../statements/statement";
 import type { Rule } from "../config";
 import type { Attachment, Envelope, Message } from "../letterroost-client";
 
@@ -41,7 +41,7 @@ function cents(text: string, signed = false) {
 
 function balances({ rule, message, envelope }: Input) {
   const patterns = rule.patterns!;
-  const body = message?.text_body ?? envelope.message.text_body ?? "";
+  const body = (message ? message.text_body : envelope.message.text_body) ?? "";
   const month = capture(patterns.month, body);
   if (!/^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(month)) throw Error("Invalid statement month");
   return { month, opening_cents: cents(capture(patterns.opening, body), true),
@@ -51,7 +51,7 @@ function balances({ rule, message, envelope }: Input) {
 const creditCardSummary: StatementMailParser = {
   async parse(input) {
     const { rule, message, envelope } = input;
-    const body = message?.text_body ?? envelope.message.text_body ?? "";
+    const body = (message ? message.text_body : envelope.message.text_body) ?? "";
     const { debit, credit } = rule.patterns!;
     return { rows: [], evidence: { ...balances(input), account_id: rule.funding_account_id!, currency: rule.currency!,
       debit_cents: cents(capture(debit!, body)), credit_cents: cents(capture(credit!, body)) } };
@@ -73,7 +73,11 @@ function bankRows(input: Input, bytes: Uint8Array) {
     currency: saved.currency, columns: saved.columns, events: saved.events,
     accounts: { [alias]: { ...account, ...amounts, kind: rule.bank_kind } },
   });
-  if (!result.confirmation) throw Error("Bank statement requires review");
+  if (!result.confirmation) {
+    console.warn(JSON.stringify({ event_id: input.envelope.event_id, stage: "parse", category: "bank_review",
+      review_count: result.summary.review.length, error_count: result.summary.error_count }));
+    return [];
+  }
   return result.entries.filter(e => e.disposition === "new")
     .map(e => ({ ...e.row, bank_csv: e.disposition, bank_kind: rule.bank_kind }));
 }
@@ -86,13 +90,21 @@ const genericOriginal: StatementMailParser = {
     const wallet = platform === "wechat" || platform === "alipay";
     const extension = attachment.filename.split(".").pop()?.toLowerCase();
     let rows: Row[] = [];
-    if (wallet && extension === (platform === "wechat" ? "xlsx" : "csv") && profile) {
+    if (wallet && (extension === "xlsx" || extension === "csv") && profile) {
       const { kind, ...config } = profile;
       if (kind !== undefined && kind !== "wallet") throw Error("Invalid wallet profile");
       const mapped = mapping({ ...config, source_account_id: rule.source_account_id });
-      rows = (await prepare(platform, attachment.bytes, mapped)).rows;
+      const bill = await prepareFile(attachment.filename, attachment.bytes, mapped, {});
+      if (bill.platform !== platform || bill.error_count) {
+        console.warn(JSON.stringify({ event_id: input.envelope.event_id, stage: "parse", category: "wallet_review",
+          error_count: bill.error_count }));
+      } else rows = bill.rows;
     } else if (!wallet && extension === "csv") {
-      rows = bankRows(input, attachment.bytes);
+      try {
+        rows = bankRows(input, attachment.bytes);
+      } catch {
+        console.warn(JSON.stringify({ event_id: input.envelope.event_id, stage: "parse", category: "bank_parse_failed" }));
+      }
     }
     return { original: attachment, layer: wallet ? "payer_channel" : "bank_statement", rows };
   },

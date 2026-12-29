@@ -1,3 +1,4 @@
+import { loadReimbursements } from "./ux-helpers";
 import { createAttachmentSection } from "./attachments";
 import type { LedgerApi } from "./bill-model";
 import type { AccountItem } from "./dictionaries";
@@ -81,6 +82,7 @@ interface ListReimbursementsResponse {
   base_currency: string;
   timezone: string;
   total_count: number;
+  has_more: boolean;
   reimbursements: ReimbursementRecord[];
 }
 
@@ -825,9 +827,11 @@ export async function buildReimbursementsPage(params: {
     const mySeq = ++seq;
     resultsRegion.setAttribute("aria-busy", "true");
     try {
-      const allData = await deps.api<ListReimbursementsResponse>(`${base}?limit=200`);
+      const allRows = await loadReimbursements(
+        offset => deps.api<ListReimbursementsResponse>(`${base}?limit=200&offset=${offset}`),
+        () => mySeq === seq,
+      );
       if (mySeq !== seq) return;
-      const allRows = allData.reimbursements;
       const filtered =
         statusFilter === ""
           ? allRows

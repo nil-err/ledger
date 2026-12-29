@@ -548,7 +548,7 @@ describe("Route B Backend P1 Regression Suite (L-02, L-03, L-06, L-07, L-09, L-1
     const savedMapping = await app.send("PUT", `/api/spaces/${spaceA}/import-mappings`, {
       source_platform: "alipay",
       source_account_id: "demo-acct",
-      mapping: { account_map: { "储蓄卡(0001)": "acct_demo_01" } },
+      mapping: { accounts: { "Cookie 密码": "acct_demo_01" } },
     }, owner);
     expect(savedMapping.status).toBe(200);
     expect(await savedMapping.json()).toMatchObject({
@@ -556,7 +556,7 @@ describe("Route B Backend P1 Regression Suite (L-02, L-03, L-06, L-07, L-09, L-1
         space_id: spaceA,
         source_platform: "alipay",
         source_account_id: "demo-acct",
-        mapping: { account_map: { "储蓄卡(0001)": "acct_demo_01" } },
+        mapping: { accounts: { "Cookie 密码": "acct_demo_01" } },
       },
     });
 

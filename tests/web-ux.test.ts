@@ -1,3 +1,4 @@
+import { hasCredentialKey } from "../src/mapping-keys";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { centsToYuanInput, formatMoney, parseOptionalYuanToCents, parseYuanToCents } from "../web/format";
@@ -12,6 +13,7 @@ import {
   filterWalletFundingAccounts,
   formatBankCardTitle,
   formatMonthlyTotals,
+  loadReimbursements,
   mergePersistedMapping,
   parseDecimalRatio,
   pickLatestProfile,
@@ -22,6 +24,22 @@ import {
   selectHighSignalRowBadges,
 } from "../web/ux-helpers";
 import { createTestSeam } from "./helpers/seam";
+
+it("loads the only outstanding reimbursement on page two", async () => {
+  const rows = await loadReimbursements(async offset => {
+    expect([0, 200]).toContain(offset);
+    return { has_more: offset === 0, reimbursements: offset === 0 ?
+      Array.from({ length: 200 }, () => ({ status: "paid", total_unpaid_base_cents: 0 })) :
+      [{ status: "submitted", total_unpaid_base_cents: 123 }] };
+  });
+  expect(rows).toHaveLength(201);
+  expect(rows.filter(r => r.status === "submitted").map(r => r.total_unpaid_base_cents)).toEqual([123]);
+});
+
+it("checks mapping credentials only at the top level", () => {
+  expect(hasCredentialKey({ beneficiaries: { Cookie: "person", 密码: "demo" } })).toBe(false);
+  for (const key of ["private_key", "cookie", "密码", "zip_password"]) expect(hasCredentialKey({ [key]: "demo" })).toBe(true);
+});
 
 describe("web/format — BigInt exact yuan/cents conversion & formatting", () => {
   it("converts classic floating-point edge cases without rounding drift", () => {

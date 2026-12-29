@@ -214,6 +214,7 @@ export function registerIdentityRoutes(app: Hono<WebEnv>, { clock }: AppDeps) {
     const { user, csrfToken } = c.get("session");
     const available = spaces(c).list();
     return c.json({
+      damaged_objects: c.env.OBJECTS?.damagedObjectCount ?? 0,
       totp_enabled: Boolean(
         c.env.DB.get("SELECT 1 FROM local_credentials WHERE user_id = ? AND last_step IS NOT NULL", user.id),
       ),

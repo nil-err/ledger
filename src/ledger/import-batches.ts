@@ -316,11 +316,17 @@ export async function importOriginal(
   });
 }
 
+function requireOriginal(store: FileObjectStore | undefined, batch: Batch, size: number | undefined) {
+  if (!size || !batch.source_file_sha256 || store?.stat(batch.source_file_sha256)?.sizeBytes !== size)
+    throw new AuthError(409, "import_original_missing");
+}
+
 export function ingestImportChunk(
   ctx: ActorContext,
   batchId: string,
   args: Record<string, unknown>,
   draftPatId: string | null,
+  store?: FileObjectStore,
 ) {
   if (batchId !== batchId.trim()) throw MISSING;
   assertKeys(args, ["space_id", "chunk_index", "rows"]);
@@ -367,7 +373,7 @@ export function ingestImportChunk(
       };
       if (manifest.expected_chunks !== undefined) {
         if (batch.created_by_user_id !== ctx.userId) throw new AuthError(403, "draft_grant_forbidden");
-        if (!manifest.original_size) throw new AuthError(409, "import_original_missing");
+        requireOriginal(store, batch, manifest.original_size);
         if (!grant) {
           if (index >= manifest.expected_chunks) throw new AuthError(409, "idempotency_conflict");
           const expected = db.value<string>(
@@ -644,7 +650,7 @@ function applyPostInTx(
   return { disposition, reason, needsReview };
 }
 
-function commit(ctx: ActorContext, space: ActiveSpace, batchId: string, size: number): Batch {
+function commit(ctx: ActorContext, space: ActiveSpace, batchId: string, size: number, store?: FileObjectStore): Batch {
   const { db } = ctx;
   return db.tx(() => {
     assertWriteInTx(ctx, space);
@@ -658,9 +664,9 @@ function commit(ctx: ActorContext, space: ActiveSpace, batchId: string, size: nu
       original_size?: number;
       commit_cursor?: number;
     };
+    if (summary.expected_chunks) requireOriginal(store, batch, summary.original_size);
     if (batch.status === "draft") {
       if (summary.expected_chunks === 0) throw new AuthError(409, "import_batch_not_committable");
-      if (summary.expected_chunks && !summary.original_size) throw new AuthError(409, "import_original_missing");
       if (summary.expected_chunks && batch.chunk_count !== summary.expected_chunks) {
         throw new AuthError(409, "import_chunks_missing");
       }
@@ -1003,7 +1009,7 @@ export function manageImportBatch(
       if (ctx.credentialNamespace !== "web") {
         throw new AuthError(403, "web_session_required");
       }
-      return commit(ctx, space, batch.id, integer(args.batch_size ?? 50, 1, 100));
+      return commit(ctx, space, batch.id, integer(args.batch_size ?? 50, 1, 100), store);
     case "rollback":
       return rollback(ctx, space, batch.id, integer(args.batch_size ?? 50, 1, 100), store);
     default:

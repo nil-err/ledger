@@ -1,5 +1,5 @@
 import { computeRequestHash } from "../src/ledger/idempotency";
-import { zipSync } from "fflate";
+import { zipSync, unzipSync } from "fflate";
 import iconv from "iconv-lite";
 import office from "officecrypto-tool";
 import { expect, it, vi } from "vitest";
@@ -26,6 +26,27 @@ it("accepts a single Office-encrypted workbook with a separate password", async 
   await expect(prepareFile("demo.zip", bytes, {}, { zip: "sample" })).rejects.toThrow("密码");
   const bill = await prepareFile("demo.zip", bytes, {}, { xlsx: "sample" });
   expect(bill.rows[0]?.amount_cents).toBe(325);
+});
+
+it("selects one nested statement despite comments and metadata, and recognizes wallet headers", async () => {
+  const wechat = Buffer.from(["交易时间,交易类型,交易对方,商品,收/支,金额(元),支付方式,当前状态,交易单号,商户单号,备注",
+    wx.map(v => '"' + v + '"').join(",")].join("\n"));
+  const zip = Buffer.from(zipSync({ "demo/": new Uint8Array(), "demo/test.csv": wechat,
+    "__MACOSX/._test.csv": csv(ali), "notes.txt": Buffer.from("demo") }));
+  zip.writeUInt16LE(4, zip.length - 2);
+  const bill = await prepareFile("demo.zip", Buffer.concat([zip, Buffer.from("note")]), {}, {});
+  expect(bill.platform).toBe("wechat");
+  expect(bill.rows[0]?.amount_cents).toBe(325);
+});
+
+it("reads the cached XLSX amount without evaluating the formula", async () => {
+  const files = unzipSync(xlsx(wx));
+  const path = "xl/worksheets/sheet1.xml";
+  const xml = Buffer.from(files[path]!).toString().replace("<v>3.25</v>", "<f>1+1</f><v>3.25</v>");
+  files[path] = Buffer.from(xml);
+  expect((await prepareFile("demo.xlsx", zipSync(files), {}, {})).rows[0]?.amount_cents).toBe(325);
+  files[path] = Buffer.from(xml.replace("<v>3.25</v>", ""));
+  await expect(prepareFile("demo.xlsx", zipSync(files), {}, {})).rejects.toThrow();
 });
 
 it("rejects unsafe paths, symlinks, duplicates, nested or mislabeled files, forged size and CRC", async () => {

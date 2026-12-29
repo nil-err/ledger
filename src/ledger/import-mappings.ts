@@ -1,3 +1,4 @@
+import { hasCredentialKey } from "../mapping-keys";
 import { AuthError } from "../auth/identity";
 import { assertSpaceWrite } from "../auth/spaces";
 import { assertKeys, optionalText, readText } from "./bill-model";
@@ -23,26 +24,7 @@ interface ProfileRow {
   updated_at: string;
 }
 
-const SECRET_KEY_RE = /(?:password|passphrase|secret|token|cookie|private[_-]?key|密码)/i;
 const MAX_MAPPING_JSON_BYTES = 256 * 1024;
-
-function assertSafeMappingValue(value: unknown): void {
-  const stack: unknown[] = [value];
-  while (stack.length > 0) {
-    const item = stack.pop();
-    if (!item || typeof item !== "object") continue;
-    if (Array.isArray(item)) {
-      for (const child of item) stack.push(child);
-      continue;
-    }
-    for (const [key, child] of Object.entries(item as Record<string, unknown>)) {
-      if (SECRET_KEY_RE.test(key)) {
-        throw new AuthError(400, "invalid_mapping_profile");
-      }
-      if (child && typeof child === "object") stack.push(child);
-    }
-  }
-}
 
 function toProfile(row: ProfileRow): ImportMappingProfile {
   return {
@@ -97,7 +79,7 @@ export function upsertImportMappingProfile(
   if (!mapping || typeof mapping !== "object" || Array.isArray(mapping)) {
     throw new AuthError(400, "invalid_mapping_profile");
   }
-  assertSafeMappingValue(mapping);
+  if (hasCredentialKey(mapping)) throw new AuthError(400, "invalid_mapping_profile");
   const serialized = JSON.stringify(mapping);
   if (Buffer.byteLength(serialized, "utf8") > MAX_MAPPING_JSON_BYTES) {
     throw new AuthError(400, "invalid_mapping_profile");

@@ -233,12 +233,20 @@ it("serves OAuth, MCP, WAL SQLite, filesystem attachments, and /health 503 acros
     ledger = undefined;
   }
 
+  new FileObjectStore(restoredObjects).delete(attachment.sha256);
+  await start(restoredFile, restoredObjects);
+  expect(await (await send("/api/web/me", { headers })).json()).toMatchObject({ damaged_objects: 1 });
+  expect((await send(monthly, { headers })).status).toBe(200);
+  expect((await send(contentPath, { headers })).ok).toBe(false);
+  await ledger!.close();
+  ledger = undefined;
+
   // Corrupt object bytes on disk -> offline verifyBackup catches digest mismatch
   writeFileSync(join(restoredObjects, attachment.sha256), Buffer.alloc(pdfBytes.length));
   expect(() => verifyBackup(restoredFile, restoredObjects)).toThrow(/digest/);
 });
 
-it("rejects a cold backup missing a committed import original, while ignoring rolled_back batches (L-10)", ({ onTestFinished }) => {
+it("rejects a cold backup missing a committed import original, while ignoring rolled_back batches (L-10)", async ({ onTestFinished }) => {
   const root = mkdtempSync(join(tmpdir(), "ledger-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const file = join(root, "ledger.sqlite");
@@ -281,6 +289,21 @@ it("rejects a cold backup missing a committed import original, while ignoring ro
   const store = new FileObjectStore(objectsDir);
   store.delete(digest);
   expect(() => verifyBackup(file, objectsDir)).toThrow("Missing import original for batch demo-batch");
+
+  const runtime = await openLedger(file, config);
+  try {
+    await new Promise<void>(resolve => runtime.server.listen(0, "127.0.0.1", resolve));
+    const address = runtime.server.address();
+    if (!address || typeof address === "string") throw Error();
+    const health = await fetch("http://127.0.0.1:" + address.port + "/health");
+    expect(health.status).toBe(200);
+    expect(await health.json()).toMatchObject({ status: "ok", damaged_objects: 1 });
+    runtime.objects.put(bytes);
+    runtime.runMaintenance();
+    expect(runtime.objects.damagedObjectCount).toBe(0);
+  } finally {
+    await runtime.close();
+  }
 
   writeFileSync(join(objectsDir, digest), Buffer.alloc(bytes.length));
   expect(() => verifyBackup(file, objectsDir)).toThrow("Import original digest mismatch for batch demo-batch");

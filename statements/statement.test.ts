@@ -1,7 +1,7 @@
 import { it, expect } from "vitest";
 import office from "officecrypto-tool";
 import { prepare, mapping } from "./statement.ts";
-import { chunks, client } from "./batches.ts";
+import { chunks, client, draft, localPreview } from "./batches.ts";
 import { xlsx, csv, wx, ali } from "./fixtures.ts";
 
 const config = mapping({ accounts: { 零钱: "cash", 卡甲: "card" }, beneficiaries: { 示例: "person" } });
@@ -61,7 +61,15 @@ it("distinguishes investment income, internal principal, repayments and ambiguou
 
 it("checks cents and byte limits before creating a draft", async () => {
   const bad = [...ali]; bad[6] = "1.001";
-  await expect(prepare("alipay", csv(bad))).rejects.toThrow("金额");
+  const invalidTime = [...ali]; invalidTime[0] = "invalid";
+  const valid = [...ali]; valid[6] = "1,234.50";
+  const preview = await prepare("alipay", csv(bad, valid, invalidTime), { source_account_id: "demo" });
+  expect(preview.rows.map(r => r.amount_cents)).toEqual([123450]);
+  expect(preview.errors).toEqual([{ line: 3, reason: "金额格式错误" }, { line: 5, reason: "交易时间无效" }]);
+  const local = localPreview(preview, "https://example.com", "demo");
+  expect(local.error_count).toBe(2);
+  expect(local.upload_confirmation).toBeUndefined();
+  expect(() => draft(preview, "https://example.com", "demo")).toThrow("异常行");
   const row = (await prepare("alipay", csv(ali))).rows[0]!;
   expect(chunks(Array(101).fill(row)).map(body => JSON.parse(body).rows.length)).toEqual([50,50,1]);
   expect(chunks(Array(4).fill({ ...row, note: "测".repeat(90000) }))).toHaveLength(4);

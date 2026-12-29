@@ -62,6 +62,7 @@ export function requestHash(value: unknown) {
 
 export function draft(statement: Statement, origin: string, space: string, resume?: string) {
   const destination = target(origin, space);
+  if (statement.error_count) throw new ImportError("请先修正账单异常行");
   if (!statement.rows.length) {
     throw new ImportError("账单为空，无法生成导入草稿");
   }
@@ -85,11 +86,11 @@ export function localPreview(statement: Statement, origin?: string, space?: stri
   const destination = origin === undefined && space === undefined && resume === undefined
     ? undefined : target(origin ?? "", space ?? "");
   const held = statement.review.filter(r => r.held).length;
-  const plan = destination && statement.source && statement.rows.length ? draft(statement, destination.origin, destination.space, resume) : undefined;
+  const plan = destination && !statement.error_count && statement.source && statement.rows.length ? draft(statement, destination.origin, destination.space, resume) : undefined;
   const counts = Object.fromEntries(Object.entries(Object.groupBy(statement.rows, row => row.direction))
     .map(([key, rows]) => [key, rows!.length]));
   return { platform: statement.platform, period: statement.period, destination, resume,
-    total: statement.rows.length, held, truncated_footer_lines: statement.truncated_footer_lines, counts,
+    total: statement.records.length, errors: statement.errors, error_count: statement.error_count, held, truncated_footer_lines: statement.truncated_footer_lines, counts,
     channel_mapped: !!statement.channel, source_account_mapped: !!statement.source,
     split: statement.rows.filter(row => row.payment_legs && row.payment_legs.length > 1).length,
     promo_unsplit: statement.rows.filter(row => row.promo_unsplit).length,

@@ -576,3 +576,17 @@ export async function saveMergedImportMapping(params: {
     savedProfile,
   };
 }
+
+export async function loadReimbursements<T>(
+  fetchPage: (offset: number) => Promise<{ reimbursements: T[]; has_more: boolean }>,
+  current = () => true,
+) {
+  const rows: T[] = [];
+  while (current()) {
+    const page = await fetchPage(rows.length);
+    rows.push(...page.reimbursements);
+    if (!page.has_more) break;
+    if (!page.reimbursements.length) throw new Error("报销单分页异常，请重新加载。");
+  }
+  return rows;
+}

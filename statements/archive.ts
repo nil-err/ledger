@@ -39,13 +39,16 @@ function unlock(data: Uint8Array, password: string | undefined, verifier: number
 // directory before inflating, enforce actual output bounds even for forged sizes.
 export function archive(input: Uint8Array, kind: "outer" | "xlsx", password?: string) {
   const outer = kind === "outer";
-  const end = input.length - 22;
+  let end = input.length - 22;
   const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
   const u16 = (at: number) => view.getUint16(at, true);
   const u32 = (at: number) => view.getUint32(at, true);
-  requireZip(end >= 0 && input.length <= maxInput && u32(end) === 0x06054b50 && !u16(end + 20) && !u32(end + 4));
+  requireZip(end >= 0 && input.length <= maxInput);
+  const earliest = Math.max(0, end - 65535);
+  while (end >= earliest && (u32(end) !== 0x06054b50 || end + 22 + u16(end + 20) !== input.length)) end--;
+  requireZip(end >= earliest && !u32(end + 4));
   const count = u16(end + 10);
-  requireZip(count === u16(end + 8) && (outer ? count === 1 : count > 0 && count <= 1024));
+  requireZip(count === u16(end + 8) && count > 0 && count <= 1024);
   const directory = u32(end + 16);
   requireZip(directory + u32(end + 12) === end);
   let pos = directory, remaining = outer ? maxInput : 128 * 1024 * 1024;
@@ -65,8 +68,9 @@ export function archive(input: Uint8Array, kind: "outer" | "xlsx", password?: st
     requireZip(length > 0 && !names.has(name) && !/[\\:\p{Cc}\p{Cf}]/u.test(name) &&
       !name.startsWith("/") && !name.split("/").some(part => part === "." || part === ".."));
     names.add(name);
-    if (outer) requireZip(!name.includes("/") && /^.+\.(csv|xlsx)$/i.test(name) && !(u16(pos + 38) & 16) &&
-      (!mode || mode === 0x8000) && size > 0);
+    const bill = outer && !name.startsWith("__MACOSX/") && /(^|\/)[^/]+\.(csv|xlsx)$/i.test(name);
+    if (bill) requireZip(!(u16(pos + 38) & 16) && (!mode || mode === 0x8000) && size > 0 &&
+      !Object.keys(files).length);
     requireZip(local + 30 <= directory && u32(local) === 0x04034b50 && u16(local + 6) === flags &&
       u16(local + 8) === method && u16(local + 26) === length && rawName.every((byte, j) => byte === input[local + 30 + j]));
     const start = local + 30 + length + u16(local + 28);
@@ -80,7 +84,7 @@ export function archive(input: Uint8Array, kind: "outer" | "xlsx", password?: st
       requireZip(u32(local + 14) === crc && u32(local + 18) === packed && u32(local + 22) === size);
     }
     ranges.push([local, next]);
-    if (outer || /^xl\/(sharedStrings|workbook|worksheets\/sheet\d+)\.xml$/.test(name)) {
+    if (bill || (!outer && /^xl\/(sharedStrings|workbook|worksheets\/sheet\d+)\.xml$/.test(name))) {
       const bytes = input.subarray(start, start + packed);
       const data = flags & 1 ? unlock(bytes, password, flags & 8 ? u16(local + 10) >>> 8 : crc >>> 24) : bytes;
       const output = method === 0 ? data : inflateSync(data, { out: new Uint8Array(size + 1) });
@@ -95,5 +99,6 @@ export function archive(input: Uint8Array, kind: "outer" | "xlsx", password?: st
     cursor = next;
   }
   requireZip(pos === end && cursor === directory);
+  if (outer) requireZip(Object.keys(files).length === 1);
   return files;
 }
