@@ -1,3 +1,4 @@
+import { registerAssetInTx } from "./fixed-assets";
 import { AuthError } from "../auth/identity";
 import { assertSpaceWrite } from "../auth/spaces";
 import { normalizeUtcTimestamp, type CalendarDate } from "../platform/clock";
@@ -99,6 +100,7 @@ export const resolveReviewItemInputSchema = {
     reimbursement_id: { type: "string" },
     title: { type: "string" },
     category_id: { type: "string" },
+    create_fixed_asset: { type: "boolean" },
     accounting_type: { type: "string", enum: [...ACCOUNTING_TYPES] },
     note: { type: ["string", "null"] },
     reason: { type: "string" },
@@ -1265,6 +1267,7 @@ function resolveOrderItemReview(ctx: ActorContext, input: Record<string, unknown
     "title",
     "category_id",
     "accounting_type",
+    "create_fixed_asset",
     "note",
     "allocated_order_cents",
     "allocated_payment_cents",
@@ -1536,6 +1539,17 @@ function resolveOrderItemReview(ctx: ActorContext, input: Record<string, unknown
         space.id,
         target.item_id,
       );
+    }
+
+    if (input.create_fixed_asset !== undefined && typeof input.create_fixed_asset !== "boolean") {
+      throw new AuthError(400, "invalid_arguments");
+    }
+    if (finalAccountingType === "asset_purchase" && input.create_fixed_asset !== false &&
+        (target.accounting_type !== finalAccountingType || input.create_fixed_asset === true)) {
+      registerAssetInTx(db, space.id, target.item_id, nowIso);
+    } else if (finalAccountingType !== "asset_purchase" && target.accounting_type === "asset_purchase") {
+      db.run("UPDATE fixed_assets SET order_item_id=NULL, updated_at=? WHERE space_id=? AND order_item_id=?",
+        nowIso, space.id, target.item_id);
     }
 
     for (const order of siblingOrders) {

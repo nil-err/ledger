@@ -351,6 +351,7 @@ export function applyEnrichmentInTx(
          OR EXISTS (SELECT 1 FROM reimbursement_items r WHERE r.space_id = i.space_id AND r.order_item_id = i.id)
          OR EXISTS (SELECT 1 FROM incomes r WHERE r.space_id = i.space_id AND r.linked_order_item_id = i.id)
          OR EXISTS (SELECT 1 FROM allocation_adjustments r WHERE r.space_id = i.space_id AND r.order_item_id = i.id)
+         OR EXISTS (SELECT 1 FROM fixed_assets r WHERE r.space_id = i.space_id AND r.order_item_id = i.id)
          OR EXISTS (SELECT 1 FROM file_links r WHERE r.space_id = i.space_id AND r.order_item_id = i.id)
          OR EXISTS (SELECT 1 FROM upload_tickets r WHERE r.space_id = i.space_id AND r.order_item_id = i.id))`,
       space.id,

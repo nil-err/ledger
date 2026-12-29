@@ -804,6 +804,8 @@ function rollbackChecks() {
     ownRef("incomes", `${external} AND r.linked_order_item_id IN (${itemParent})`),
     ownRef("source_record_links", `r.source_record_id NOT IN (${sourceParent}) AND (${referencesBatch("r", TARGET_COLUMNS)})`),
     ...["allocation_adjustments", "reimbursement_items"].map((table) => ownRef(table, `r.order_item_id IN (${itemParent})`)),
+    ownRef("fixed_assets", `r.order_item_id IN (${itemParent}) OR r.order_item_id IN
+      (SELECT order_item_id FROM refunds WHERE space_id = ?1 AND import_batch_id = ?2)`),
     ownRef("file_links", referencesBatch("r", ["order_item", "order", "payment"])),
     ownRef("upload_tickets", `r.used_at IS NULL AND (${referencesBatch("r", ["order_item", "order", "payment"])})`),
   ];

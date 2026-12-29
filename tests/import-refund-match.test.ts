@@ -35,7 +35,9 @@ async function setup() {
     return { id, result: await chunk(status), chunk, commit };
   }
   const household = async () => (await request("/api/spaces", session, { name: "示例家庭" }, 201)).json<{ id: string }>();
-  return { db: app.db, stage, household };
+  const classifyAsset = (order_item_id: string) => request(`/api/spaces/${defaultSpaceId}/review-queue/resolve`,
+    session, { action: "resolve_item", order_item_id, accounting_type: "asset_purchase" });
+  return { db: app.db, stage, household, classifyAsset };
 }
 
 const pay = (key: string, extra: object = {}) => ({
@@ -149,4 +151,15 @@ it("falls back only after normalized keys miss, even if a literal prefix or unre
     { match_status: "candidate", external_order_no: "hint" },
     { match_status: "unmatched", external_order_no: null },
   ]);
+});
+
+it("applies a posted import refund to a reviewed Fixed Asset only on Web commit", async () => {
+  const { db, stage, classifyAsset } = await setup();
+  await (await stage([pay("demo-asset")])).commit();
+  await classifyAsset(db.value<string>("SELECT id FROM order_items", "id")!);
+  const batch = await stage([{ ...refund("return", "demo-asset"), amount_cents: 100 }]);
+  expect(db.get("SELECT status, refunded_cents FROM fixed_assets")).toEqual({ status: "active", refunded_cents: 0 });
+  await batch.commit();
+  expect(db.get("SELECT status, refunded_cents, disposed_on FROM fixed_assets"))
+    .toEqual({ status: "returned", refunded_cents: 100, disposed_on: "2026-06-10" });
 });

@@ -1,3 +1,4 @@
+import { syncAssetRefundInTx } from "./fixed-assets";
 import { AuthError } from "../auth/identity";
 import { assertSpaceWrite } from "../auth/spaces";
 import { formatDateInTimeZone, isValidCalendarDate, normalizeUtcTimestamp } from "../platform/clock";
@@ -462,6 +463,8 @@ function applyMatchedRefundInTx(
     space.id,
     target.item_id,
   );
+
+  syncAssetRefundInTx(db, space.id, target.item_id, nowIso, refundedOn);
 
   const affectedReimbursements = applyOrderItemReimbursementImpactInTx(db, {
     spaceId: space.id,

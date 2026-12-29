@@ -360,6 +360,7 @@ export function registerAttachmentRoutes(app: Hono<WebEnv>, deps: AppDeps): void
       ...(c.req.query("space_id") !== undefined ? { space_id: c.req.query("space_id") } : {}),
       target_type: c.req.query("target_type"),
       target_id: c.req.query("target_id"),
+      fixed_asset_id: c.req.query("fixed_asset_id"),
     });
     return c.json(result, 200);
   });
@@ -403,6 +404,7 @@ export function registerAttachmentRoutes(app: Hono<WebEnv>, deps: AppDeps): void
       ...(c.req.query("space_id") !== undefined ? { space_id: c.req.query("space_id") } : {}),
       target_type: c.req.query("target_type"),
       target_id: c.req.query("target_id"),
+      fixed_asset_id: c.req.query("fixed_asset_id"),
     });
     return c.json(result, 200);
   });

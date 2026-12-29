@@ -38,7 +38,7 @@ flowchart TB
 
     subgraph Runtime["单容器 Node.js 24 (Hono)"]
         Guard["Origin / Sec-Fetch-Site / CSRF / Auth Guard<br/>(Session / OAuth JWT / PAT + 实时 space_members)"]
-        MCP["MCP Gateway (/mcp, v0.3.0)<br/>13 Deep Tools (< 1.8 KiB)"]
+        MCP["MCP Gateway (/mcp, v0.3.0)<br/>14 Deep Tools (< 1.8 KiB)"]
         HTTP["REST / Web / OAuth / Upload API"]
 
         subgraph Core["Deep Domain Modules (BEGIN IMMEDIATE)"]
@@ -118,6 +118,15 @@ flowchart TB
    - 轻量角标查询 `GET /api/spaces/:spaceId/review-queue/count` 与放宽至 500 条分页 + 搜索的 `/ledger` 接口供看板高效联动。
 
 ---
+
+### 4.3 固定资产
+
+`0004_fixed_assets.sql` 只新增资产、资产附件关联和票据表及索引。资产附件沿用 `files`、对象库和一次性上传流程。空间导出包含资产和附件关联，排除上传票据。导入回滚与明细替换会先检查资产依赖。
+
+- `record_purchase` 可在整单或单条明细传 `create_fixed_asset: false`。每条已入账的资产购置明细默认只建一张卡，改回其他类型会解绑并保留资产、退款快照和附件。
+- `manage_fixed_asset` 的 `list`、`get` 需要 `ledger:read`，`create`、`update`、`dispose` 需要 `ledger:write`。独立补录需提供名称、购入日和原成本（整数分或空值）。写入接口不允许修改原成本。
+- 退款按原单币种判断是否全退，按基准币本金调减成本。在用及闲置资产全退时登记退货，已处置资产保留原处置状态和日期。售出时可在同一事务中记入 `asset_sale_proceeds`。
+- 持有天数含购入日和空间今日（已处置则取处置日），至少一天。净成本扣除售出回款后按天均摊，四舍五入到分。总净投入统计在用和闲置资产，在用日均合计只加总在用资产的日均成本。未知成本单列，所有成本均未知时合计也为未知。
 
 ## 5. 测试与 CI 策略
 

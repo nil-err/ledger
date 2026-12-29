@@ -7,7 +7,7 @@ import { assertSpaceWrite } from "./spaces";
 
 // Explicit export allowlist in child-before-parent deletion order. Never enumerate auth tables.
 const tables = [
-  "source_record_links", "source_records", "file_links", "files",
+  "source_record_links", "source_records", "fixed_asset_file_links", "fixed_assets", "file_links", "files",
   "reimbursement_cash_returns", "reimbursement_payouts", "reimbursement_items", "reimbursements",
   "allocation_adjustments", "refunds", "incomes", "transfers", "order_items", "orders",
   "payment_legs", "payments", "beneficiaries", "categories", "review_account_rules",
@@ -66,7 +66,7 @@ export class SpaceData {
     const space = this.owner(true);
     const counts: Record<string, number> = {};
     for (const table of ["payments", "orders", "order_items", "incomes", "refunds", "transfers",
-      "reimbursements", "files", "import_batches", "invite_codes", "space_members", "personal_access_tokens"]) {
+      "reimbursements", "fixed_assets", "files", "import_batches", "invite_codes", "space_members", "personal_access_tokens"]) {
       const key = table === "personal_access_tokens" ? "bound_space_id" : "space_id";
       counts[table] = this.db.value<number>(`SELECT count(*) AS n FROM ${table} WHERE ${key} = ?`, "n", this.id)!;
     }
@@ -92,6 +92,7 @@ export class SpaceData {
       db.run("DELETE FROM personal_access_tokens WHERE bound_space_id = ?", id);
       db.run("DELETE FROM invite_code_redemptions WHERE invite_code_id IN (SELECT id FROM invite_codes WHERE space_id = ?)", id);
       db.run("DELETE FROM invite_codes WHERE space_id = ?", id);
+      db.run("DELETE FROM fixed_asset_upload_tickets WHERE space_id = ?", id);
       db.run("DELETE FROM upload_tickets WHERE space_id = ?", id);
       db.run("DELETE FROM reconciliation_day_grants WHERE space_id = ?", id);
       db.run(

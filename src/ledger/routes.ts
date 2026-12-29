@@ -1,3 +1,4 @@
+import { manageFixedAsset } from "./fixed-assets";
 import type { Context, Hono } from "hono";
 import { assertLiveWebSession, AuthError } from "../auth/identity";
 import { assertPatActive } from "../auth/pat";
@@ -468,6 +469,16 @@ export function registerLedgerRoutes(app: Hono<WebEnv>, { clock }: AppDeps): voi
         : {}),
     };
     return c.json(getSpendingSummary(actorOf(c), payload));
+  });
+
+  app.get("/api/spaces/:spaceId/fixed-assets", (c) =>
+    c.json(manageFixedAsset(actorOf(c), { action: "list", space_id: c.req.param("spaceId"), status: c.req.query("status") })),
+  );
+  app.post("/api/spaces/:spaceId/fixed-assets", async (c) => {
+    const body = await parseJsonObject(c);
+    const spaceId = c.req.param("spaceId");
+    if (body.space_id !== undefined && body.space_id !== spaceId) throw new AuthError(400, "invalid_space_id");
+    return c.json(manageFixedAsset(actorOf(c), { ...body, space_id: spaceId }));
   });
 
   app.get("/api/spaces/:spaceId/reimbursements", (c) => {

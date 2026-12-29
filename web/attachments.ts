@@ -1,6 +1,6 @@
 import { formatBytes, node } from "./ui";
 
-export type WebAttachmentTargetType = "payment" | "order" | "order_item" | "reimbursement";
+export type WebAttachmentTargetType = "payment" | "order" | "order_item" | "reimbursement" | "fixed_asset";
 
 export interface WebAttachmentSummary {
   id: string;
@@ -33,7 +33,7 @@ export interface AttachmentTargetOption {
 
 export const ATTACHMENT_ERRORS: Readonly<Record<string, string>> = {
   invalid_attachment_target: "附件关联目标无效。",
-  attachment_target_not_found: "未找到要关联的订单或报销单。",
+  attachment_target_not_found: "未找到要关联的订单、资产或报销单。",
   invalid_upload_ticket: "上传凭证无效，请重试。",
   upload_ticket_not_found: "未找到该上传凭证，请重新上传。",
   upload_ticket_forbidden: "该上传凭证不属于当前账号。",
@@ -118,6 +118,12 @@ export function createAttachmentSection(params: {
   const uploadBtn = node("button", "上传附件", "primary");
   uploadBtn.type = "submit";
   uploadForm.append(fileInput, uploadBtn);
+  uploadForm.addEventListener("dragover", event => event.preventDefault());
+  uploadForm.addEventListener("drop", event => {
+    event.preventDefault();
+    if (event.dataTransfer?.files.length === 1) fileInput.files = event.dataTransfer.files;
+    else deps.inform("请每次拖入一个附件。", true);
+  });
 
   box.append(listRegion, previewRegion, uploadForm);
 

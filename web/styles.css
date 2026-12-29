@@ -569,3 +569,16 @@ button.ghost-btn:hover:not(:disabled) { color: var(--ink); background: var(--sur
 @media (max-width: 26rem) {
   form label { flex-basis: 100%; }
 }
+
+.asset-page, .asset-list { display: grid; gap: 0.9rem; min-width: 0; }
+.asset-row { overflow-wrap: anywhere; }
+.asset-row summary { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; cursor: pointer; }
+.asset-row summary::before { content: "▸"; color: var(--accent); }
+.asset-row[open] summary::before { content: "▾"; }
+.asset-daily { margin-left: auto; font-variant-numeric: tabular-nums; }
+.asset-row .actions { margin-block: 1rem; }
+.asset-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: 0.85rem;
+  padding-block: 1rem; border-block: 1px solid var(--line); }
+.asset-facts dd { margin: 0.25rem 0 0; font-weight: 600; }
+.asset-row .attachment-upload-form { padding: 1rem; border: 1px dashed var(--accent); border-radius: 0.4rem; }
+.asset-row .attachment-box { grid-template-columns: minmax(0, 1fr); }

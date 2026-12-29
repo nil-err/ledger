@@ -432,13 +432,20 @@ describe("Owner Space data", () => {
     const purchase = await app.request(base + "/purchases", "POST", {
       idempotency_key: crypto.randomUUID(), category_id: category,
       funding_account_id: (await account.json<{ account: { id: string } }>()).account.id,
-      payment_currency: "CNY", amount_cents: 120, merchant_name: "示例",
+      payment_currency: "CNY", amount_cents: 120, merchant_name: "示例", accounting_type: "asset_purchase",
     }, owner);
     expect(purchase.status).toBe(201);
+    const assetId = app.db.value<string>("SELECT id FROM fixed_assets WHERE space_id=?", "id", id)!;
+    app.db.run(`INSERT INTO fixed_asset_upload_tickets (id,token_hash,space_id,user_id,fixed_asset_id,expires_at,created_at)
+      VALUES (?,?,?,?,?,?,?)`, crypto.randomUUID(), crypto.randomUUID(), id, owner.userId, assetId,
+      app.clock.nowIso(), app.clock.nowIso());
     function attachment(filename: string, space = id) {
       const { sha256, sizeBytes } = app.objects.put(Buffer.from("binary-only:" + filename));
+      const fileId = crypto.randomUUID();
       app.db.run("INSERT INTO files VALUES (?, ?, ?, ?, ?, 'application/pdf', ?, ?)",
-        crypto.randomUUID(), space, owner.userId, sha256, filename, sizeBytes, app.clock.nowIso());
+        fileId, space, owner.userId, sha256, filename, sizeBytes, app.clock.nowIso());
+      if (space === id) app.db.run("INSERT INTO fixed_asset_file_links VALUES (?,?,?,?,?)",
+        crypto.randomUUID(), space, fileId, assetId, app.clock.nowIso());
       return sha256;
     }
     return { ...app, owner, member, base, id, invite, token, attachment };
@@ -463,7 +470,7 @@ describe("Owner Space data", () => {
     const names = ["=1+1", "+1", "-2", "@demo", "\tvalue", "\rvalue", '示例,"收据"\r\n文件'];
     for (const name of names) attachment(name);
     attachment("foreign-only", owner.personalId);
-    const excluded = ["invite_codes", "upload_tickets", "reconciliation_day_grants", "import_draft_grants"];
+    const excluded = ["invite_codes", "fixed_asset_upload_tickets", "upload_tickets", "reconciliation_day_grants", "import_draft_grants"];
     const tables = db.all<{ name: string }>(
       "SELECT name FROM sqlite_schema s WHERE type='table' AND EXISTS (SELECT 1 FROM pragma_table_info(s.name) WHERE name='space_id')",
     ).map(row => row.name).filter(name => !excluded.includes(name)).sort();
@@ -477,7 +484,7 @@ describe("Owner Space data", () => {
     const text = await json.text();
     const result = JSON.parse(text);
     expect(result).toMatchObject({ schema_version: 1, space: { id }, exported_at: expect.any(String),
-      counts: { files: names.length, payments: 1, payment_legs: 1, orders: 1, order_items: 1 } });
+      counts: { fixed_assets: 1, fixed_asset_file_links: names.length, files: names.length, payments: 1, payment_legs: 1, orders: 1, order_items: 1 } });
     expect(Object.keys(result.counts).sort()).toEqual(tables);
     const files = unzipSync(new Uint8Array(await zip.arrayBuffer()));
     expect(Object.keys(files).sort()).toEqual([...tables, "spaces"].map(key => key + ".csv").sort());
@@ -601,7 +608,7 @@ describe("Owner Space data", () => {
     expect((await request(base, "PATCH", { name: "late" }, owner)).status).toBe(403);
     expect(db.get("SELECT 1 FROM spaces WHERE id=?", id)).toBeUndefined();
     for (const table of ["invite_codes", "invite_code_redemptions", "personal_access_tokens", "import_draft_grants",
-      "payments"]) expect(db.get("SELECT 1 FROM " + table)).toBeUndefined();
+      "fixed_assets", "fixed_asset_file_links", "fixed_asset_upload_tickets", "payments"]) expect(db.get("SELECT 1 FROM " + table)).toBeUndefined();
     for (const session of [owner, member]) {
       expect(db.get("SELECT default_space_id FROM users WHERE id=?", session.userId))
         .toEqual({ default_space_id: session.personalId });

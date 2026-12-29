@@ -1,3 +1,4 @@
+import { assetChoice } from "./fixed-assets";
 import { openCreateAccountModal } from "./account-modal";
 import {
   activeAccountOptions,
@@ -205,6 +206,7 @@ export function openQuickRecordModal(params: {
     const fundingSelect = makeSelect("funding_account_id", [{ value: "", label: "暂不指定（进入待核对）" }, ...fundingOpts], defaultFunding);
     const channelSelect = makeSelect("channel_account_id", [{ value: "", label: "无渠道 / 直连" }, ...channelOpts], "");
     const accountingSelect = makeSelect("accounting_type", ACCOUNTING_TYPE_OPTIONS, "daily_expense");
+    const asset = assetChoice(accountingSelect);
 
     const currencyInput = textInput("currency", resolveAccountCurrency(accounts, defaultFunding, space.base_currency));
     currencyInput.required = true;
@@ -258,6 +260,7 @@ export function openQuickRecordModal(params: {
       field("支付渠道（可选）", channelSelect),
       field("消费日期（留空为今日）", dateInput),
       field("消费口径", accountingSelect),
+      asset.label,
     );
 
     const submitBtn = node("button", "保存支出", "primary");
@@ -295,6 +298,7 @@ export function openQuickRecordModal(params: {
           paidOn: dateInput.value,
           note: noteInput.value,
         });
+        if (accountingSelect.value === "asset_purchase") Object.assign(payload, { create_fixed_asset: asset.checkbox.checked });
         await api(`${base}/purchases`, "POST", payload, keyFor(payload));
         const formatted = formatMoney(payload.amount_cents as number, payload.payment_currency as string);
         dialog.close();
