@@ -1,5 +1,7 @@
+import { unzipSync } from "fflate";
+import { parse } from "csv-parse/sync";
 import { createHmac } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createTestSeam } from "./helpers/seam";
 
 const ORIGIN = "https://ledger.example.com";
@@ -299,6 +301,9 @@ describe("T2 invite redemption and Space-first access", () => {
       [space, "PATCH", { name: "Rejected rename" }],
       [space + "/default", "PUT", undefined],
       [space + "/leave", "POST", undefined],
+      [space + "/export/json", "POST", undefined],
+      [space + "/export/zip", "POST", undefined],
+      [space + "/dissolve", "POST", { confirm_name: "示例家庭" }],
       [space + "/members/" + admin.userId, "PATCH", { role: "member" }],
       [space + "/members/" + admin.userId, "DELETE", undefined],
       [space + "/invites", "POST", inviteInput],
@@ -404,5 +409,208 @@ describe("T2 invite redemption and Space-first access", () => {
     const result = await app.request("/api/spaces/" + spaceId, "PATCH", { name: "Must not apply" }, admin);
     expect(result.status).toBe(403);
     expect(app.db.get("SELECT name FROM spaces WHERE id = ?", spaceId)).toEqual({ name: "示例家庭" });
+  });
+});
+
+describe("Owner Space data", () => {
+  async function household() {
+    const app = await testApp();
+    const owner = await app.login("demo-owner", { bootstrap: true });
+    const id = await app.createHousehold(owner);
+    const base = "/api/spaces/" + id;
+    const invite = await app.issue(owner, base + "/invites", 2);
+    const member = await app.login("demo-member", { invite: invite.code });
+    const pat = await app.request("/api/tokens", "POST", {
+      name: "demo", scopes: ["imports:draft"], space_id: id, request_hash: "a".repeat(43),
+    }, member);
+    expect(pat.status).toBe(201);
+    const { token } = await pat.json<{ token: string }>();
+    const account = await app.request(base + "/accounts", "POST", {
+      name: "示例账户", currency: "CNY", account_kind: "funding_account", funding_subtype: "debit_card",
+    }, owner);
+    const category = app.db.value("SELECT id FROM categories WHERE level=2 AND direction='expense' AND space_id=?", "id", id);
+    const purchase = await app.request(base + "/purchases", "POST", {
+      idempotency_key: crypto.randomUUID(), category_id: category,
+      funding_account_id: (await account.json<{ account: { id: string } }>()).account.id,
+      payment_currency: "CNY", amount_cents: 120, merchant_name: "示例",
+    }, owner);
+    expect(purchase.status).toBe(201);
+    function attachment(filename: string, space = id) {
+      const { sha256, sizeBytes } = app.objects.put(Buffer.from("binary-only:" + filename));
+      app.db.run("INSERT INTO files VALUES (?, ?, ?, ?, ?, 'application/pdf', ?, ?)",
+        crypto.randomUUID(), space, owner.userId, sha256, filename, sizeBytes, app.clock.nowIso());
+      return sha256;
+    }
+    return { ...app, owner, member, base, id, invite, token, attachment };
+  }
+
+  it("limits both downloads and dissolution to the live Owner Web Session", async () => {
+    const { request, owner, member, base, token } = await household();
+    for (const [suffix, method] of [["/export/json", "POST"], ["/export/zip", "POST"],
+      ["/dissolve", "GET"], ["/dissolve", "POST"]] as const) {
+      const body = method === "GET" ? undefined : { confirm_name: "示例家庭" };
+      expect((await request(base + suffix, method, body, member)).status).toBe(403);
+      expect((await request(base + suffix, method, body, owner, { Authorization: "Bearer " + token })).status).toBe(403);
+    }
+    const personal = "/api/spaces/" + owner.personalId;
+    expect((await request(personal + "/export/json", "POST", undefined, owner)).status).toBe(200);
+    expect((await request(personal + "/dissolve", "GET", undefined, owner)).status).toBe(403);
+    expect((await request(personal + "/dissolve", "POST", { confirm_name: "demo-owner" }, owner)).status).toBe(403);
+  });
+
+  it("exports all business tables and only this Space, with safe CSV and no credential or binary payload", async () => {
+    const { request, owner, db, id, base, attachment, token, invite } = await household();
+    const names = ["=1+1", "+1", "-2", "@demo", "\tvalue", "\rvalue", '示例,"收据"\r\n文件'];
+    for (const name of names) attachment(name);
+    attachment("foreign-only", owner.personalId);
+    const excluded = ["invite_codes", "upload_tickets", "reconciliation_day_grants", "import_draft_grants"];
+    const tables = db.all<{ name: string }>(
+      "SELECT name FROM sqlite_schema s WHERE type='table' AND EXISTS (SELECT 1 FROM pragma_table_info(s.name) WHERE name='space_id')",
+    ).map(row => row.name).filter(name => !excluded.includes(name)).sort();
+    const json = await request(base + "/export/json", "POST", undefined, owner);
+    const zip = await request(base + "/export/zip", "POST", undefined, owner);
+    for (const response of [json, zip]) {
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(response.headers.get("content-disposition")).toMatch(/^attachment/);
+    }
+    const text = await json.text();
+    const result = JSON.parse(text);
+    expect(result).toMatchObject({ schema_version: 1, space: { id }, exported_at: expect.any(String),
+      counts: { files: names.length, payments: 1, payment_legs: 1, orders: 1, order_items: 1 } });
+    expect(Object.keys(result.counts).sort()).toEqual(tables);
+    const files = unzipSync(new Uint8Array(await zip.arrayBuffer()));
+    expect(Object.keys(files).sort()).toEqual([...tables, "spaces"].map(key => key + ".csv").sort());
+    for (const table of tables) {
+      expect(result[table]).toHaveLength(result.counts[table]);
+      for (const row of result[table]) expect(row.space_id).toBe(id);
+    }
+    const contents = [text];
+    for (const [name, bytes] of Object.entries(files)) {
+      expect([...bytes.slice(0, 3)]).toEqual([239, 187, 191]);
+      contents.push(Buffer.from(bytes).toString());
+      const rows = parse<{ filename: string }>(bytes, { bom: true, columns: true });
+      if (name === "files.csv") expect(rows.map(row => row.filename).sort())
+        .toEqual(names.map((name, index) => index < 6 ? "'" + name : name).sort());
+    }
+    for (const secret of [token, invite.code, owner.personalId, "foreign-only", "binary-only:", owner.csrf,
+      "password_hash", "salt", "encrypted_seed", "recovery_hash", "token_hash", "web_sessions", "oauth_",
+      db.value<string>("SELECT token_hash FROM personal_access_tokens", "token_hash")!, ...excluded]) {
+      expect(contents.join("\n")).not.toContain(secret);
+    }
+  });
+
+  it("rejects an attachment whose multipart body finishes after dissolution", async () => {
+    const app = await household();
+    const { owner, base, db, id } = app;
+    const form = new FormData();
+    form.set("space_id", id);
+    form.set("target_type", "payment");
+    form.set("target_id", db.value<string>("SELECT id FROM payments WHERE space_id=?", "id", id)!);
+    form.set("file", new File(["%PDF-1.4\nsynthetic\n%%EOF"], "demo.pdf", { type: "application/pdf" }));
+    const multipart = new Response(form);
+    const bytes = new Uint8Array(await multipart.arrayBuffer());
+    const stream = new TransformStream<Uint8Array, Uint8Array>();
+    const writer = stream.writable.getWriter();
+    const upload = app.fetch("/api/web/files", {
+      method: "POST", duplex: "half", body: stream.readable,
+      headers: { Origin: ORIGIN, "Sec-Fetch-Site": "same-origin", Cookie: owner.cookie,
+        "X-CSRF-Token": owner.csrf, "Content-Type": multipart.headers.get("Content-Type")! },
+    });
+    await writer.write(bytes.subarray(0, 10));
+    expect((await app.request(base + "/dissolve", "POST", { confirm_name: "示例家庭" }, owner)).status).toBe(204);
+    await writer.write(bytes.subarray(10));
+    await writer.close();
+    expect((await upload).status).toBe(403);
+    expect(app.objects.listDigests()).toEqual([]);
+    expect(db.all("PRAGMA foreign_key_check")).toEqual([]);
+  });
+
+  it("cleans objects only after commit and keeps going after an unlink failure", async () => {
+    const { owner, base, db, id, attachment, objects, request } = await household();
+    const one = attachment("one");
+    const two = attachment("two");
+    const missing = attachment("missing");
+    objects.delete(missing);
+    const dissolve = () => request(base + "/dissolve", "POST", { confirm_name: "示例家庭" }, owner);
+    db.exec(`CREATE TEMP TRIGGER abort_dissolution BEFORE DELETE ON spaces
+      BEGIN SELECT RAISE(ABORT, 'synthetic rollback'); END`);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect((await dissolve()).status).toBe(500);
+    } finally {
+      error.mockRestore();
+    }
+    expect(db.get("SELECT status FROM spaces WHERE id=?", id)).toEqual({ status: "active" });
+    expect(objects.stat(one)).not.toBeNull();
+    expect(objects.stat(two)).not.toBeNull();
+    db.exec("DROP TRIGGER abort_dissolution");
+    const remove = objects.delete.bind(objects);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const unlink = vi.spyOn(objects, "delete").mockImplementation(digest => {
+      if (digest === one) throw Object.assign(new Error("unlink"), { code: "EACCES" });
+      return remove(digest);
+    });
+    try {
+      expect((await dissolve()).status).toBe(204);
+      expect(JSON.parse(warn.mock.calls[0]![0])).toMatchObject({
+        event: "space_object_cleanup_failed", code: "EACCES", sha256: one,
+      });
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(objects.stat(two)).toBeNull();
+      expect(db.get("SELECT 1 FROM spaces WHERE id=?", id)).toBeUndefined();
+    } finally {
+      unlink.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  it("rolls back blocked attempts, then removes dependent rows, defaults and only unshared objects", async () => {
+    const { owner, member, base, db, id, clock, attachment, objects, request, start, invite } = await household();
+    const path = base + "/dissolve";
+    const body = { confirm_name: "示例家庭" };
+    const shared = attachment("shared");
+    attachment("shared", owner.personalId);
+    const protectedByBatch = attachment("other-batch");
+    db.run(`INSERT INTO import_batches
+      (id, space_id, created_by_user_id, source_platform, filename, source_file_sha256, summary_json, status, created_at)
+      VALUES ('other', ?, ?, 'demo', 'demo', ?, ?, 'draft', ?)`,
+      owner.personalId, owner.userId, protectedByBatch,
+      JSON.stringify({ original_size: objects.stat(protectedByBatch)!.sizeBytes }), clock.nowIso());
+    const unique = attachment("unique");
+    const original = objects.put(Buffer.from("demo-original"));
+    db.run(`INSERT INTO import_batches
+      (id, space_id, created_by_user_id, source_platform, filename, source_file_sha256, summary_json, status, created_at)
+      VALUES ('batch', ?, ?, 'demo', 'demo', ?, ?, 'committing', ?)`,
+      id, owner.userId, original.sha256, JSON.stringify({ original_size: original.sizeBytes }), clock.nowIso());
+    for (const session of [owner, member]) expect((await request(base + "/default", "PUT", undefined, session)).status).toBe(204);
+    expect(await (await request(path, "GET", undefined, owner)).json()).toMatchObject({
+      name: body.confirm_name, counts: { files: 3, payments: 1, import_batches: 1, personal_access_tokens: 1,
+        invite_codes: 1, space_members: 2 },
+    });
+    expect((await request(path, "POST", { confirm_name: "示例家庭 " }, owner)).status).toBe(400);
+    expect((await request(path, "POST", body, owner)).status).toBe(409);
+    expect(db.get("SELECT status FROM spaces WHERE id=?", id)).toEqual({ status: "active" });
+    db.run("UPDATE import_batches SET status='draft' WHERE space_id=?", id);
+    const pending = await start("late-member", { invite: invite.code });
+    const [first, second, late] = await Promise.all([
+      request(path, "POST", body, owner), request(path, "POST", body, owner), pending.submit(),
+    ]);
+    expect([first.status, second.status].sort()).toEqual([204, 403]);
+    expect(late.status).toBe(409);
+    expect((await request(base, "PATCH", { name: "late" }, owner)).status).toBe(403);
+    expect(db.get("SELECT 1 FROM spaces WHERE id=?", id)).toBeUndefined();
+    for (const table of ["invite_codes", "invite_code_redemptions", "personal_access_tokens", "import_draft_grants",
+      "payments"]) expect(db.get("SELECT 1 FROM " + table)).toBeUndefined();
+    for (const session of [owner, member]) {
+      expect(db.get("SELECT default_space_id FROM users WHERE id=?", session.userId))
+        .toEqual({ default_space_id: session.personalId });
+    }
+    expect(db.all("PRAGMA foreign_key_check")).toEqual([]);
+    expect(db.all("SELECT space_id FROM import_batches")).toEqual([{ space_id: owner.personalId }]);
+    expect(objects.stat(protectedByBatch)).not.toBeNull();
+    expect(objects.stat(shared)).not.toBeNull();
+    expect(objects.stat(unique)).toBeNull();
+    expect(objects.stat(original.sha256)).toBeNull();
   });
 });

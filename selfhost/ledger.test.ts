@@ -1,4 +1,5 @@
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { readFileSync, cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -201,6 +202,18 @@ it("serves OAuth, MCP, WAL SQLite, filesystem attachments, and /health 503 acros
     }),
   );
   expect([403, 404]).toContain((await send(contentPath, { headers: other.headers })).status);
+
+  // Exercise the packaged verification CLI while the live database still has WAL writes.
+  const backupRoot = mkdtempSync(join(tmpdir(), "ledger-drill-"));
+  onTestFinished(() => rmSync(backupRoot, { recursive: true, force: true }));
+  const backup = join(backupRoot, "snapshot");
+  const drill = () => execFileSync(process.execPath, ["scripts/backup-restore-drill.mjs", root, backup],
+    { encoding: "utf8", stdio: "pipe" });
+  expect(drill()).toContain("Corruption detected: object");
+  expect(readFileSync(join(backup, "SHA256SUMS"), "utf8")).toContain(attachment.sha256 + "  objects/" + attachment.sha256);
+  expect(() => drill()).toThrow();
+  verifyBackup(join(backup, "ledger.sqlite"));
+  expect(readFileSync(join(root, "objects", attachment.sha256), "utf8")).toBe(pdfBytes);
 
   // Run maintenance hook cleanly
   ledger!.runMaintenance();

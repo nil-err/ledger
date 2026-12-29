@@ -69,6 +69,8 @@ const errors = new Map(
     identity_already_registered: "该账号已注册，请直接登录。",
     invalid_timezone: "请输入有效的 IANA 时区，例如 Asia/Shanghai。",
     invalid_base_currency: "本位币需为三个大写字母，例如 CNY。",
+    import_committing: "有账单正在提交，请在提交完成后再解散。",
+    space_name_mismatch: "空间名称不匹配，请刷新后重试。",
     invalid_space_name: "请输入 1–120 个字符的空间名称。",
     invalid_invite_expiration: "到期时间必须晚于当前时间。",
     invalid_max_uses: "使用次数必须为正整数。",
@@ -132,7 +134,7 @@ function patchRoute(partial: Partial<AppRoute>, mode: "push" | "replace" = "repl
   updateUrl({ ...route, ...partial }, mode);
 }
 
-async function api<T>(path: string, method = "GET", body?: object, idempotencyKey?: string): Promise<T> {
+async function request(path: string, method: string, body?: object, idempotencyKey?: string) {
   const headers = new Headers({ Accept: "application/json" });
   if (body !== undefined && !(body instanceof FormData)) {
     headers.set("Content-Type", body instanceof File ? "application/octet-stream" : "application/json");
@@ -149,6 +151,11 @@ async function api<T>(path: string, method = "GET", body?: object, idempotencyKe
     const result = await response.json().catch(() => ({}));
     throw new ApiError(response.status, result.error ?? "", result.conflicts);
   }
+  return response;
+}
+
+async function api<T>(path: string, method = "GET", body?: object, idempotencyKey?: string): Promise<T> {
+  const response = await request(path, method, body, idempotencyKey);
   return response.status === 204 ? (undefined as T) : response.json();
 }
 
@@ -654,6 +661,7 @@ async function renderSettings(view: Me, selected: SettingsSpace | undefined, opt
       api,
       inform,
       reload,
+      download: async (path) => (await request(path, "POST")).blob(),
       onSelectSpace: async (spaceId) => {
         patchRoute({ spaceId }, "push");
         await reload();

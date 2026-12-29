@@ -22,3 +22,4 @@ selfhost/vitest.config.ts
 **/*.db*
 **/*.pem
 **/*.key
+!scripts/backup-restore-drill.mjs

@@ -9,6 +9,7 @@ import { AuthError, Identity, SESSION_LIFETIME } from "./identity";
 import type { WebSession } from "./identity";
 import { PersonalAccessTokens, type Principal } from "./pat";
 import { authenticatePatRequest } from "./pat-middleware";
+import { SpaceData } from "./space-data";
 import { Spaces } from "./spaces";
 
 export type WebEnv = {
@@ -85,7 +86,7 @@ function matchIngestAllowedSpacePath(method: string, path: string): string | nul
   return null;
 }
 
-export function registerIdentityRoutes(app: Hono<WebEnv>, { clock }: AppDeps) {
+export function registerIdentityRoutes(app: Hono<WebEnv>, { clock, objects }: AppDeps) {
   const identity = (c: WebContext) => new Identity(c.env.DB, clock);
   const spaces = (c: WebContext) => new Spaces(c.env.DB, clock, c.get("session"));
   const tokens = (c: WebContext) => new PersonalAccessTokens(c.env.DB, clock, c.get("session"));
@@ -241,6 +242,20 @@ export function registerIdentityRoutes(app: Hono<WebEnv>, { clock }: AppDeps) {
   });
   app.patch("/api/spaces/:spaceId", async (c) => {
     spaces(c).updateSettings(c.req.param("spaceId"), await input(c));
+    return c.body(null, 204);
+  });
+  const spaceData = (c: WebContext) => new SpaceData(c.env.DB, clock, c.get("session"), c.req.param("spaceId")!);
+  app.post("/api/spaces/:spaceId/export/:format", (c) => {
+    const format = c.req.param("format");
+    if (format !== "json" && format !== "zip") throw new AuthError(400, "invalid_arguments");
+    const body = spaceData(c).export(format);
+    c.header("Content-Type", format === "json" ? "application/json; charset=utf-8" : "application/zip");
+    c.header("Content-Disposition", `attachment; filename="ledger.${format}"`);
+    return c.body(body);
+  });
+  app.get("/api/spaces/:spaceId/dissolve", (c) => c.json(spaceData(c).preview()));
+  app.post("/api/spaces/:spaceId/dissolve", async (c) => {
+    spaceData(c).dissolve((await input(c)).confirm_name, objects ?? c.env.OBJECTS);
     return c.body(null, 204);
   });
   app.get("/api/spaces/:spaceId/members", (c) =>

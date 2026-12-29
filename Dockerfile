@@ -14,6 +14,7 @@ FROM node:24.23.0-bookworm-slim
 WORKDIR /app
 COPY --from=build --chown=node:node /build/dist dist
 COPY --chown=node:node migrations migrations
+COPY --chown=node:node scripts/backup-restore-drill.mjs scripts/
 ENV NODE_ENV=production LEDGER_HOST=0.0.0.0
 USER node
 EXPOSE 8080
