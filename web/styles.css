@@ -284,6 +284,8 @@ button.primary { background: var(--accent-fill); border-color: var(--accent-fill
 button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
 button.danger { color: var(--error); border-color: var(--line-strong); }
 button.danger:hover:not(:disabled) { border-color: var(--error); background: var(--error-bg); }
+button.danger-fill { background: var(--error-fill); border-color: var(--error-fill); color: var(--accent-ink); font-weight: 600; }
+button.danger-fill:hover:not(:disabled) { opacity: 0.92; border-color: var(--error-fill); }
 button.ghost-btn { background: transparent; border-color: transparent; color: var(--muted); padding: 0.35rem 0.55rem; font-size: 0.86rem; }
 button.ghost-btn:hover:not(:disabled) { color: var(--ink); background: var(--surface-subtle); border-color: var(--line-strong); }
 .button-link {
@@ -499,6 +501,7 @@ button.ghost-btn:hover:not(:disabled) { color: var(--ink); background: var(--sur
 .badge-gain { border-color: transparent; background: var(--gain-bg); color: var(--gain); font-weight: 600; }
 .badge-asset { border-color: var(--asset); background: var(--asset-bg); color: var(--asset); font-weight: 600; }
 .badge-info { background: var(--info-bg); border-color: transparent; color: var(--info); font-weight: 600; }
+.badge-current { background: var(--accent-soft); border-color: transparent; color: var(--accent); font-weight: 600; }
 .badge-muted { background: var(--surface-subtle); border-color: var(--line); color: var(--muted); opacity: 0.85; }
 
 .ledger-row-amount { text-align: right; font-variant-numeric: tabular-nums; flex-shrink: 0; }
@@ -662,6 +665,226 @@ button.ghost-btn:hover:not(:disabled) { color: var(--ink); background: var(--sur
 }
 .panel img[alt="请用验证器扫描此二维码"] { max-width: 100%; }
 
+/* Security & Tokens Center + Adaptive Login 2FA + Reauth Dialogs */
+.login-factor-box {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0.85rem 0.95rem;
+  border: 1px solid var(--line);
+  border-radius: var(--ds-radius-lg);
+  background: var(--surface-subtle);
+}
+.login-factor-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.reauth-status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.65rem 1rem;
+  padding: 0.72rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: var(--ds-radius-lg);
+  background: var(--surface);
+}
+.reauth-status-bar.is-active {
+  border-color: var(--gain);
+  background: var(--gain-bg);
+}
+.reauth-status-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.7rem;
+  min-width: 0;
+}
+.reauth-status-main .detail { margin-top: 0; }
+.reauth-pill { font-size: 0.78rem; padding: 0.16rem 0.6rem; }
+.reauth-countdown {
+  padding: 0.6rem 0.75rem;
+  border-radius: var(--ds-radius-md);
+  border-left: 3px solid var(--warn-border);
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.security-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.65rem 1rem;
+}
+.security-subhead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.security-subblock {
+  display: grid;
+  gap: 0.65rem;
+  padding-top: 1rem;
+  margin-top: 1rem;
+  border-top: 1px solid var(--line);
+}
+.security-subblock:first-of-type {
+  padding-top: 0;
+  margin-top: 0.75rem;
+  border-top: 0;
+}
+.security-actions-stack { display: grid; gap: 0.55rem; }
+.security-action-box {
+  border: 1px solid var(--line);
+  border-radius: var(--ds-radius-md);
+  padding: 0.5rem 0.85rem;
+  background: var(--surface-subtle);
+}
+.security-action-box[open] { padding-bottom: 0.85rem; }
+.security-action-box form { margin-top: 0.55rem; padding: 0; background: transparent; }
+
+.totp-qr-wrap {
+  display: inline-flex;
+  padding: 0.75rem;
+  border-radius: var(--ds-radius-lg);
+  border: 1px solid var(--line);
+  background: #ffffff;
+  width: fit-content;
+}
+.totp-secret-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+}
+.totp-secret-row .recovery-code { margin: 0; padding: 0.35rem 0.6rem; font-size: 0.84rem; }
+
+.recovery-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.55rem;
+}
+.recovery-chip {
+  display: block;
+  text-align: center;
+  padding: 0.55rem 0.65rem;
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 0.92rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+  border-radius: var(--ds-radius-sm);
+  user-select: all;
+}
+
+.session-list,
+.token-card-list {
+  list-style: none;
+  margin: 0.85rem 0 0;
+  padding: 0;
+  display: grid;
+  gap: 0.6rem;
+}
+.session-row,
+.token-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem 1rem;
+  padding: 0.82rem 0.95rem;
+  border: 1px solid var(--line);
+  border-radius: var(--ds-radius-lg);
+  background: var(--surface-subtle);
+}
+.session-row.is-current {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+.session-platform-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.2rem;
+  height: 2.2rem;
+  border-radius: var(--ds-radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.session-main,
+.token-card-body {
+  display: grid;
+  gap: 0.25rem;
+  flex: 1 1 18rem;
+  min-width: 0;
+}
+.session-title-line,
+.token-card-row1,
+.token-card-row2 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+.session-meta { margin-top: 0; }
+.session-actions { flex-shrink: 0; }
+
+.security-redline-banner {
+  margin-top: 0.7rem;
+  padding: 0.65rem 0.85rem;
+  border-radius: var(--ds-radius-md);
+  border-left: 3px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-size: 0.86rem;
+}
+.token-prefix {
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 0.82rem;
+  padding: 0.14rem 0.45rem;
+  border-radius: var(--ds-radius-xs);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+}
+.token-reveal-input {
+  width: 100%;
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 0.86rem;
+}
+
+.confirm-facts {
+  margin: 0;
+  display: grid;
+  gap: 0.45rem;
+  padding: 0.75rem 0.85rem;
+  border-radius: var(--ds-radius-md);
+  border: 1px solid var(--line);
+  background: var(--surface-subtle);
+}
+.confirm-facts dt {
+  font-size: 0.78rem;
+  font-weight: 650;
+  color: var(--muted);
+}
+.confirm-facts dd {
+  margin: 0 0 0.3rem;
+  font-size: 0.88rem;
+  line-height: 1.45;
+}
+.confirm-facts dd:last-child { margin-bottom: 0; }
+
 /* Fixed Assets & Consumables */
 .asset-page, .asset-list { display: grid; gap: 0.9rem; min-width: 0; }
 .asset-row { overflow-wrap: anywhere; }
@@ -737,6 +960,7 @@ button.ghost-btn:hover:not(:disabled) { color: var(--ink); background: var(--sur
 
 @media (max-width: 32rem) {
   .consumable-facts { grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); }
+  .recovery-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 26rem) {
