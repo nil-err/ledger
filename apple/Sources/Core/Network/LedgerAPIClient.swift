@@ -66,9 +66,9 @@ public actor LedgerAPIClient {
     }
   }
 
-  private let transport: any HTTPTransport
-  private let decoder: JSONDecoder
-  private let encoder: JSONEncoder
+  let transport: any HTTPTransport
+  let decoder: JSONDecoder
+  let encoder: JSONEncoder
 
   public init(transport: any HTTPTransport = URLSessionHTTPTransport()) {
     self.transport = transport
@@ -501,7 +501,7 @@ public actor LedgerAPIClient {
 
   // MARK: - Internal Request Construction & Origin-Binding Guard
 
-  private func buildURL(origin: String, path: String, queryItems: [URLQueryItem] = []) throws -> URL {
+  func buildURL(origin: String, path: String, queryItems: [URLQueryItem] = []) throws -> URL {
     let normalized: String
     do {
       normalized = try OriginNormalizer.normalize(origin)
@@ -522,7 +522,7 @@ public actor LedgerAPIClient {
     return url
   }
 
-  private func buildAuthorizedRequest(
+  func buildAuthorizedRequest(
     method: String,
     path: String,
     queryItems: [URLQueryItem] = [],
@@ -550,7 +550,7 @@ public actor LedgerAPIClient {
     return HTTPRequest(method: method, url: url, headers: headers, body: body)
   }
 
-  private func executeRaw(
+  func executeRaw(
     _ request: HTTPRequest,
     expectedStatuses: Set<Int>
   ) async throws -> HTTPResponse {
@@ -565,7 +565,7 @@ public actor LedgerAPIClient {
     return response
   }
 
-  private func executeJSON<T: Decodable>(
+  func executeJSON<T: Decodable>(
     _ request: HTTPRequest,
     responseType: T.Type,
     expectedStatuses: Set<Int> = [200]
@@ -578,7 +578,7 @@ public actor LedgerAPIClient {
     }
   }
 
-  private func encodePathSegment(_ raw: String) -> String {
+  func encodePathSegment(_ raw: String) -> String {
     var allowed = CharacterSet.urlPathAllowed
     allowed.remove(charactersIn: "/?&=#+")
     return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw

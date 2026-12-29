@@ -3,12 +3,20 @@ import SwiftUI
 public struct IOSTabShellView: View {
   @Bindable public var appModel: LedgerAppModel
   @State private var selectedTab: Tab = .overview
+  @State private var morePath: [MoreDestination] = []
 
   public enum Tab: Hashable {
     case overview
     case review
     case items
     case more
+  }
+
+  public enum MoreDestination: Hashable {
+    case imports
+    case monthly
+    case reimbursements
+    case settings
   }
 
   public init(appModel: LedgerAppModel) {
@@ -38,24 +46,27 @@ public struct IOSTabShellView: View {
       .tag(Tab.overview)
 
       NavigationStack {
-        ReviewQueueSkeletonView(appModel: appModel)
-          .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-              SpacePickerMenu(authStore: appModel.authStore)
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-              quickRecordToolbarButton
-            }
+        ReviewQueueView(appModel: appModel) {
+          morePath = [.reimbursements]
+          selectedTab = .more
+        }
+        .toolbar {
+          ToolbarItem(placement: .topBarLeading) {
+            SpacePickerMenu(authStore: appModel.authStore)
           }
+          ToolbarItem(placement: .topBarTrailing) {
+            quickRecordToolbarButton
+          }
+        }
       }
       .tabItem {
         Label("待核对", systemImage: "checklist.checked")
       }
-      .badge(appModel.overviewStore.reviewBadgeCount)
+      .badge(appModel.liveReviewBadgeCount)
       .tag(Tab.review)
 
       NavigationStack {
-        ItemsHubSkeletonView(appModel: appModel)
+        ItemsHubView(appModel: appModel)
           .toolbar {
             ToolbarItem(placement: .topBarLeading) {
               SpacePickerMenu(authStore: appModel.authStore)
@@ -70,9 +81,28 @@ public struct IOSTabShellView: View {
       }
       .tag(Tab.items)
 
-      NavigationStack {
+      NavigationStack(path: $morePath) {
         IOSMoreHubView(appModel: appModel)
+          .navigationDestination(for: MoreDestination.self) { destination in
+            switch destination {
+            case .imports:
+              ImportsView(appModel: appModel)
+                .navigationBarTitleDisplayMode(.inline)
+            case .monthly:
+              MonthlyReconciliationView(appModel: appModel)
+                .navigationBarTitleDisplayMode(.inline)
+            case .reimbursements:
+              ReimbursementsView(appModel: appModel)
+                .navigationBarTitleDisplayMode(.inline)
+            case .settings:
+              SettingsView(appModel: appModel)
+                .navigationBarTitleDisplayMode(.inline)
+            }
+          }
           .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+              SpacePickerMenu(authStore: appModel.authStore)
+            }
             ToolbarItem(placement: .topBarTrailing) {
               quickRecordToolbarButton
             }
@@ -84,6 +114,9 @@ public struct IOSTabShellView: View {
       .tag(Tab.more)
     }
     .tint(DesignTokens.brand)
+    .onChange(of: appModel.modalResetGeneration) { _, _ in
+      morePath.removeAll()
+    }
   }
 
   private var quickRecordToolbarButton: some View {
@@ -142,63 +175,22 @@ private struct IOSMoreHubView: View {
         }
       }
 
-      Section("财务模块（PR-3B 接续完善）") {
-        NavigationLink {
-          ScrollView {
-            PR3BModuleSkeletonView(
-              title: "账单导入与本人确认入账",
-              icon: "tray.and.arrow.down",
-              description: "支持微信 XLSX、支付宝 CSV、银行 CSV 与加密 ZIP 本机离线解密解析（密码绝不上传服务端）及本人一键确认正式入账，将在 PR-3B 接入完成。",
-              origin: appModel.authStore.activeSession?.origin
-            )
-            .padding(DesignTokens.Spacing.lg)
-          }
-          .ledgerCanvasBackground()
-          .navigationTitle("账单导入")
-          .navigationBarTitleDisplayMode(.inline)
-        } label: {
+      Section("财务闭环") {
+        NavigationLink(value: IOSTabShellView.MoreDestination.imports) {
           Label("账单导入", systemImage: "tray.and.arrow.down")
         }
 
-        NavigationLink {
-          ScrollView {
-            PR3BModuleSkeletonView(
-              title: "月度对账",
-              icon: "calendar.badge.checkmark",
-              description: "钱包覆盖、待核交易、银行凭证自动载入与版本化月报快照确认，将在 PR-3B 接入完成。",
-              origin: appModel.authStore.activeSession?.origin
-            )
-            .padding(DesignTokens.Spacing.lg)
-          }
-          .ledgerCanvasBackground()
-          .navigationTitle("月度对账")
-          .navigationBarTitleDisplayMode(.inline)
-        } label: {
+        NavigationLink(value: IOSTabShellView.MoreDestination.monthly) {
           Label("月度对账", systemImage: "calendar.badge.checkmark")
         }
 
-        NavigationLink {
-          ScrollView {
-            PR3BModuleSkeletonView(
-              title: "报销管理",
-              icon: "doc.text.magnifyingglass",
-              description: "报销单列表、实收打款登记、超额退款现金退回与发票预览，将在 PR-3B 接入完成。",
-              origin: appModel.authStore.activeSession?.origin
-            )
-            .padding(DesignTokens.Spacing.lg)
-          }
-          .ledgerCanvasBackground()
-          .navigationTitle("报销")
-          .navigationBarTitleDisplayMode(.inline)
-        } label: {
+        NavigationLink(value: IOSTabShellView.MoreDestination.reimbursements) {
           Label("报销管理", systemImage: "doc.text.magnifyingglass")
         }
       }
 
       Section("账户与本机设置") {
-        NavigationLink {
-          SettingsView(appModel: appModel)
-        } label: {
+        NavigationLink(value: IOSTabShellView.MoreDestination.settings) {
           Label("设置与安全中心", systemImage: "gearshape")
         }
       }

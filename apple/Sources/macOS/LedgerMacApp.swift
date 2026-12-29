@@ -46,6 +46,14 @@ struct LedgerMacApp: App {
       .onAppear {
         appModel.authStore.activeReauthHost = .mainWindow
       }
+      .onOpenURL { url in
+        _ = appModel.handleIncomingStatementURL(url)
+      }
+      .onChange(of: appModel.authStore.shouldObscureContent) { _, obscured in
+        if obscured {
+          appModel.handlePrivacyObscured()
+        }
+      }
       .sheet(isPresented: $appModel.isQuickRecordPresented) {
         QuickRecordSheet(appModel: appModel, initialKind: appModel.quickRecordInitialKind)
           .ledgerPrivacyProtected(authStore: appModel.authStore)
@@ -53,6 +61,11 @@ struct LedgerMacApp: App {
       }
       .sheet(isPresented: $appModel.isOutboxSheetPresented) {
         OutboxQueueView(appModel: appModel)
+          .ledgerPrivacyProtected(authStore: appModel.authStore)
+          .preferredColorScheme(appearanceMode.colorScheme)
+      }
+      .sheet(isPresented: $appModel.isStatementUploadPresented) {
+        StatementUploadSheet(appModel: appModel)
           .ledgerPrivacyProtected(authStore: appModel.authStore)
           .preferredColorScheme(appearanceMode.colorScheme)
       }
@@ -70,6 +83,9 @@ struct LedgerMacApp: App {
           biometricLockEnabled: biometricLockEnabled,
           biometricTimeout: biometricTimeout
         )
+        if privacyMaskEnabled {
+          appModel.handlePrivacyObscured()
+        }
       }
       .onReceive(NotificationCenter.default.publisher(for: NSApplication.didUnhideNotification)) { _ in
         appModel.authStore.handleMacHiddenChange(
@@ -81,9 +97,11 @@ struct LedgerMacApp: App {
       }
       .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in
         appModel.authStore.handleMacScreenOrSessionLocked()
+        appModel.handlePrivacyObscured()
       }
       .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.sessionDidResignActiveNotification)) { _ in
         appModel.authStore.handleMacScreenOrSessionLocked()
+        appModel.handlePrivacyObscured()
       }
       .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
         appModel.authStore.handleMacBecameActive(
@@ -148,68 +166,105 @@ struct LedgerMacApp: App {
 private struct LedgerMacCommands: Commands {
   @Bindable var appModel: LedgerAppModel
 
+  private var isShortcutAllowed: Bool {
+    appModel.authStore.isAuthenticated && !appModel.authStore.shouldObscureContent
+  }
+
   var body: some Commands {
     CommandGroup(replacing: .newItem) {
       Button("记一笔") {
+        guard !Self.isEditingTextInput() else { return }
         appModel.openQuickRecord()
       }
       .keyboardShortcut("n", modifiers: .command)
-      .disabled(!appModel.authStore.isAuthenticated || appModel.authStore.shouldObscureContent)
+      .disabled(!isShortcutAllowed)
     }
 
     CommandMenu("账本") {
       Button("刷新当前视图") {
-        Task { await appModel.overviewStore.refresh(includeDictionaries: false) }
+        guard !Self.isEditingTextInput() else { return }
+        Task { await appModel.refreshActiveSection() }
       }
       .keyboardShortcut("r", modifiers: .command)
-      .disabled(!appModel.authStore.isAuthenticated || appModel.authStore.shouldObscureContent)
+      .disabled(!isShortcutAllowed)
 
       Button("聚焦搜索") {
         guard !Self.isEditingTextInput() else { return }
-        appModel.selectedMacSection = .overview
+        let searchableSections: Set<AppNavigationSection> = [
+          .overview, .fixedAssets, .consumables, .reimbursements,
+        ]
+        if !searchableSections.contains(appModel.selectedMacSection) {
+          appModel.selectedMacSection = .overview
+        }
         appModel.searchFocusTrigger &+= 1
       }
       .keyboardShortcut("f", modifiers: .command)
-      .disabled(!appModel.authStore.isAuthenticated || appModel.authStore.shouldObscureContent)
+      .disabled(!isShortcutAllowed)
 
       Button("切换下一个空间") {
+        guard !Self.isEditingTextInput() else { return }
         guard let session = appModel.authStore.activeSession, session.spaces.count > 1 else { return }
         let idx = session.spaces.firstIndex(where: { $0.id == session.activeSpaceID }) ?? 0
         let next = session.spaces[(idx + 1) % session.spaces.count]
         Task { await appModel.authStore.selectSpace(next.id) }
       }
       .keyboardShortcut("s", modifiers: [.command, .shift])
-      .disabled(!appModel.authStore.isAuthenticated || appModel.authStore.shouldObscureContent)
+      .disabled(!isShortcutAllowed)
 
       Divider()
 
-      Button("总览") { appModel.selectedMacSection = .overview }
-        .keyboardShortcut("1", modifiers: .command)
-        .disabled(!appModel.authStore.isAuthenticated || appModel.authStore.shouldObscureContent)
+      Button("总览") {
+        guard !Self.isEditingTextInput() else { return }
+        appModel.selectedMacSection = .overview
+      }
+      .keyboardShortcut("1", modifiers: .command)
+      .disabled(!isShortcutAllowed)
 
-      Button("待核对") { appModel.selectedMacSection = .reviewQueue }
-        .keyboardShortcut("2", modifiers: .command)
-        .disabled(!appModel.authStore.isAuthenticated || appModel.authStore.shouldObscureContent)
+      Button("待核对") {
+        guard !Self.isEditingTextInput() else { return }
+        appModel.selectedMacSection = .reviewQueue
+      }
+      .keyboardShortcut("2", modifiers: .command)
+      .disabled(!isShortcutAllowed)
 
-      Button("固定资产") { appModel.selectedMacSection = .fixedAssets }
-        .keyboardShortcut("3", modifiers: .command)
-        .disabled(!appModel.authStore.isAuthenticated || appModel.authStore.shouldObscureContent)
+      Button("固定资产") {
+        guard !Self.isEditingTextInput() else { return }
+        appModel.selectedMacSection = .fixedAssets
+      }
+      .keyboardShortcut("3", modifiers: .command)
+      .disabled(!isShortcutAllowed)
 
-      Button("日用消耗品") { appModel.selectedMacSection = .consumables }
-        .keyboardShortcut("4", modifiers: .command)
-        .disabled(!appModel.authStore.isAuthenticated || appModel.authStore.shouldObscureContent)
+      Button("日用消耗品") {
+        guard !Self.isEditingTextInput() else { return }
+        appModel.selectedMacSection = .consumables
+      }
+      .keyboardShortcut("4", modifiers: .command)
+      .disabled(!isShortcutAllowed)
 
-      Button("账单导入") { appModel.selectedMacSection = .imports }
-        .keyboardShortcut("5", modifiers: .command)
-        .disabled(!appModel.authStore.isAuthenticated || appModel.authStore.shouldObscureContent)
+      Button("账单导入") {
+        guard !Self.isEditingTextInput() else { return }
+        appModel.selectedMacSection = .imports
+      }
+      .keyboardShortcut("5", modifiers: .command)
+      .disabled(!isShortcutAllowed)
 
-      Button("月度对账") { appModel.selectedMacSection = .monthly }
-        .keyboardShortcut("6", modifiers: .command)
-        .disabled(!appModel.authStore.isAuthenticated || appModel.authStore.shouldObscureContent)
+      Button("月度对账") {
+        guard !Self.isEditingTextInput() else { return }
+        appModel.selectedMacSection = .monthly
+      }
+      .keyboardShortcut("6", modifiers: .command)
+      .disabled(!isShortcutAllowed)
+
+      Button("报销管理") {
+        guard !Self.isEditingTextInput() else { return }
+        appModel.selectedMacSection = .reimbursements
+      }
+      .keyboardShortcut("7", modifiers: .command)
+      .disabled(!isShortcutAllowed)
     }
   }
 
-  /// Input focus guard (DESIGN_SYSTEM.md §3.5): checks whether an NSTextView field editor holds focus.
+  /// Real-time text-focus guard (DESIGN_SYSTEM.md §3.5): never steals shortcuts while an NSTextView field editor holds focus.
   @MainActor
   private static func isEditingTextInput() -> Bool {
     guard let responder = NSApp.keyWindow?.firstResponder else { return false }

@@ -43,6 +43,14 @@ struct LedgerIOSApp: App {
         // P1-5: Cold-start passes `biometricLockEnabled` so restored sessions lock BEFORE displaying data.
         await appModel.bootstrap(biometricLockEnabled: biometricLockEnabled)
       }
+      .onOpenURL { url in
+        _ = appModel.handleIncomingStatementURL(url)
+      }
+      .onChange(of: appModel.authStore.shouldObscureContent) { _, obscured in
+        if obscured {
+          appModel.handlePrivacyObscured()
+        }
+      }
       .sheet(isPresented: $appModel.isQuickRecordPresented) {
         QuickRecordSheet(appModel: appModel, initialKind: appModel.quickRecordInitialKind)
           .ledgerPrivacyProtected(authStore: appModel.authStore)
@@ -50,6 +58,11 @@ struct LedgerIOSApp: App {
       }
       .sheet(isPresented: $appModel.isOutboxSheetPresented) {
         OutboxQueueView(appModel: appModel)
+          .ledgerPrivacyProtected(authStore: appModel.authStore)
+          .preferredColorScheme(appearanceMode.colorScheme)
+      }
+      .sheet(isPresented: $appModel.isStatementUploadPresented) {
+        StatementUploadSheet(appModel: appModel)
           .ledgerPrivacyProtected(authStore: appModel.authStore)
           .preferredColorScheme(appearanceMode.colorScheme)
       }
@@ -81,6 +94,9 @@ struct LedgerIOSApp: App {
           biometricLockEnabled: biometricLockEnabled,
           biometricTimeout: biometricTimeout
         )
+        if mapped == .background {
+          appModel.handlePrivacyObscured()
+        }
         if mapped == .active && appModel.authStore.isAuthenticated {
           Task {
             await appModel.authStore.refreshSessionIfNeeded()

@@ -1,0 +1,702 @@
+import Foundation
+import Observation
+
+/// Explicit context bound BEFORE opening a file picker / drop / open-in action for statement import.
+/// Callbacks MUST validate this context and NEVER fall back to `authStore.currentScope`.
+public struct BoundStatementImportContext: Equatable, Sendable {
+  public let expectedScope: SessionScope
+  public let spaceID: String
+
+  public init(expectedScope: SessionScope, spaceID: String) {
+    self.expectedScope = expectedScope
+    self.spaceID = spaceID
+  }
+
+  @MainActor
+  public func isValid(in authStore: AuthSessionStore) -> Bool {
+    authStore.isCurrentScope(expectedScope)
+      && !authStore.shouldObscureContent
+      && authStore.activeSession?.activeSpaceID == spaceID
+  }
+}
+
+public struct ImportCommitProgress: Equatable, Sendable {
+  public let processed: Int
+  public let total: Int
+
+  public init(processed: Int, total: Int) {
+    self.processed = processed
+    self.total = total
+  }
+}
+
+/// Coordinates statement import batches, mapping profiles, offline JSC engine calls,
+/// chunked draft upload, and explicit human-confirmed `commit` / `rollback`.
+/// Security invariants:
+/// - NEVER stores decryption passwords (passwords stay ephemeral in `StatementUploadSheet` local `@State` and are wiped immediately).
+/// - Strictly binds every file picker / upload / commit / rollback to `(frozenScope, spaceID)`.
+/// - Never automatically commits imported drafts; `commitBatch` is ONLY invoked after explicit user confirmation dialog.
+@MainActor
+@Observable
+public final class ImportStore {
+  public let authStore: AuthSessionStore
+  public let api: LedgerAPIClient
+  public let engine: StatementEngineBridge
+
+  public private(set) var batches: [ImportBatchDTO] = []
+  public private(set) var mappingProfiles: [ImportMappingProfileDTO] = []
+  public private(set) var selectedBatch: ImportBatchDTO?
+  public private(set) var selectedBatchRecords: [ImportSourceRecordDTO] = []
+  public private(set) var recordsTotalCount: Int = 0
+  public var dispositionFilter: ImportRecordDisposition? = nil
+
+  public private(set) var isLoadingList: Bool = false
+  public private(set) var isLoadingBatchDetail: Bool = false
+  public private(set) var isUploadingDraft: Bool = false
+  public private(set) var uploadProgressMessage: String?
+  public private(set) var isCommittingOrRollingBack: Bool = false
+  public private(set) var commitProgress: ImportCommitProgress?
+  public private(set) var errorMessage: String?
+
+  /// Transient incoming file received via `fileImporter`, `.onOpenURL`, or macOS drag-and-drop.
+  /// Always paired with explicit `BoundStatementImportContext` and cleared on space/session change or privacy mask.
+  public private(set) var pendingIncomingFile: IncomingStatementFile?
+  public private(set) var pendingIncomingContext: BoundStatementImportContext?
+
+  public var onDataMutated: (() async -> Void)?
+
+  private var loadGeneration: UInt64 = 0
+  private var activeListTask: Task<Void, Never>?
+  private var activeDetailTask: Task<Void, Never>?
+  private var cancellationHookID: UUID?
+  private var spaceChangedHookID: UUID?
+
+  public init(
+    authStore: AuthSessionStore,
+    api: LedgerAPIClient? = nil,
+    engine: StatementEngineBridge = StatementEngineBridge()
+  ) {
+    self.authStore = authStore
+    self.api = api ?? authStore.api
+    self.engine = engine
+
+    self.cancellationHookID = authStore.registerSessionCancellationHook { [weak self] in
+      self?.resetInMemoryState()
+    }
+    self.spaceChangedHookID = authStore.registerActiveSpaceChangedHook { [weak self] _ in
+      self?.resetInMemoryState()
+    }
+  }
+
+  public func cancelAllTasks() {
+    loadGeneration &+= 1
+    activeListTask?.cancel()
+    activeListTask = nil
+    activeDetailTask?.cancel()
+    activeDetailTask = nil
+    isLoadingList = false
+    isLoadingBatchDetail = false
+    isUploadingDraft = false
+    uploadProgressMessage = nil
+    isCommittingOrRollingBack = false
+    commitProgress = nil
+  }
+
+  public func resetInMemoryState() {
+    cancelAllTasks()
+    batches = []
+    mappingProfiles = []
+    selectedBatch = nil
+    selectedBatchRecords = []
+    recordsTotalCount = 0
+    dispositionFilter = nil
+    errorMessage = nil
+    clearPendingIncomingFile()
+  }
+
+  public func clearPendingIncomingFile() {
+    pendingIncomingFile = nil
+    pendingIncomingContext = nil
+  }
+
+  /// Captures an explicit import context before opening a file importer or accepting drag/open-in files.
+  public func makeCurrentImportContext() -> BoundStatementImportContext? {
+    guard let scope = authStore.currentScope,
+          let spaceID = authStore.activeSession?.activeSpaceID,
+          !authStore.shouldObscureContent
+    else {
+      return nil
+    }
+    return BoundStatementImportContext(expectedScope: scope, spaceID: spaceID)
+  }
+
+  /// Stages an incoming statement file ONLY if the explicitly bound `(scope, spaceID)` is still active.
+  @discardableResult
+  public func acceptIncomingFile(
+    _ file: IncomingStatementFile,
+    context: BoundStatementImportContext?
+  ) -> Bool {
+    guard let context, context.isValid(in: authStore) else {
+      return false
+    }
+    do {
+      try StatementEngineBridge.validateIncomingFile(filename: file.filename, byteCount: file.data.count)
+    } catch {
+      errorMessage = error.localizedDescription
+      return false
+    }
+    errorMessage = nil
+    pendingIncomingFile = file
+    pendingIncomingContext = context
+    return true
+  }
+
+  public func loadList() async {
+    guard let session = authStore.activeSession, let space = session.activeSpace else {
+      resetInMemoryState()
+      return
+    }
+
+    loadGeneration &+= 1
+    let gen = loadGeneration
+    activeListTask?.cancel()
+
+    let frozenScope = session.scope
+    let targetSpaceID = space.id
+    isLoadingList = true
+    errorMessage = nil
+
+    let task = Task { @MainActor [weak self] in
+      guard let self else { return }
+      defer {
+        if gen == self.loadGeneration {
+          self.isLoadingList = false
+        }
+      }
+
+      let creds: LedgerAPIClient.RequestCredentials
+      do {
+        creds = try await self.authStore.resolveActiveCredentials(forFrozenScope: frozenScope)
+      } catch {
+        return
+      }
+      guard !Task.isCancelled,
+            gen == self.loadGeneration,
+            self.authStore.isCurrentScope(frozenScope),
+            self.authStore.activeSession?.activeSpaceID == targetSpaceID
+      else {
+        return
+      }
+
+      do {
+        async let batchesReq = self.api.listImportBatches(spaceID: targetSpaceID, limit: 30, offset: 0, credentials: creds)
+        async let profilesReq: [ImportMappingProfileDTO]? = self.executeAuxiliary(credentials: creds) {
+          try await self.api.listImportMappings(spaceID: targetSpaceID, credentials: creds)
+        }
+
+        let batchRes = try await batchesReq
+        let profiles = (await profilesReq) ?? self.mappingProfiles
+
+        guard !Task.isCancelled,
+              gen == self.loadGeneration,
+              self.authStore.isCurrentScope(frozenScope),
+              self.authStore.activeSession?.activeSpaceID == targetSpaceID,
+              batchRes.spaceID == targetSpaceID
+        else {
+          return
+        }
+        self.batches = batchRes.batches
+        self.mappingProfiles = profiles
+        self.errorMessage = nil
+      } catch let error as LedgerAPIError {
+        guard !Task.isCancelled, gen == self.loadGeneration else { return }
+        if error.isSessionInvalidated {
+          await self.authStore.handlePassiveSessionInvalidation(for: creds, error: error)
+        } else if self.authStore.isCurrentScope(frozenScope),
+                  self.authStore.activeSession?.activeSpaceID == targetSpaceID {
+          self.errorMessage = error.localizedDescription
+        }
+      } catch is CancellationError {
+        return
+      } catch {
+        guard !Task.isCancelled, gen == self.loadGeneration else { return }
+        if self.authStore.isCurrentScope(frozenScope),
+           self.authStore.activeSession?.activeSpaceID == targetSpaceID {
+          self.errorMessage = error.localizedDescription
+        }
+      }
+    }
+
+    activeListTask = task
+    await task.value
+  }
+
+  public func loadBatchDetail(batchID: String, disposition: ImportRecordDisposition? = nil) async {
+    guard let session = authStore.activeSession, let space = session.activeSpace else {
+      return
+    }
+    let frozenScope = session.scope
+    let targetSpaceID = space.id
+    let gen = loadGeneration
+    dispositionFilter = disposition
+    activeDetailTask?.cancel()
+    isLoadingBatchDetail = true
+    errorMessage = nil
+
+    let task = Task { @MainActor [weak self] in
+      guard let self else { return }
+      defer {
+        if gen == self.loadGeneration {
+          self.isLoadingBatchDetail = false
+        }
+      }
+
+      let creds: LedgerAPIClient.RequestCredentials
+      do {
+        creds = try await self.authStore.resolveActiveCredentials(forFrozenScope: frozenScope)
+      } catch {
+        return
+      }
+      guard !Task.isCancelled,
+            gen == self.loadGeneration,
+            self.authStore.isCurrentScope(frozenScope),
+            self.authStore.activeSession?.activeSpaceID == targetSpaceID
+      else {
+        return
+      }
+
+      do {
+        async let batchReq = self.api.fetchImportBatch(spaceID: targetSpaceID, batchID: batchID, credentials: creds)
+        async let recordsReq = self.api.fetchImportBatchRecords(
+          spaceID: targetSpaceID,
+          batchID: batchID,
+          disposition: disposition,
+          limit: 50,
+          offset: 0,
+          credentials: creds
+        )
+        let batch = try await batchReq
+        let records = try await recordsReq
+        guard !Task.isCancelled,
+              gen == self.loadGeneration,
+              self.authStore.isCurrentScope(frozenScope),
+              self.authStore.activeSession?.activeSpaceID == targetSpaceID,
+              batch.spaceID == targetSpaceID
+        else {
+          return
+        }
+        self.selectedBatch = batch
+        self.selectedBatchRecords = records.sourceRecords
+        self.recordsTotalCount = records.totalCount
+      } catch let error as LedgerAPIError {
+        guard !Task.isCancelled, gen == self.loadGeneration else { return }
+        if error.isSessionInvalidated {
+          await self.authStore.handlePassiveSessionInvalidation(for: creds, error: error)
+        } else if self.authStore.isCurrentScope(frozenScope),
+                  self.authStore.activeSession?.activeSpaceID == targetSpaceID {
+          self.errorMessage = error.localizedDescription
+        }
+      } catch is CancellationError {
+        return
+      } catch {
+        guard !Task.isCancelled, gen == self.loadGeneration else { return }
+        if self.authStore.isCurrentScope(frozenScope),
+           self.authStore.activeSession?.activeSpaceID == targetSpaceID {
+          self.errorMessage = error.localizedDescription
+        }
+      }
+    }
+
+    activeDetailTask = task
+    await task.value
+  }
+
+  /// Uploads an offline-parsed draft batch (`POST /import-batches` → `PUT /original` → `POST /chunks`).
+  /// Never calls `commit` automatically! Returns the created draft batch for human review & confirmation.
+  public func uploadDraftPlan(
+    plan: StatementDraftPlanDTO,
+    originalData: Data,
+    saveWalletMapping: (platform: String, sourceAccountID: String, config: WalletMappingConfigPayload)?,
+    boundScope: SessionScope,
+    boundSpaceID: String
+  ) async -> ImportBatchDTO? {
+    guard authStore.isCurrentScope(boundScope),
+          authStore.activeSession?.activeSpaceID == boundSpaceID
+    else {
+      return nil
+    }
+
+    let creds: LedgerAPIClient.RequestCredentials
+    do {
+      creds = try await authStore.resolveActiveCredentials(forFrozenScope: boundScope)
+    } catch {
+      return nil
+    }
+    guard !Task.isCancelled,
+          authStore.isCurrentScope(boundScope),
+          authStore.activeSession?.activeSpaceID == boundSpaceID
+    else {
+      return nil
+    }
+
+    isUploadingDraft = true
+    uploadProgressMessage = "正在创建草稿批次…"
+    errorMessage = nil
+    defer {
+      isUploadingDraft = false
+      uploadProgressMessage = nil
+    }
+
+    do {
+      if let saveWalletMapping {
+        _ = await executeAuxiliary(credentials: creds) {
+          try await self.api.upsertWalletImportMapping(
+            spaceID: boundSpaceID,
+            sourcePlatform: saveWalletMapping.platform,
+            sourceAccountID: saveWalletMapping.sourceAccountID,
+            mapping: saveWalletMapping.config,
+            credentials: creds
+          )
+        }
+        guard !Task.isCancelled,
+              authStore.isCurrentScope(boundScope),
+              authStore.activeSession?.activeSpaceID == boundSpaceID
+        else {
+          return nil
+        }
+      }
+
+      let created = try await api.createImportBatch(
+        spaceID: boundSpaceID,
+        metadataJSON: plan.metadataJSON,
+        idempotencyKey: plan.idempotencyKey,
+        credentials: creds
+      )
+      guard !Task.isCancelled,
+            authStore.isCurrentScope(boundScope),
+            authStore.activeSession?.activeSpaceID == boundSpaceID
+      else {
+        return nil
+      }
+
+      if created.status == .committed {
+        await loadList()
+        await loadBatchDetail(batchID: created.id)
+        return created
+      }
+      if created.status == .rolledBack {
+        errorMessage = "原批次已撤销，无法重复上传。"
+        return nil
+      }
+
+      uploadProgressMessage = "正在上传账单原件（SHA-256 校验）…"
+      try await api.uploadImportOriginal(
+        spaceID: boundSpaceID,
+        batchID: created.id,
+        data: originalData,
+        credentials: creds
+      )
+
+      for (idx, chunkBody) in plan.bodies.enumerated() {
+        guard !Task.isCancelled,
+              authStore.isCurrentScope(boundScope),
+              authStore.activeSession?.activeSpaceID == boundSpaceID
+        else {
+          return nil
+        }
+        uploadProgressMessage = "正在上传解析分片 \(idx + 1) / \(plan.bodies.count)…"
+        _ = try await api.uploadImportChunk(
+          spaceID: boundSpaceID,
+          batchID: created.id,
+          chunkJSON: chunkBody,
+          credentials: creds
+        )
+      }
+
+      guard !Task.isCancelled,
+            authStore.isCurrentScope(boundScope),
+            authStore.activeSession?.activeSpaceID == boundSpaceID
+      else {
+        return nil
+      }
+
+      clearPendingIncomingFile()
+      await loadList()
+      await loadBatchDetail(batchID: created.id)
+      return selectedBatch ?? created
+    } catch let error as LedgerAPIError {
+      guard !Task.isCancelled else { return nil }
+      if error.isSessionInvalidated {
+        await authStore.handlePassiveSessionInvalidation(for: creds, error: error)
+      } else if authStore.isCurrentScope(boundScope),
+                authStore.activeSession?.activeSpaceID == boundSpaceID {
+        errorMessage = error.localizedDescription
+      }
+      return nil
+    } catch is CancellationError {
+      return nil
+    } catch {
+      if authStore.isCurrentScope(boundScope),
+         authStore.activeSession?.activeSpaceID == boundSpaceID {
+        errorMessage = error.localizedDescription
+      }
+      return nil
+    }
+  }
+
+  /// Human-confirmed formal commit (`POST /import-batches/:id/commit` in batches of 250 until `.committed`).
+  /// Must ONLY be called after the user explicitly confirms in UI dialog.
+  @discardableResult
+  public func commitBatch(
+    batchID: String,
+    boundScope: SessionScope,
+    boundSpaceID: String
+  ) async -> ImportBatchDTO? {
+    guard authStore.isCurrentScope(boundScope),
+          authStore.activeSession?.activeSpaceID == boundSpaceID
+    else {
+      return nil
+    }
+
+    let creds: LedgerAPIClient.RequestCredentials
+    do {
+      creds = try await authStore.resolveActiveCredentials(forFrozenScope: boundScope)
+    } catch {
+      return nil
+    }
+    guard !Task.isCancelled,
+          authStore.isCurrentScope(boundScope),
+          authStore.activeSession?.activeSpaceID == boundSpaceID
+    else {
+      return nil
+    }
+
+    isCommittingOrRollingBack = true
+    errorMessage = nil
+    defer {
+      isCommittingOrRollingBack = false
+      commitProgress = nil
+    }
+
+    do {
+      var latest: ImportBatchDTO?
+      for _ in 0..<250 {
+        guard !Task.isCancelled,
+              authStore.isCurrentScope(boundScope),
+              authStore.activeSession?.activeSpaceID == boundSpaceID
+        else {
+          return nil
+        }
+        let updated = try await api.commitImportBatch(
+          spaceID: boundSpaceID,
+          batchID: batchID,
+          batchSize: 250,
+          credentials: creds
+        )
+        guard !Task.isCancelled,
+              authStore.isCurrentScope(boundScope),
+              authStore.activeSession?.activeSpaceID == boundSpaceID
+        else {
+          return nil
+        }
+        latest = updated
+        selectedBatch = updated
+        commitProgress = ImportCommitProgress(processed: updated.processedCount, total: updated.rowCount)
+        if updated.status == .committed {
+          break
+        }
+        if updated.status != .committing {
+          break
+        }
+      }
+      await loadList()
+      await loadBatchDetail(batchID: batchID, disposition: dispositionFilter)
+      await onDataMutated?()
+      return latest
+    } catch let error as LedgerAPIError {
+      guard !Task.isCancelled else { return nil }
+      if error.isSessionInvalidated {
+        await authStore.handlePassiveSessionInvalidation(for: creds, error: error)
+      } else if authStore.isCurrentScope(boundScope),
+                authStore.activeSession?.activeSpaceID == boundSpaceID {
+        errorMessage = error.localizedDescription
+        await loadBatchDetail(batchID: batchID, disposition: dispositionFilter)
+      }
+      return nil
+    } catch is CancellationError {
+      return nil
+    } catch {
+      if authStore.isCurrentScope(boundScope),
+         authStore.activeSession?.activeSpaceID == boundSpaceID {
+        errorMessage = error.localizedDescription
+      }
+      return nil
+    }
+  }
+
+  /// Rolls back an uncommitted draft batch (`draft` or `rolling_back` only).
+  @discardableResult
+  public func rollbackBatch(
+    batchID: String,
+    boundScope: SessionScope,
+    boundSpaceID: String
+  ) async -> ImportBatchDTO? {
+    guard authStore.isCurrentScope(boundScope),
+          authStore.activeSession?.activeSpaceID == boundSpaceID
+    else {
+      return nil
+    }
+    let creds: LedgerAPIClient.RequestCredentials
+    do {
+      creds = try await authStore.resolveActiveCredentials(forFrozenScope: boundScope)
+    } catch {
+      return nil
+    }
+    guard !Task.isCancelled,
+          authStore.isCurrentScope(boundScope),
+          authStore.activeSession?.activeSpaceID == boundSpaceID
+    else {
+      return nil
+    }
+
+    isCommittingOrRollingBack = true
+    errorMessage = nil
+    defer {
+      isCommittingOrRollingBack = false
+      commitProgress = nil
+    }
+
+    do {
+      var latest: ImportBatchDTO?
+      for _ in 0..<500 {
+        guard !Task.isCancelled,
+              authStore.isCurrentScope(boundScope),
+              authStore.activeSession?.activeSpaceID == boundSpaceID
+        else {
+          return nil
+        }
+        let updated = try await api.rollbackImportBatch(
+          spaceID: boundSpaceID,
+          batchID: batchID,
+          batchSize: 100,
+          credentials: creds
+        )
+        guard !Task.isCancelled,
+              authStore.isCurrentScope(boundScope),
+              authStore.activeSession?.activeSpaceID == boundSpaceID
+        else {
+          return nil
+        }
+        latest = updated
+        selectedBatch = updated
+        if updated.status == .rolledBack || updated.status != .rollingBack {
+          break
+        }
+      }
+      await loadList()
+      await loadBatchDetail(batchID: batchID, disposition: dispositionFilter)
+      return latest
+    } catch let error as LedgerAPIError {
+      guard !Task.isCancelled else { return nil }
+      if error.isSessionInvalidated {
+        await authStore.handlePassiveSessionInvalidation(for: creds, error: error)
+      } else if authStore.isCurrentScope(boundScope),
+                authStore.activeSession?.activeSpaceID == boundSpaceID {
+        errorMessage = error.localizedDescription
+        await loadBatchDetail(batchID: batchID, disposition: dispositionFilter)
+      }
+      return nil
+    } catch is CancellationError {
+      return nil
+    } catch {
+      if authStore.isCurrentScope(boundScope),
+         authStore.activeSession?.activeSpaceID == boundSpaceID {
+        errorMessage = error.localizedDescription
+      }
+      return nil
+    }
+  }
+
+  /// Downloads batch original bytes into `QuickLookTempStore` with preview-generation hygiene.
+  public func prepareOriginalQuickLookURL(
+    for batch: ImportBatchDTO,
+    boundScope: SessionScope,
+    boundSpaceID: String
+  ) async -> URL? {
+    guard authStore.isCurrentScope(boundScope),
+          authStore.activeSession?.activeSpaceID == boundSpaceID,
+          !authStore.shouldObscureContent
+    else {
+      return nil
+    }
+
+    let previewGen = await authStore.quickLookStore.beginPreviewGeneration()
+    let creds: LedgerAPIClient.RequestCredentials
+    do {
+      creds = try await authStore.resolveActiveCredentials(forFrozenScope: boundScope)
+    } catch {
+      return nil
+    }
+    guard !Task.isCancelled,
+          authStore.isCurrentScope(boundScope),
+          authStore.activeSession?.activeSpaceID == boundSpaceID
+    else {
+      return nil
+    }
+
+    do {
+      let bytes = try await api.downloadImportOriginal(
+        spaceID: boundSpaceID,
+        batchID: batch.id,
+        credentials: creds
+      )
+      guard !Task.isCancelled,
+            authStore.isCurrentScope(boundScope),
+            authStore.activeSession?.activeSpaceID == boundSpaceID,
+            !authStore.shouldObscureContent
+      else {
+        return nil
+      }
+      return try await authStore.quickLookStore.writePreviewFile(
+        data: bytes,
+        attachmentID: "batch-\(batch.id)",
+        filename: batch.filename,
+        sessionGen: boundScope.sessionGen,
+        previewGeneration: previewGen
+      )
+    } catch QuickLookTempStoreError.stalePreviewGeneration {
+      return nil
+    } catch let error as LedgerAPIError {
+      guard !Task.isCancelled else { return nil }
+      if error.isSessionInvalidated {
+        await authStore.handlePassiveSessionInvalidation(for: creds, error: error)
+      } else if authStore.isCurrentScope(boundScope),
+                authStore.activeSession?.activeSpaceID == boundSpaceID {
+        errorMessage = error.localizedDescription
+      }
+      return nil
+    } catch {
+      if authStore.isCurrentScope(boundScope),
+         authStore.activeSession?.activeSpaceID == boundSpaceID {
+        errorMessage = error.localizedDescription
+      }
+      return nil
+    }
+  }
+
+  private func executeAuxiliary<T: Sendable>(
+    credentials: LedgerAPIClient.RequestCredentials,
+    operation: () async throws -> T
+  ) async -> T? {
+    do {
+      return try await operation()
+    } catch let error as LedgerAPIError {
+      if !Task.isCancelled && error.isSessionInvalidated {
+        await authStore.handlePassiveSessionInvalidation(for: credentials, error: error)
+      }
+      return nil
+    } catch {
+      return nil
+    }
+  }
+}

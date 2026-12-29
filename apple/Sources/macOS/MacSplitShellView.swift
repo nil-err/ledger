@@ -2,6 +2,7 @@ import SwiftUI
 
 public struct MacSplitShellView: View {
   @Bindable public var appModel: LedgerAppModel
+  @State private var isDropTargeted = false
 
   public init(appModel: LedgerAppModel) {
     self.appModel = appModel
@@ -12,7 +13,7 @@ public struct MacSplitShellView: View {
       List(selection: $appModel.selectedMacSection) {
         Section("账本") {
           sidebarRow(.overview)
-          sidebarRow(.reviewQueue, badgeCount: appModel.overviewStore.reviewBadgeCount, isWarning: true)
+          sidebarRow(.reviewQueue, badgeCount: appModel.liveReviewBadgeCount, isWarning: true)
           sidebarRow(.monthly)
           sidebarRow(.imports)
         }
@@ -53,7 +54,7 @@ public struct MacSplitShellView: View {
           }
 
           Button {
-            Task { await appModel.overviewStore.refresh(includeDictionaries: false) }
+            Task { await appModel.refreshActiveSection() }
           } label: {
             Image(systemName: "arrow.clockwise")
           }
@@ -70,6 +71,41 @@ public struct MacSplitShellView: View {
         }
       }
     }
+    .overlay {
+      if isDropTargeted {
+        RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+          .strokeBorder(DesignTokens.brand, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
+          .background(DesignTokens.brandSoft.opacity(0.35))
+          .overlay {
+            VStack(spacing: DesignTokens.Spacing.sm) {
+              Image(systemName: "tray.and.arrow.down.fill")
+                .font(.largeTitle)
+                .foregroundStyle(DesignTokens.brand)
+              Text("松开以在本地离线解析账单文件")
+                .font(LedgerFont.sectionTitle)
+                .foregroundStyle(DesignTokens.textPrimary)
+              Text("支持微信 XLSX、支付宝 CSV、银行 CSV 与加密 ZIP（密码仅留内存不上传）")
+                .font(LedgerFont.secondary)
+                .foregroundStyle(DesignTokens.textSecondary)
+            }
+            .padding(DesignTokens.Spacing.xl)
+            .background(DesignTokens.bgSurface, in: RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous))
+          }
+          .padding(DesignTokens.Spacing.lg)
+          .allowsHitTesting(false)
+      }
+    }
+    .dropDestination(for: URL.self) { urls, _ in
+      guard appModel.authStore.isAuthenticated,
+            !appModel.authStore.shouldObscureContent,
+            let first = urls.first
+      else {
+        return false
+      }
+      return appModel.handleIncomingStatementURL(first)
+    } isTargeted: { targeted in
+      isDropTargeted = targeted && appModel.authStore.isAuthenticated && !appModel.authStore.shouldObscureContent
+    }
   }
 
   @ViewBuilder
@@ -81,67 +117,19 @@ public struct MacSplitShellView: View {
       }
       .navigationTitle("总览")
     case .reviewQueue:
-      ReviewQueueSkeletonView(appModel: appModel)
+      ReviewQueueView(appModel: appModel) {
+        appModel.selectedMacSection = .reimbursements
+      }
     case .fixedAssets:
-      ScrollView {
-        PR3BModuleSkeletonView(
-          title: "固定资产管理",
-          icon: "laptopcomputer",
-          description: "净成本、日均持有成本、30 天保修倒计时预警与处置联动将在 PR-3B 接入完成。现已在「+ 记一笔」支持固定资产自动建档。",
-          origin: appModel.authStore.activeSession?.origin
-        )
-        .padding(DesignTokens.Spacing.lg)
-      }
-      .ledgerCanvasBackground()
-      .navigationTitle("固定资产")
+      FixedAssetsListView(appModel: appModel)
     case .consumables:
-      ScrollView {
-        PR3BModuleSkeletonView(
-          title: "日用消耗品",
-          icon: "shippingbox",
-          description: "一键开封/用完、预计用完日与待认领采购将在 PR-3B 接入完成。现已在「+ 记一笔」支持消耗品关联购置。",
-          origin: appModel.authStore.activeSession?.origin
-        )
-        .padding(DesignTokens.Spacing.lg)
-      }
-      .ledgerCanvasBackground()
-      .navigationTitle("日用消耗品")
+      ConsumablesListView(appModel: appModel)
     case .imports:
-      ScrollView {
-        PR3BModuleSkeletonView(
-          title: "账单导入与本人确认入账",
-          icon: "tray.and.arrow.down",
-          description: "支持拖拽或选择微信 XLSX、支付宝 CSV、银行 CSV、加密 ZIP 本机离线解密与本人确认正式入账，将在 PR-3B 接入完成。",
-          origin: appModel.authStore.activeSession?.origin
-        )
-        .padding(DesignTokens.Spacing.lg)
-      }
-      .ledgerCanvasBackground()
-      .navigationTitle("账单导入")
+      ImportsView(appModel: appModel)
     case .monthly:
-      ScrollView {
-        PR3BModuleSkeletonView(
-          title: "月度对账",
-          icon: "calendar.badge.checkmark",
-          description: "自动载入凭证草稿、三项核对状态卡与银行卡余额核平将在 PR-3B 接入完成。",
-          origin: appModel.authStore.activeSession?.origin
-        )
-        .padding(DesignTokens.Spacing.lg)
-      }
-      .ledgerCanvasBackground()
-      .navigationTitle("月度对账")
+      MonthlyReconciliationView(appModel: appModel)
     case .reimbursements:
-      ScrollView {
-        PR3BModuleSkeletonView(
-          title: "报销管理",
-          icon: "doc.text.magnifyingglass",
-          description: "报销申报、实收打款与超额现金退回管理将在 PR-3B 接入完成。",
-          origin: appModel.authStore.activeSession?.origin
-        )
-        .padding(DesignTokens.Spacing.lg)
-      }
-      .ledgerCanvasBackground()
-      .navigationTitle("报销")
+      ReimbursementsView(appModel: appModel)
     case .settings:
       SettingsView(appModel: appModel)
     }
