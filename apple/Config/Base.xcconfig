@@ -1,6 +1,8 @@
 // Public open-source placeholder configuration for Ledger Apple targets.
-// Private release builds override PRODUCT_BUNDLE_IDENTIFIER and DEVELOPMENT_TEAM
-// via an untracked external xcconfig or xcodebuild flags.
+// Community unsigned builds work out of the box with zero signing configuration.
+// Private release builds override bundle identifier, signing, and Sparkle feed
+// settings via untracked Config/LocalSigning.xcconfig, xcodebuild -xcconfig,
+// or xcodebuild command-line build settings.
 
 PRODUCT_BUNDLE_IDENTIFIER = org.example.ledger
 MARKETING_VERSION = 0.1.0
@@ -8,3 +10,10 @@ CURRENT_PROJECT_VERSION = 1
 CODE_SIGNING_ALLOWED = NO
 CODE_SIGNING_REQUIRED = NO
 CODE_SIGN_IDENTITY =
+DEVELOPMENT_TEAM =
+PROVISIONING_PROFILE_SPECIFIER =
+LEDGER_SU_FEED_URL =
+LEDGER_SU_PUBLIC_ED_KEY =
+
+// Optional untracked local signing override (gitignored).
+#include? "LocalSigning.xcconfig"
