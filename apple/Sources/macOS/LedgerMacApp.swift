@@ -4,6 +4,7 @@ import SwiftUI
 @main
 struct LedgerMacApp: App {
   @State private var appModel = LedgerAppModel()
+  @StateObject private var updaterController = SparkleUpdaterController()
 
   @AppStorage("appearance.mode") private var appearanceModeRaw: String = AppearanceMode.system.rawValue
   @AppStorage("settings.privacyMaskEnabled") private var privacyMaskEnabled: Bool = PrivacyMaskPolicy.defaultPrivacyMaskEnabled
@@ -115,7 +116,7 @@ struct LedgerMacApp: App {
       }
     }
     .commands {
-      LedgerMacCommands(appModel: appModel)
+      LedgerMacCommands(appModel: appModel, updaterController: updaterController)
     }
 
     Settings {
@@ -165,12 +166,20 @@ struct LedgerMacApp: App {
 
 private struct LedgerMacCommands: Commands {
   @Bindable var appModel: LedgerAppModel
+  @ObservedObject var updaterController: SparkleUpdaterController
 
   private var isShortcutAllowed: Bool {
     appModel.authStore.isAuthenticated && !appModel.authStore.shouldObscureContent
   }
 
   var body: some Commands {
+    CommandGroup(after: .appInfo) {
+      Button("检查更新…") {
+        updaterController.checkForUpdates()
+      }
+      .disabled(!updaterController.canCheckForUpdates)
+    }
+
     CommandGroup(replacing: .newItem) {
       Button("记一笔") {
         guard !Self.isEditingTextInput() else { return }
